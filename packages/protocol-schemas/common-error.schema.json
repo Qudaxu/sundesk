@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/common-error.schema.json",
+  "title": "SunDeck Common Error",
+  "description": "Unified error codes and error response envelope shared across IPC, HTTP, and WebSocket protocols.",
+  "$defs": {
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "IPC_INVALID_REQUEST",
+        "IPC_MISSING_ENV",
+        "IPC_DISPLAY_CREATE_FAILED",
+        "IPC_DISPLAY_NOT_ACTIVE",
+        "IPC_PERMISSION_DENIED",
+        "IPC_TIMEOUT",
+        "AUTH_PIN_INVALID",
+        "AUTH_PIN_EXPIRED",
+        "AUTH_RATE_LIMITED",
+        "AUTH_TOKEN_MISSING",
+        "AUTH_TOKEN_INVALID",
+        "AUTH_TOKEN_REVOKED",
+        "AUTH_TLS_FINGERPRINT_MISMATCH",
+        "CLIPBOARD_PAYLOAD_TOO_LARGE",
+        "CLIPBOARD_UNSUPPORTED_MIME",
+        "CLIPBOARD_HASH_MISMATCH",
+        "CLIPBOARD_BLOB_NOT_FOUND",
+        "CLIPBOARD_WRITE_FAILED",
+        "FILE_INVALID_FILENAME",
+        "FILE_MISSING_HEADER",
+        "FILE_HASH_MISMATCH",
+        "FILE_TOO_LARGE",
+        "FILE_INSUFFICIENT_SPACE",
+        "FILE_IO_ERROR",
+        "PROTO_BAD_REQUEST",
+        "PROTO_UNSUPPORTED_VERSION",
+        "PROTO_INTERNAL_ERROR"
+      ]
+    },
+    "ErrorDetail": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "required": ["ok", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorDetail"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/ErrorResponse"
+}

@@ -1,0 +1,33 @@
+# macOS / OS
+.DS_Store
+*.swp
+*~
+
+# Xcode / SwiftPM
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+
+# CMake / MSVC / vcpkg
+build/
+out/
+cmake-build-*/
+vcpkg_installed/
+.vs/
+*.pdb
+*.ilk
+*.obj
+
+# Frontend / Node
+node_modules/
+dist/
+.vite/
+*.local
+
+# Logs & local secrets
+*.log
+*.bak
+*.key
+*.pem

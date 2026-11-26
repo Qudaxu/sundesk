@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/keymap.schema.json",
+  "title": "SunDeck Windows Keymap Profiles",
+  "description": "Configuration schema for keymap_profiles.json used by apps/win-companion.",
+  "$defs": {
+    "VirtualKeyToken": {
+      "type": "string",
+      "pattern": "^(VK_[A-Z0-9_]+|[A-Z0-9]|Tab|Space|Return|Escape|Backspace)$"
+    },
+    "ComboRewrite": {
+      "type": "object",
+      "required": ["trigger_modifiers", "trigger_keys", "output_modifiers"],
+      "additionalProperties": false,
+      "properties": {
+        "trigger_modifiers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/VirtualKeyToken"
+          }
+        },
+        "trigger_keys": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/VirtualKeyToken"
+          }
+        },
+        "output_modifiers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/VirtualKeyToken"
+          }
+        },
+        "output_key": {
+          "$ref": "#/$defs/VirtualKeyToken"
+        }
+      }
+    },
+    "KeymapProfile": {
+      "type": "object",
+      "required": ["id", "name", "intercept_system_keys", "single_key_map", "combo_rewrites"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["uu_office", "mac_physical", "bypass", "custom"]
+        },
+        "intercept_system_keys": {
+          "type": "boolean"
+        },
+        "single_key_map": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/VirtualKeyToken"
+          }
+        },
+        "combo_rewrites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ComboRewrite"
+          }
+        }
+      }
+    }
+  },
+  "type": "object",
+  "required": ["active_profile", "profiles"],
+  "additionalProperties": false,
+  "properties": {
+    "active_profile": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,64}$"
+    },
+    "switch_hotkey": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "$ref": "#/$defs/VirtualKeyToken"
+      }
+    },
+    "pause_hotkey": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "$ref": "#/$defs/VirtualKeyToken"
+      }
+    },
+    "profiles": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/KeymapProfile"
+      }
+    }
+  }
+}

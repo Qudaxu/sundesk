@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/ipc.schema.json",
+  "title": "SunDeck Local Unix Socket IPC",
+  "description": "NDJSON messages exchanged over ~/Library/Application Support/SunDeck/sundeck.sock between sundeck-cli and SunDeck Mac App.",
+  "$defs": {
+    "SessionStartRequest": {
+      "type": "object",
+      "required": ["action", "client_width", "client_height", "client_fps", "hdr", "app_name"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "const": "session_start"
+        },
+        "client_width": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 15360
+        },
+        "client_height": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 8640
+        },
+        "client_fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "hdr": {
+          "type": "boolean"
+        },
+        "app_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "scale_mode": {
+          "type": "string",
+          "enum": ["auto", "hidpi_3x", "hidpi_2x", "hidpi_1_5x", "hidpi_1_25x", "native_1x"]
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "SessionStopRequest": {
+      "type": "object",
+      "required": ["action"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "const": "session_stop"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "StatusRequest": {
+      "type": "object",
+      "required": ["action"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "const": "status"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "SessionStartResponse": {
+      "type": "object",
+      "required": ["ok", "display_id", "applied_logical_width", "applied_logical_height", "hidpi"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "display_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "applied_logical_width": {
+          "type": "integer",
+          "minimum": 320
+        },
+        "applied_logical_height": {
+          "type": "integer",
+          "minimum": 240
+        },
+        "hidpi": {
+          "type": "boolean"
+        },
+        "applied_refresh_rate": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "power_assertion_active": {
+          "type": "boolean"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "SessionStopResponse": {
+      "type": "object",
+      "required": ["ok", "destroyed_display_id", "power_assertion_released"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "destroyed_display_id": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "power_assertion_released": {
+          "type": "boolean"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "StatusResponse": {
+      "type": "object",
+      "required": ["ok", "active_display_id", "power_assertion_active", "companion_version"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "active_display_id": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "power_assertion_active": {
+          "type": "boolean"
+        },
+        "companion_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "uptime_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/SessionStartRequest" },
+    { "$ref": "#/$defs/SessionStopRequest" },
+    { "$ref": "#/$defs/StatusRequest" },
+    { "$ref": "#/$defs/SessionStartResponse" },
+    { "$ref": "#/$defs/SessionStopResponse" },
+    { "$ref": "#/$defs/StatusResponse" },
+    { "$ref": "common-error.schema.json#/$defs/ErrorResponse" }
+  ]
+}

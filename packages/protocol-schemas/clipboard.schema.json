@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/clipboard.schema.json",
+  "title": "SunDeck WebSocket Clipboard Sync",
+  "description": "Bidirectional clipboard sync messages and control frames over wss://<host>:47999/api/v1/ws (images strictly via HTTP Blob references).",
+  "$defs": {
+    "ClipboardTextSync": {
+      "type": "object",
+      "required": ["type", "id", "mime", "sha256", "payload_utf8", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "clipboard_sync"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "mime": {
+          "const": "text/plain"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "payload_utf8": {
+          "type": "string",
+          "maxLength": 1048576
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "origin_device_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "ClipboardImageRefSync": {
+      "type": "object",
+      "required": ["type", "id", "mime", "sha256", "file_url", "size_bytes", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "clipboard_sync"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "mime": {
+          "type": "string",
+          "enum": ["image/png", "image/jpeg"]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "file_url": {
+          "type": "string",
+          "pattern": "^/api/v1/blobs/[0-9a-f]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10485760
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "origin_device_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "ClipboardAck": {
+      "type": "object",
+      "required": ["type", "id", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "clipboard_ack"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["applied", "ignored_duplicate", "rejected"]
+        },
+        "error": {
+          "$ref": "common-error.schema.json#/$defs/ErrorDetail"
+        }
+      }
+    },
+    "PingFrame": {
+      "type": "object",
+      "required": ["type", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "ping"
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "PongFrame": {
+      "type": "object",
+      "required": ["type", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "pong"
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ErrorFrame": {
+      "type": "object",
+      "required": ["type", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "error": {
+          "$ref": "common-error.schema.json#/$defs/ErrorDetail"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/ClipboardTextSync" },
+    { "$ref": "#/$defs/ClipboardImageRefSync" },
+    { "$ref": "#/$defs/ClipboardAck" },
+    { "$ref": "#/$defs/PingFrame" },
+    { "$ref": "#/$defs/PongFrame" },
+    { "$ref": "#/$defs/ErrorFrame" }
+  ]
+}

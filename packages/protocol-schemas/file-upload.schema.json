@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/file-upload.schema.json",
+  "title": "SunDeck File Upload & Blob Responses",
+  "description": "HTTP response schemas for POST /api/v1/files/upload and POST /api/v1/blobs.",
+  "$defs": {
+    "FileUploadResponse": {
+      "type": "object",
+      "required": ["ok", "file_id", "saved_name", "saved_path", "size_bytes", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "file_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "saved_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "saved_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "BlobUploadResponse": {
+      "type": "object",
+      "required": ["ok", "sha256", "file_url", "mime", "size_bytes", "expires_at"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "file_url": {
+          "type": "string",
+          "pattern": "^/api/v1/blobs/[0-9a-f]{64}$"
+        },
+        "mime": {
+          "type": "string",
+          "enum": ["image/png", "image/jpeg"]
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10485760
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/FileUploadResponse" },
+    { "$ref": "#/$defs/BlobUploadResponse" },
+    { "$ref": "common-error.schema.json#/$defs/ErrorResponse" }
+  ]
+}

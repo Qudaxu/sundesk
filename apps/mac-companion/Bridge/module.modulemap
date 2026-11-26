@@ -1,0 +1,4 @@
+module CGVirtualDisplayBridge {
+    header "CGVirtualDisplayPrivate.h"
+    export *
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "sundeck-win-companion",
+  "version-semver": "0.1.0",
+  "description": "SunDeck Windows Companion (C++20 + Win32 + WebView2) - dependency manifest skeleton",
+  "dependencies": [
+    "boost-beast",
+    "openssl",
+    "nlohmann-json",
+    "libsodium",
+    "spdlog",
+    "webview2",
+    "wil",
+    "catch2"
+  ]
+}

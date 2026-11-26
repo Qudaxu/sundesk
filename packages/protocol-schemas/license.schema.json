@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/license.schema.json",
+  "title": "SunDeck Ed25519 Offline License",
+  "description": "Single-line Ed25519 offline license key (SUNDECK1.<payload_b64>.<sig_b64>) and decoded payload.",
+  "$defs": {
+    "LicenseKeyString": {
+      "type": "string",
+      "pattern": "^SUNDECK1\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{86}$"
+    },
+    "LicensePayload": {
+      "type": "object",
+      "required": ["license_id", "tier", "issued_at", "expires_at", "max_mac_hosts", "max_controllers"],
+      "additionalProperties": false,
+      "properties": {
+        "license_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["free", "pro"]
+        },
+        "issued_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expires_at": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "max_mac_hosts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_controllers": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "holder_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/LicenseKeyString" },
+    { "$ref": "#/$defs/LicensePayload" }
+  ]
+}
