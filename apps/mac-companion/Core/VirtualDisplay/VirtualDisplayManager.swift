@@ -37,6 +37,7 @@ public struct CreatedVirtualDisplayResult: Sendable {
 }
 
 public protocol VirtualDisplayDriver: Sendable {
+    func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool
     func captureTopologySnapshot(excluding displayID: CGDirectDisplayID?) -> DisplaySnapshot?
     func createAndActivateDisplay(
         plan: VirtualDisplayPlan,
@@ -44,7 +45,12 @@ public protocol VirtualDisplayDriver: Sendable {
         makeMain: Bool,
         onSystemTermination: @escaping @Sendable (CGDirectDisplayID) -> Void
     ) throws -> CreatedVirtualDisplayResult
-    func restoreTopologySnapshot(_ snapshot: DisplaySnapshot?, excludingVirtualDisplayID: CGDirectDisplayID?)
+    @discardableResult
+    func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool
+    ) -> Bool
 }
 
 public extension VirtualDisplayDriver {
@@ -59,6 +65,18 @@ public extension VirtualDisplayDriver {
             onSystemTermination: onSystemTermination
         )
     }
+
+    @discardableResult
+    func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?
+    ) -> Bool {
+        restoreTopologySnapshot(
+            snapshot,
+            excludingVirtualDisplayID: excludingVirtualDisplayID,
+            waitForVirtualDisplayOffline: true
+        )
+    }
 }
 
 public final class LiveVirtualDisplayDriver: VirtualDisplayDriver, @unchecked Sendable {
@@ -67,6 +85,10 @@ public final class LiveVirtualDisplayDriver: VirtualDisplayDriver, @unchecked Se
 
     public init(topologyManager: DisplayTopologyManager = DisplayTopologyManager()) {
         self.topologyManager = topologyManager
+    }
+
+    public func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
+        topologyManager.isDisplayHealthy(displayID)
     }
 
     public func captureTopologySnapshot(excluding displayID: CGDirectDisplayID?) -> DisplaySnapshot? {
@@ -155,8 +177,17 @@ public final class LiveVirtualDisplayDriver: VirtualDisplayDriver, @unchecked Se
         }
     }
 
-    public func restoreTopologySnapshot(_ snapshot: DisplaySnapshot?, excludingVirtualDisplayID: CGDirectDisplayID?) {
-        topologyManager.restoreSnapshot(snapshot, excludingVirtualDisplayID: excludingVirtualDisplayID)
+    @discardableResult
+    public func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool
+    ) -> Bool {
+        topologyManager.restoreSnapshot(
+            snapshot,
+            excludingVirtualDisplayID: excludingVirtualDisplayID,
+            waitForVirtualDisplayOffline: waitForVirtualDisplayOffline
+        )
     }
 
     private func makeHandle(
@@ -197,6 +228,29 @@ public struct VirtualDisplayStateSnapshot: Equatable, Sendable {
     public let appName: String?
     public let powerAssertionActive: Bool
     public let isStandby: Bool
+    public let sunshineRestartHint: String?
+
+    public init(
+        activeDisplayId: Int?,
+        logicalWidth: Int?,
+        logicalHeight: Int?,
+        hiDPI: Bool,
+        refreshRate: Int?,
+        appName: String?,
+        powerAssertionActive: Bool,
+        isStandby: Bool,
+        sunshineRestartHint: String? = nil
+    ) {
+        self.activeDisplayId = activeDisplayId
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.hiDPI = hiDPI
+        self.refreshRate = refreshRate
+        self.appName = appName
+        self.powerAssertionActive = powerAssertionActive
+        self.isStandby = isStandby
+        self.sunshineRestartHint = sunshineRestartHint
+    }
 
     public static let inactive = VirtualDisplayStateSnapshot(
         activeDisplayId: nil,
@@ -206,7 +260,8 @@ public struct VirtualDisplayStateSnapshot: Equatable, Sendable {
         refreshRate: nil,
         appName: nil,
         powerAssertionActive: false,
-        isStandby: false
+        isStandby: false,
+        sunshineRestartHint: nil
     )
 }
 
@@ -232,6 +287,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private var activeAppName: String?
     private var isStreamingSession = false
     private var topologySnapshot: DisplaySnapshot?
+    private var sunshineRestartHint: String?
 
     public var onStateChange: (@Sendable (VirtualDisplayStateSnapshot) -> Void)?
 
@@ -296,6 +352,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 activeAppName = nil
                 isStreamingSession = false
                 topologySnapshot = nil
+                sunshineRestartHint = nil
 
                 logger.info(
                     "virtual_display.standby_ready",
@@ -339,6 +396,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 scaleMode: request.scaleMode
             )
 
+            var replacedDisplayID: CGDirectDisplayID?
+
             // Fast in-place path: preserve existing displayID & OpenGL display mask for Sunshine stability.
             if let existing = activeDisplay,
                existing.maxPixelsWide >= plan.maxPixelsWide,
@@ -347,51 +406,66 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     topologySnapshot = driver.captureTopologySnapshot(excluding: existing.displayID)
                 }
 
-                do {
-                    let applied = try existing.applyPlanInPlace(plan, true)
-                    activeAppliedMode = applied
-                    activeAppName = request.appName
-                    isStreamingSession = true
-
-                    configureWatchdogLocked(enabled: enableWatchdog)
-
-                    logger.info(
-                        "virtual_display.reconfigured_in_place",
-                        "Reconfigured persistent virtual display in place and activated as main display.",
-                        fields: [
-                            "display_id": .int(Int(existing.displayID)),
-                            "logical_width": .int(applied.logicalWidth),
-                            "logical_height": .int(applied.logicalHeight),
-                            "hidpi": .bool(applied.hiDPI),
-                            "refresh_rate": .int(applied.refreshRate),
-                            "app_name": .string(request.appName),
-                            "watchdog_enabled": .bool(enableWatchdog)
-                        ]
-                    )
-
-                    notifyStateLocked()
-
-                    return .sessionStart(
-                        SessionStartResponse(
-                            displayId: Int(existing.displayID),
-                            appliedLogicalWidth: applied.logicalWidth,
-                            appliedLogicalHeight: applied.logicalHeight,
-                            hidpi: applied.hiDPI,
-                            appliedRefreshRate: applied.refreshRate,
-                            powerAssertionActive: false,
-                            requestId: request.requestId
-                        )
-                    )
-                } catch {
+                if !driver.isDisplayOnline(existing.displayID) {
                     logger.warn(
-                        "virtual_display.reconfigure_fallback",
-                        "In-place virtual display reconfiguration failed; recreating handle: \(error.localizedDescription)"
+                        "virtual_display.stale_handle_detected",
+                        "Existing virtual display handle is offline in WindowServer (possibly disabled externally); recreating immediately.",
+                        fields: ["previous_display_id": .int(Int(existing.displayID))]
                     )
+                    replacedDisplayID = existing.displayID
                     watchdog.stopMonitoring()
                     existing.invalidate()
                     activeDisplay = nil
                     activeAppliedMode = nil
                     isStreamingSession = false
+                } else {
+                    do {
+                        let applied = try existing.applyPlanInPlace(plan, true)
+                        activeAppliedMode = applied
+                        activeAppName = request.appName
+                        isStreamingSession = true
+
+                        configureWatchdogLocked(enabled: enableWatchdog)
+
+                        logger.info(
+                            "virtual_display.reconfigured_in_place",
+                            "Reconfigured persistent virtual display in place and activated as main display.",
+                            fields: [
+                                "display_id": .int(Int(existing.displayID)),
+                                "logical_width": .int(applied.logicalWidth),
+                                "logical_height": .int(applied.logicalHeight),
+                                "hidpi": .bool(applied.hiDPI),
+                                "refresh_rate": .int(applied.refreshRate),
+                                "app_name": .string(request.appName),
+                                "watchdog_enabled": .bool(enableWatchdog)
+                            ]
+                        )
+
+                        notifyStateLocked()
+
+                        return .sessionStart(
+                            SessionStartResponse(
+                                displayId: Int(existing.displayID),
+                                appliedLogicalWidth: applied.logicalWidth,
+                                appliedLogicalHeight: applied.logicalHeight,
+                                hidpi: applied.hiDPI,
+                                appliedRefreshRate: applied.refreshRate,
+                                powerAssertionActive: false,
+                                requestId: request.requestId
+                            )
+                        )
+                    } catch {
+                        logger.warn(
+                            "virtual_display.reconfigure_fallback",
+                            "In-place virtual display reconfiguration failed; recreating handle: \(error.localizedDescription)"
+                        )
+                        replacedDisplayID = existing.displayID
+                        watchdog.stopMonitoring()
+                        existing.invalidate()
+                        activeDisplay = nil
+                        activeAppliedMode = nil
+                        isStreamingSession = false
+                    }
                 }
             }
 
@@ -399,6 +473,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 topologySnapshot = driver.captureTopologySnapshot(excluding: activeDisplay?.displayID)
             }
             if let existing = activeDisplay {
+                replacedDisplayID = existing.displayID
                 watchdog.stopMonitoring()
                 existing.invalidate()
                 activeDisplay = nil
@@ -432,6 +507,20 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 )
                 activeAppName = request.appName
                 isStreamingSession = true
+
+                if persistentStandby, let previousID = replacedDisplayID, previousID != created.displayID {
+                    let hint = "Display ID changed (#\(previousID) → #\(created.displayID)); restart Sunshine if capture or mouse input stalls."
+                    sunshineRestartHint = hint
+                    logger.warn(
+                        "virtual_display.display_id_changed",
+                        hint,
+                        fields: [
+                            "previous_display_id": .int(Int(previousID)),
+                            "new_display_id": .int(Int(created.displayID)),
+                            "sunshine_restart_recommended": .bool(true)
+                        ]
+                    )
+                }
 
                 configureWatchdogLocked(enabled: enableWatchdog)
 
@@ -492,38 +581,54 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             if persistentStandby, let existing = activeDisplay {
                 let snapshotToRestore = topologySnapshot
                 topologySnapshot = nil
-                if snapshotToRestore != nil {
-                    driver.restoreTopologySnapshot(snapshotToRestore, excludingVirtualDisplayID: existing.displayID)
+                let restoredOtherMain: Bool
+                if let snapshotToRestore {
+                    restoredOtherMain = driver.restoreTopologySnapshot(
+                        snapshotToRestore,
+                        excludingVirtualDisplayID: existing.displayID,
+                        waitForVirtualDisplayOffline: false
+                    )
+                } else {
+                    restoredOtherMain = false
                 }
 
-                let stayMain = (snapshotToRestore == nil)
+                let stayMain = !restoredOtherMain
+                var standbyReverted = false
                 do {
                     let applied = try existing.applyPlanInPlace(Self.standbyPlan, stayMain)
                     activeAppliedMode = applied
+                    standbyReverted = true
                 } catch {
                     logger.warn(
-                        "virtual_display.standby_revert_warning",
-                        "Failed switching persistent display back to standby mode: \(error.localizedDescription)"
+                        "virtual_display.standby_revert_failed",
+                        "Failed switching persistent display back to standby mode; clearing stale handle: \(error.localizedDescription)",
+                        fields: ["display_id": .int(Int(existing.displayID))]
                     )
+                    existing.invalidate()
+                    activeDisplay = nil
+                    activeAppliedMode = nil
                 }
 
                 activeAppName = nil
                 isStreamingSession = false
 
-                logger.info(
-                    "virtual_display.returned_to_standby",
-                    "Streaming session stopped; persistent virtual display returned to standby.",
-                    fields: [
-                        "display_id": .int(Int(existing.displayID)),
-                        "reason": request.reason.map { .string($0) } ?? .null
-                    ]
-                )
+                if standbyReverted {
+                    logger.info(
+                        "virtual_display.returned_to_standby",
+                        "Streaming session stopped; persistent virtual display returned to standby.",
+                        fields: [
+                            "display_id": .int(Int(existing.displayID)),
+                            "stay_main": .bool(stayMain),
+                            "reason": request.reason.map { .string($0) } ?? .null
+                        ]
+                    )
+                }
 
                 notifyStateLocked()
 
                 return .sessionStop(
                     SessionStopResponse(
-                        destroyedDisplayId: nil,
+                        destroyedDisplayId: standbyReverted ? nil : Int(existing.displayID),
                         powerAssertionReleased: false,
                         requestId: request.requestId
                     )
@@ -582,10 +687,15 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         activeAppliedMode = nil
         activeAppName = nil
         isStreamingSession = false
+        sunshineRestartHint = nil
 
         let snapshotToRestore = topologySnapshot
         topologySnapshot = nil
-        driver.restoreTopologySnapshot(snapshotToRestore, excludingVirtualDisplayID: rawID)
+        driver.restoreTopologySnapshot(
+            snapshotToRestore,
+            excludingVirtualDisplayID: rawID,
+            waitForVirtualDisplayOffline: true
+        )
 
         logger.info(
             "virtual_display.destroyed",
@@ -649,7 +759,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             refreshRate: refresh,
             appName: activeAppName,
             powerAssertionActive: false,
-            isStandby: persistentStandby && !isStreamingSession
+            isStandby: persistentStandby && !isStreamingSession,
+            sunshineRestartHint: sunshineRestartHint
         )
     }
 

@@ -187,6 +187,9 @@ private struct SunDeckMenuContent: View {
 
         Text(model.ipcServerRunning ? "IPC Socket: Listening" : "IPC Socket: Stopped")
         Text("Tip: Launch SunDeck before Sunshine")
+        if let hint = model.displayState.sunshineRestartHint {
+            Text("⚠️ \(hint)")
+        }
         if let err = model.lastError {
             Text("Error: \(err)")
         }

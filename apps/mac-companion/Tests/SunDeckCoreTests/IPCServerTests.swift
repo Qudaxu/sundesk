@@ -9,6 +9,16 @@ private final class MockVirtualDisplayDriver: VirtualDisplayDriver, @unchecked S
     var invalidateCount = 0
     var restoreCount = 0
     var activeBackingCanvas: (width: Int, height: Int)?
+    var onlineDisplayIDs: Set<CGDirectDisplayID> = []
+    var simulateAllOnline = true
+    var restoreReturnValue = true
+    var lastWaitForVirtualDisplayOffline: Bool?
+    var inPlaceMakeMainHistory: [Bool] = []
+    var failNextInPlaceUpdate = false
+
+    func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
+        simulateAllOnline || onlineDisplayIDs.contains(displayID)
+    }
 
     func captureTopologySnapshot(excluding displayID: CGDirectDisplayID?) -> DisplaySnapshot? {
         DisplaySnapshot(
@@ -38,6 +48,7 @@ private final class MockVirtualDisplayDriver: VirtualDisplayDriver, @unchecked S
         activeBackingCanvas = backingCanvasSize
         let assigned = nextDisplayID
         nextDisplayID += 1
+        onlineDisplayIDs.insert(assigned)
         let maxW = max(plan.maxPixelsWide, backingCanvasSize?.width ?? plan.maxPixelsWide)
         let maxH = max(plan.maxPixelsHigh, backingCanvasSize?.height ?? plan.maxPixelsHigh)
 
@@ -49,8 +60,16 @@ private final class MockVirtualDisplayDriver: VirtualDisplayDriver, @unchecked S
             appliedRefreshRate: plan.refreshRate,
             maxPixelsWide: maxW,
             maxPixelsHigh: maxH,
-            applyPlanInPlace: { [weak self] newPlan, _ in
-                self?.inPlaceUpdateCount += 1
+            applyPlanInPlace: { [weak self] newPlan, makeMainOnUpdate in
+                guard let self else {
+                    throw NSError(domain: "mock", code: 1)
+                }
+                if self.failNextInPlaceUpdate {
+                    self.failNextInPlaceUpdate = false
+                    throw DisplayTopologyError.displayNotOnline(assigned)
+                }
+                self.inPlaceUpdateCount += 1
+                self.inPlaceMakeMainHistory.append(makeMainOnUpdate)
                 return AppliedDisplayMode(
                     logicalWidth: newPlan.targetLogicalWidth,
                     logicalHeight: newPlan.targetLogicalHeight,
@@ -61,13 +80,21 @@ private final class MockVirtualDisplayDriver: VirtualDisplayDriver, @unchecked S
                 )
             },
             invalidate: { [weak self] in
+                self?.onlineDisplayIDs.remove(assigned)
                 self?.invalidateCount += 1
             }
         )
     }
 
-    func restoreTopologySnapshot(_ snapshot: DisplaySnapshot?, excludingVirtualDisplayID: CGDirectDisplayID?) {
+    @discardableResult
+    func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool
+    ) -> Bool {
         restoreCount += 1
+        lastWaitForVirtualDisplayOffline = waitForVirtualDisplayOffline
+        return restoreReturnValue
     }
 }
 
@@ -244,6 +271,133 @@ final class IPCServerTests: XCTestCase {
         XCTAssertEqual(manager.currentState().activeDisplayId, 77)
 
         manager.shutdown()
+        XCTAssertEqual(driver.invalidateCount, 1)
+        XCTAssertNil(manager.currentState().activeDisplayId)
+    }
+
+    func testPersistentSessionStopSkipsOfflineWaitAndStaysMainWhenRestoreFails() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logger = StructuredLogger(logFileURL: tempDir.appendingPathComponent("companion.log"))
+        let driver = MockVirtualDisplayDriver()
+        driver.restoreReturnValue = false  // Simulate prior display vanished (headless)
+        let watchdog = SunshineWatchdog(disabled: true, logger: logger)
+        let manager = VirtualDisplayManager(
+            driver: driver,
+            watchdog: watchdog,
+            logger: logger,
+            persistentStandby: true
+        )
+
+        manager.ensureStandbyDisplay()
+        _ = manager.sessionStart(SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 60), enableWatchdog: false)
+        driver.inPlaceMakeMainHistory.removeAll()
+
+        let stopResponse = manager.sessionStop(SessionStopRequest(reason: "sunshine_undo"))
+        guard case .sessionStop(let res) = stopResponse else {
+            return XCTFail("Expected sessionStop response")
+        }
+        XCTAssertNil(res.destroyedDisplayId)
+        XCTAssertEqual(driver.lastWaitForVirtualDisplayOffline, false)
+        XCTAssertEqual(driver.inPlaceMakeMainHistory, [true])
+        XCTAssertTrue(manager.currentState().isStandby)
+    }
+
+    func testPersistentSessionStopYieldsMainWhenRestoreSucceeds() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logger = StructuredLogger(logFileURL: tempDir.appendingPathComponent("companion.log"))
+        let driver = MockVirtualDisplayDriver()
+        driver.restoreReturnValue = true
+        let watchdog = SunshineWatchdog(disabled: true, logger: logger)
+        let manager = VirtualDisplayManager(
+            driver: driver,
+            watchdog: watchdog,
+            logger: logger,
+            persistentStandby: true
+        )
+
+        manager.ensureStandbyDisplay()
+        _ = manager.sessionStart(SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 60), enableWatchdog: false)
+        driver.inPlaceMakeMainHistory.removeAll()
+
+        _ = manager.sessionStop(SessionStopRequest(reason: "sunshine_undo"))
+        XCTAssertEqual(driver.lastWaitForVirtualDisplayOffline, false)
+        XCTAssertEqual(driver.inPlaceMakeMainHistory, [false])
+        XCTAssertTrue(manager.currentState().isStandby)
+    }
+
+    func testSessionStartDetectsStaleOfflineHandleAndSetsSunshineRestartHint() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logURL = tempDir.appendingPathComponent("companion.log")
+        let logger = StructuredLogger(logFileURL: logURL)
+        let driver = MockVirtualDisplayDriver()
+        driver.simulateAllOnline = false
+        let watchdog = SunshineWatchdog(disabled: true, logger: logger)
+        let manager = VirtualDisplayManager(
+            driver: driver,
+            watchdog: watchdog,
+            logger: logger,
+            persistentStandby: true
+        )
+
+        manager.ensureStandbyDisplay()
+        XCTAssertEqual(manager.currentState().activeDisplayId, 77)
+        XCTAssertNil(manager.currentState().sunshineRestartHint)
+
+        // Simulate external tool (e.g. UUDisplay) disabling display #77 in WindowServer
+        driver.onlineDisplayIDs.remove(77)
+
+        let response = manager.sessionStart(
+            SessionStartRequest(clientWidth: 3120, clientHeight: 2080, clientFPS: 60),
+            enableWatchdog: false
+        )
+        guard case .sessionStart(let res) = response else {
+            return XCTFail("Expected sessionStart response")
+        }
+
+        XCTAssertEqual(res.displayId, 78)
+        XCTAssertEqual(driver.inPlaceUpdateCount, 0)
+        XCTAssertEqual(driver.invalidateCount, 1)
+        XCTAssertEqual(driver.createCount, 2)
+        let hint = try XCTUnwrap(manager.currentState().sunshineRestartHint)
+        XCTAssertTrue(hint.contains("#77"))
+        XCTAssertTrue(hint.contains("#78"))
+
+        logger.flush()
+        let logContent = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertTrue(logContent.contains("virtual_display.stale_handle_detected"))
+        XCTAssertTrue(logContent.contains("virtual_display.display_id_changed"))
+    }
+
+    func testPersistentSessionStopClearsZombieHandleWhenStandbyRevertFails() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logger = StructuredLogger(logFileURL: tempDir.appendingPathComponent("companion.log"))
+        let driver = MockVirtualDisplayDriver()
+        let watchdog = SunshineWatchdog(disabled: true, logger: logger)
+        let manager = VirtualDisplayManager(
+            driver: driver,
+            watchdog: watchdog,
+            logger: logger,
+            persistentStandby: true
+        )
+
+        manager.ensureStandbyDisplay()
+        _ = manager.sessionStart(SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 60), enableWatchdog: false)
+
+        driver.failNextInPlaceUpdate = true
+        let stopResponse = manager.sessionStop(SessionStopRequest(reason: "sunshine_undo"))
+        guard case .sessionStop(let res) = stopResponse else {
+            return XCTFail("Expected sessionStop response")
+        }
+
+        XCTAssertEqual(res.destroyedDisplayId, 77)
         XCTAssertEqual(driver.invalidateCount, 1)
         XCTAssertNil(manager.currentState().activeDisplayId)
     }
