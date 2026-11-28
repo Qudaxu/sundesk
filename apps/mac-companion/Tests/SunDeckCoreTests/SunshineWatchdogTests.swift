@@ -25,6 +25,10 @@ private final class StateBox<Value>: @unchecked Sendable {
 private final class MockDisplayDriverForWatchdog: VirtualDisplayDriver, @unchecked Sendable {
     var invalidateCount = 0
 
+    func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
+        true
+    }
+
     func captureTopologySnapshot(excluding displayID: CGDirectDisplayID?) -> DisplaySnapshot? {
         nil
     }
@@ -59,7 +63,14 @@ private final class MockDisplayDriverForWatchdog: VirtualDisplayDriver, @uncheck
         )
     }
 
-    func restoreTopologySnapshot(_ snapshot: DisplaySnapshot?, excludingVirtualDisplayID: CGDirectDisplayID?) {}
+    @discardableResult
+    func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool
+    ) -> Bool {
+        false
+    }
 }
 
 final class SunshineWatchdogTests: XCTestCase {

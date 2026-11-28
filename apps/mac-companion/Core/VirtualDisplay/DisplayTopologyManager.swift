@@ -294,11 +294,13 @@ public final class DisplayTopologyManager: Sendable {
         )
     }
 
+    @discardableResult
     public func restoreSnapshot(
         _ snapshot: DisplaySnapshot?,
-        excludingVirtualDisplayID: CGDirectDisplayID?
-    ) {
-        if let virtualID = excludingVirtualDisplayID {
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool = true
+    ) -> Bool {
+        if waitForVirtualDisplayOffline, let virtualID = excludingVirtualDisplayID {
             let deadline = Date().addingTimeInterval(1.0)
             while Date() < deadline {
                 if !onlineDisplayIDs().contains(virtualID) {
@@ -309,7 +311,7 @@ public final class DisplayTopologyManager: Sendable {
         }
 
         guard let snapshot else {
-            return
+            return false
         }
 
         let currentOnline = onlineDisplayIDs().filter { $0 != excludingVirtualDisplayID && isDisplayHealthy($0) }
@@ -318,7 +320,7 @@ public final class DisplayTopologyManager: Sendable {
                 "topology.headless_no_healthy_displays",
                 "No healthy displays remain after virtual display teardown; skipping topology restore."
             )
-            return
+            return false
         }
 
         var uuidToCurrentID: [String: CGDirectDisplayID] = [:]
@@ -331,9 +333,10 @@ public final class DisplayTopologyManager: Sendable {
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
             logger?.warn("topology.restore_begin_failed", "CGBeginDisplayConfiguration failed during restore.")
-            return
+            return false
         }
 
+        var restoredMain = false
         var restoredAny = false
         let targetMainID: CGDirectDisplayID? = {
             if let mainUUID = snapshot.mainDisplayUUID, let byUUID = uuidToCurrentID[mainUUID] {
@@ -350,8 +353,28 @@ public final class DisplayTopologyManager: Sendable {
         }()
 
         if let mainID = targetMainID {
+            // In persistent standby mode the virtual display remains online at (0, 0);
+            // shift it away first so WindowServer cleanly promotes targetMainID back to (0, 0).
+            if !waitForVirtualDisplayOffline,
+               let virtualID = excludingVirtualDisplayID,
+               isDisplayHealthy(virtualID) {
+                let virtualOrigin = CGDisplayBounds(virtualID).origin
+                if Int32(virtualOrigin.x) == 0 && Int32(virtualOrigin.y) == 0 {
+                    let shiftX = Int32(max(1, CGDisplayPixelsWide(mainID)))
+                    let shiftErr = CGConfigureDisplayOrigin(config, virtualID, shiftX, 0)
+                    if shiftErr != .success {
+                        logger?.warn(
+                            "topology.restore_shift_virtual_warning",
+                            "Failed to shift persistent virtual display away from origin during restore.",
+                            fields: ["display_id": .int(Int(virtualID)), "cg_error": .int(Int(shiftErr.rawValue))]
+                        )
+                    }
+                }
+            }
+
             let err = CGConfigureDisplayOrigin(config, mainID, 0, 0)
             if err == .success {
+                restoredMain = true
                 restoredAny = true
             }
         }
@@ -374,7 +397,7 @@ public final class DisplayTopologyManager: Sendable {
 
         guard restoredAny else {
             CGCancelDisplayConfiguration(config)
-            return
+            return false
         }
 
         let completeErr = CGCompleteDisplayConfiguration(config, .forSession)
@@ -385,7 +408,10 @@ public final class DisplayTopologyManager: Sendable {
                 "CGCompleteDisplayConfiguration failed during restore.",
                 fields: ["cg_error": .int(Int(completeErr.rawValue))]
             )
+            return false
         }
+
+        return restoredMain
     }
 
     public func onlineDisplayIDs() -> [CGDirectDisplayID] {
