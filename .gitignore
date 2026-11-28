@@ -25,6 +25,7 @@ node_modules/
 dist/
 .vite/
 *.local
+*.tsbuildinfo
 
 # Logs & local secrets
 *.log

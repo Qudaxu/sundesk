@@ -176,7 +176,8 @@ SunDeck 一键配置向导自动向 Sunshine 配置写入全局前置/后置命�
 * **专用高优先级钩子线程**：在独立 `std::thread` 中调用 `SetWindowsHookExW(WH_KEYBOARD_LL, ...)` 并运行标准 Win32 消息循环（`GetMessageW` / `DispatchMessageW`），退出时通过 `PostThreadMessageW(threadId, WM_QUIT, 0, 0)` 优雅卸载 `UnhookWindowsHookEx`。回调函数必须极快返回（微秒级），严禁在回调内做任何 I/O 或日志落盘（日志走异步队列），防止触发 Windows 300ms 超时卸载机制。
 * **防无限递归标记**：所有由本程序通过 `SendInput` 合成注入的键盘事件，必须在 `INPUT.ki.dwExtraInfo` 中写入固定魔数（`constexpr ULONG_PTR kSunDeckExtraInfo = 0x53554E44;`）。钩子回调入口处检测到 `pKb->dwExtraInfo == kSunDeckExtraInfo` 时，立刻 `return CallNextHookEx(nullptr, nCode, wParam, lParam);` 放行。
 * **焦点检测优化**：使用 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ...)` 监听系统前台窗口切换，结合 `GetWindowThreadProcessId` + `QueryFullProcessImageNameW` 判断前台进程是否为 `Moonlight.exe`，将结果写入 `std::atomic<bool> isMoonlightFocused`（`memory_order_relaxed`）。
-* **防卡键兜底（Critical）**：当 `isMoonlightFocused` 从 `true` 变为 `false`（切出窗口、Alt+Tab、锁屏）时，立即遍历本地维护的 `std::array<bool, 256> injectedKeys` 状态表，对所有仍处于按下状态的虚拟键批量构造 `KEYEVENTF_KEYUP` 调用 `SendInput` 释放，杜绝修饰键卡死。
+* **Moonlight 输入捕获兼容性（当前真机阻断）**：捕获开启时，SunDeck 的低级钩子与 Raw Input 均无法取得物理 Ctrl 按下；捕获关闭时虽能检测，但输出的 Win 组合键会被本地 Shell 抢占。窗口消息混合投递也未能形成可靠的远端 Command 组合。当前实现尚未通过 M2 真机 DoD，需要重新评估输入集成方案，详见 `docs/MILESTONE_2_PLAN.md` §4.2。
+* **防卡键兜底（Critical）**：当 `isMoonlightFocused` 从 `true` 变为 `false`（切出窗口、Alt+Tab、锁屏）时，立即遍历本地维护的 `std::array<bool, 256> injectedKeys` 状态表，对所有仍处于按下状态的虚拟键批量构造释放事件，通过 `KeyInjector` 投递（普通键 `SendInput(KEYEVENTF_KEYUP)`，修饰键 `PostMessage(WM_KEYUP)`），杜绝修饰键卡死。
 
 #### 2. 键位映射规则与模式设计
 支持热切换以下三种映射模式（快捷键如 `Right Ctrl + Right Shift + M` 切换并弹出轻提示）：

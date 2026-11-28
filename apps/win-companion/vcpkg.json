@@ -2,15 +2,19 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "sundeck-win-companion",
   "version-semver": "0.1.0",
-  "description": "SunDeck Windows Companion (C++20 + Win32 + WebView2) - dependency manifest skeleton",
+  "description": "SunDeck Windows Companion (C++20 + Win32 + WebView2) - Milestone 2 dependency manifest. License whitelist only: MIT / Apache-2.0 / BSD-2/3-Clause / ISC / Zlib / BSL-1.0. No GPL/AGPL/LGPL, no Sunshine/Moonlight code.",
+  "builtin-baseline": "e6d62cc9ce8f8d9687df14521118f2ec3c10ee6a",
   "dependencies": [
-    "boost-beast",
-    "openssl",
     "nlohmann-json",
-    "libsodium",
     "spdlog",
-    "webview2",
-    "wil",
+    {
+      "name": "webview2",
+      "platform": "windows"
+    },
+    {
+      "name": "wil",
+      "platform": "windows"
+    },
     "catch2"
   ]
 }

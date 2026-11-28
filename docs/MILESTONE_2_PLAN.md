@@ -1,6 +1,6 @@
 # SunDeck Milestone 2 实现计划：Windows 端键位映射引擎 (`apps/win-companion`)
 
-> **状态**：✅ 计划已确认（待 Windows 环境实施编码）  
+> **状态**：⚠️ 已实现并通过单元测试；真机输入集成验收阻断，详见 §4.2
 > **目标里程碑**：Milestone 2（高频痛点闭环：`apps/win-companion`）  
 > **技术栈**：`C++20 + CMake + vcpkg + MSVC + 原生 Win32 API + Edge WebView2`（前端 UI：`React 19 + TypeScript + Tailwind CSS v4`）  
 > **关联规范**：[AGENTS.md](../AGENTS.md)、[SunDeck_PRD.md](./SunDeck_PRD.md)（§6.2 & §7 Milestone 2）、[keymap.schema.json](../packages/protocol-schemas/keymap.schema.json)
@@ -14,7 +14,7 @@
 - **包含范围（Milestone 2）**：
   - `apps/win-companion/CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`：分层的 C++20 构建与依赖清单（严格白名单协议）。
   - `src/keymap/`：平台无关的纯 C++20 键位映射状态机与 `keymap_profiles.json` 配置加载/校验/原子持久化引擎（严格对齐 `keymap.schema.json`）。
-  - `src/hook/`：独立 `std::thread` 运行 `WH_KEYBOARD_LL` + `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` + `SendInput` 合成注入与失焦防卡键释放。
+  - `src/hook/`：独立 `std::thread` 运行 `WH_KEYBOARD_LL` + `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`，由 `KeyInjector` 混合投递（`PostMessage` 修饰键 + 带标记的 `SendInput` 普通键）并执行失焦防卡键释放。
   - `src/logging/`：基于 `spdlog` 异步非阻塞队列（`overrun_oldest`）的结构化轮转日志（输出至 `%LOCALAPPDATA%\SunDeck\logs\`，带敏感信息脱敏器）。
   - `src/ui/` & `src/main.cpp`：单实例互斥锁、原生 Win32 系统托盘（动态菜单 + 托盘轻提示 + `TaskbarCreated` 重建恢复）、Edge WebView2 设置窗口与 JSON `PostMessage` 双向桥接。
   - `frontend/`：基于 React 19 + TypeScript + Vite + Tailwind CSS v4 的设置页前端，由 WebView2 通过 `SetVirtualHostNameToFolderMapping` 加载（并附带无构建产物时的内置降级页）。
@@ -78,14 +78,14 @@ sequenceDiagram
         else Moonlight 聚焦的物理按键
             Hook->>Hook: KeymapEngine::ProcessKey() (栈上固定数组, 零堆分配)
             opt 需要改写或吞掉
-                Hook->>OS: SendInput(batch, dwExtraInfo=0x53554E44)
+                Hook->>OS: KeyInjector 混合投递（PostMessage 修饰键 + SendInput 普通键）
                 Hook-->>OS: return 1 (吞掉原始事件)
             end
         end
         OS->>Hook: WinEventProc(EVENT_SYSTEM_FOREGROUND)
         Hook->>Hook: QueryFullProcessImageNameW 检测 Moonlight.exe
         opt 焦点 true -> false
-            Hook->>OS: 遍历 injectedKeys[256] 批量 SendInput(KEYUP)
+            Hook->>OS: 遍历 injectedKeys[256]，KeyInjector 批量释放
             Hook->>Log: 非阻塞异步队列入队 (overrun_oldest)
             Hook->>UI: PostMessageW(WM_SUNDECK_STATE_CHANGED)
         end
@@ -118,10 +118,11 @@ sequenceDiagram
       return CallNextHookEx(nullptr, nCode, wParam, lParam);
   }
   ```
-- **合成注入规范（`KeyInjector`）**：
-  - 每条 `INPUT` 均填充 `wVk`、`wScan = MapVirtualKeyW(wVk, MAPVK_VK_TO_VSC)`、`dwExtraInfo = kSunDeckExtraInfo`。
-  - **扩展键标志（`KEYEVENTF_EXTENDEDKEY`）**：对 `VK_LWIN`、`VK_RWIN`、`VK_RCONTROL`、`VK_RMENU`、`VK_DELETE`、方向键、翻页键等扩展键必须附带 `KEYEVENTF_EXTENDEDKEY`，防止 Moonlight/SDL2 误判左右修饰键或丢弃 `Command`。
-  - **Windows 开始菜单弹出抑制**：当用户在 `Moonlight.exe` 内单点 `LWin`（或在 `mac_physical` 模式下单点 `LAlt`）且按下期间未触发其他键时，在注入 `VK_LWIN KEYUP` 前紧邻注入一条未分配虚键掩码抬起事件 `0xE8`（`KEYEVENTF_KEYUP` + `kSunDeckExtraInfo`，与 Microsoft PowerToys / AutoHotkey `#MenuMaskKey` 相同机制），阻止 `explorer.exe` 弹出开始菜单，同时向 `Moonlight.exe` 完整保留 `Command` 语义。
+- **混合投递规范（`KeyInjector`）**：
+  - 修饰键通过 `PostMessageW` 直接发往当前 Moonlight 前台窗口；普通键通过 `SendInput` 进入 Moonlight 的原始输入路径。二者不能混用“全 PostMessage”（普通键不会进入串流输入路径）或“全 SendInput”（Win 组合键会被本地 Shell 抢占）。
+  - 每条 `SendInput` 的 `INPUT` 均填充 `wVk`、`wScan = MapVirtualKeyW(wVk, MAPVK_VK_TO_VSC)`、`dwExtraInfo = kSunDeckExtraInfo`；修饰键的 `PostMessageW` 使用相同扫描码构造 `lParam`。
+  - **扩展键标志**：`SendInput` 对 `VK_DELETE`、方向键、翻页键等扩展键附带 `KEYEVENTF_EXTENDEDKEY`；`PostMessageW` 对修饰键设置 `lParam` bit 24，防止 Moonlight 误判左右修饰键或丢弃 `Command`。
+  - **Windows 开始菜单弹出抑制**：修饰键只经 `PostMessageW` 投递，Windows Shell 的逻辑输入状态不包含合成 `LWin`，因此单点也不会触发开始菜单。引擎仍生成 `0xE8` 掩码事件以保持状态机契约，`KeyInjector` 会过滤该不再需要的掩码。
 
 ---
 
@@ -133,9 +134,9 @@ sequenceDiagram
   - 结果写入 `std::atomic<bool> isMoonlightFocused_{false}`（钩子高频读使用 `memory_order_relaxed`，切换写与 UI 跨线程读使用 `release/acquire`）。
 - **失焦防卡键兜底（`true → false`）**：
   - 当 `isMoonlightFocused_` 从 `true` 变为 `false`（点击任务栏、Alt+Tab、锁屏 `Win+L`、UAC 弹窗等）时，立即调用 `KeymapEngine::OnFocusLost()`：
-    1. 遍历 `std::array<bool, 256> injectedKeys_`：先为所有仍为 `true` 的**普通键**生成 `KEYEVENTF_KEYUP`，再为所有仍为 `true` 的**修饰键**（若含 `VK_LWIN` 则先插 `0xE8` 掩码防弹开始菜单）生成 `KEYEVENTF_KEYUP`，并将对应位清零。
+    1. 遍历 `std::array<bool, 256> injectedKeys_`：先为所有仍为 `true` 的**普通键**生成释放事件，再为所有仍为 `true` 的**修饰键**生成释放事件（若含 `VK_LWIN` 则保留引擎侧 `0xE8` 掩码契约），并将对应位清零。
     2. 清空 `physicalDown_`、进行中的组合键重写表与 `Alt+Tab` 锁存状态。
-    3. 单次批量调用 `SendInput` 原子释放，彻底杜绝修饰键或字母键卡死。
+    3. 交由 `KeyInjector` 在同一批次混合释放：普通键 `SendInput(KEYEVENTF_KEYUP)`，修饰键 `PostMessageW(WM_KEYUP)`，杜绝修饰键或字母键卡死。
 - **非 Moonlight 焦点零干扰**：当 `isMoonlightFocused_ == false` 时，`LowLevelKeyboardProc` 入口直接 `CallNextHookEx` 放行，确保在记事本、桌面、浏览器中 `Win` 键和 `Ctrl+C/V` 100% 原生行为。
 
 ---
@@ -146,8 +147,8 @@ sequenceDiagram
 
 | 模式 ID | 名称 | 核心映射与状态机逻辑 |
 | :--- | :--- | :--- |
-| `uu_office`（默认） | **UU 办公习惯模式** | 1. `LWin` → 拦截并重注入 `VK_LWIN`（单点加 `0xE8` 掩码防弹开始菜单，供 Mac 作为 `⌘ Command`；`Win+Space` 触发 Mac 聚焦搜索）；`LAlt` → `⌥ Option`；`LCtrl` → `⌃ Control`。<br>2. **12 组常用办公快捷键重写**：`LCtrl + {C, V, X, Z, A, S, F, W, T, R, N, P}` → 临时抬起远程 `LCtrl`，注入 `LWin + 目标键`（支持同时按住 `Shift` 如 `Ctrl+Shift+P/F/Z/T/N/V` 透传为 `Cmd+Shift+...`）；松开目标键时恢复仍处于物理按下状态的 `LCtrl`；支持**乱序松键**（先松 `LCtrl` 再松 `C`）与长按连发无卡键。<br>3. **重做重写**：`LCtrl + Y` → 临时抬起 `LCtrl`，注入 `LWin + LShift + Z`。<br>4. **应用切换**：`intercept_system_keys = true` 时，`LAlt + Tab` → 临时抬起 `LAlt` 并**锁存** `LWin` 按下 + 注入 `Tab`，支持按住 `LAlt` 连续多次按 `Tab` 切换 Mac 应用，松开 `LAlt` 时统一释放 `LWin`。<br>5. **保留原生能力**：`LCtrl + Tab` 保留 `⌃ Control + Tab`（切标签页）；`RCtrl + C` 保留原生 `Control + C`（终端 SIGINT）；`VK_DELETE` / `VK_BACK` 原样透传。 |
-| `mac_physical` | **Mac 物理键位对齐** | 交换 `LAlt` (`VK_LMENU`) ↔ `LWin` (`VK_LWIN`)：`LAlt` 紧邻空格键输出 `VK_LWIN`（`⌘ Command`，单点加 `0xE8` 掩码防弹开始菜单），`LWin` 输出 `VK_LMENU`（`⌥ Option`）；`LCtrl` 组合键**不重写**。 |
+| `uu_office`（默认） | **UU 办公习惯模式** | 1. `LWin` → 拦截并重注入 `VK_LWIN`（由混合投递层抑制本地开始菜单，供 Mac 作为 `⌘ Command`；`Win+Space` 触发 Mac 聚焦搜索）；`LAlt` → `⌥ Option`；`LCtrl` → `⌃ Control`。<br>2. **12 组常用办公快捷键重写**：`LCtrl + {C, V, X, Z, A, S, F, W, T, R, N, P}` → 临时抬起远程 `LCtrl`，注入 `LWin + 目标键`（支持同时按住 `Shift` 如 `Ctrl+Shift+P/F/Z/T/N/V` 透传为 `Cmd+Shift+...`）；松开目标键时恢复仍处于物理按下状态的 `LCtrl`；支持**乱序松键**（先松 `LCtrl` 再松 `C`）与长按连发无卡键。<br>3. **重做重写**：`LCtrl + Y` → 临时抬起 `LCtrl`，注入 `LWin + LShift + Z`。<br>4. **应用切换**：`intercept_system_keys = true` 时，`LAlt + Tab` → 临时抬起 `LAlt` 并**锁存** `LWin` 按下 + 注入 `Tab`，支持按住 `LAlt` 连续多次按 `Tab` 切换 Mac 应用，松开 `LAlt` 时统一释放 `LWin`。<br>5. **保留原生能力**：`LCtrl + Tab` 保留 `⌃ Control + Tab`（切标签页）；`RCtrl + C` 保留原生 `Control + C`（终端 SIGINT）；`VK_DELETE` / `VK_BACK` 原样透传。 |
+| `mac_physical` | **Mac 物理键位对齐** | 交换 `LAlt` (`VK_LMENU`) ↔ `LWin` (`VK_LWIN`)：`LAlt` 紧邻空格键输出 `VK_LWIN`（`⌘ Command`，由混合投递层抑制本地开始菜单），`LWin` 输出 `VK_LMENU`（`⌥ Option`）；`LCtrl` 组合键**不重写**。 |
 | `bypass` | **直通模式 (Bypass)** | 关闭全部映射与系统键拦截，直接放行给 Moonlight 原生处理（仅保留模式热切换快捷键，便于切回）。 |
 
 - **全局热切换与临时暂停快捷键**（Moonlight 聚焦时生效，也可随时通过托盘菜单 / WebView2 设置页切换）：
@@ -176,7 +177,7 @@ sequenceDiagram
 
 ### Component 4: Windows 底层键盘钩子与焦点监控（`apps/win-companion/src/hook/`）
 - `[NEW]` `src/hook/FocusMonitor.hpp` / `.cpp`：`QueryFullProcessImageNameW` 精准判定前台进程是否为 `Moonlight.exe`。
-- `[NEW]` `src/hook/KeyInjector.hpp` / `.cpp`：栈上构造 `INPUT` 批次（含 `dwExtraInfo = kSunDeckExtraInfo`、扫描码与 `KEYEVENTF_EXTENDEDKEY`）并单次 `SendInput`。
+- `[NEW]` `src/hook/KeyInjector.hpp` / `.cpp`：混合投递引擎输出；修饰键使用带扫描码的 `PostMessageW`，普通键使用栈上构造的 `INPUT` 批次（含 `dwExtraInfo = kSunDeckExtraInfo` 与扩展键标志）调用 `SendInput`。
 - `[NEW]` `src/hook/KeyboardHookService.hpp` / `.cpp`：独立 `std::thread`、`WH_KEYBOARD_LL` + `SetWinEventHook`、无锁热切换消息与 `PostThreadMessageW(WM_QUIT)` 优雅卸载。
 
 ### Component 5: 原生 Win32 系统托盘与 WebView2 设置页（`apps/win-companion/src/ui/` & `src/main.cpp`）
@@ -229,8 +230,8 @@ ctest --test-dir apps/win-companion/build --output-on-failure
 
 ### 4.2 手工验收步骤（严格对应 PRD §7 Milestone 2 DoD #1–#4）
 
-> [!TIP]
-> 建议在 Windows 官方 Moonlight 客户端设置中，将 **“捕获系统快捷键（Capture system keyboard shortcuts）”** 设为 **“始终（Always）”** 或在全屏下测试 `Win+Space` / `Win+Tab` 等 OS 级组合键，避免 Windows Shell 自身快捷键抢占合成按键。
+> [!WARNING]
+> **2026-11-28 真机验收阻断（Moonlight 6.2.0，尚未通过 DoD）**：捕获开启时，SunDeck 的低级钩子与 Raw Input 均收不到物理 Ctrl 按下，只见到字母和 Ctrl 抬起；捕获关闭时，输入检测恢复，但统一 `SendInput` 的 `Win+A` 被 Windows 本地“快速设置”抢占。现有混合投递（`PostMessage` 修饰键 + `SendInput` 普通键）则只写入普通字母；有界同步 `SendMessageTimeoutW` 同样无效且可能超时。前台、活动和焦点窗口已确认都是同一个 `SDL_app` HWND，排除投错子窗口。必须重新评估 Moonlight 输入集成边界，不能把切换“捕获系统快捷键”当作解决方案。
 
 1. **启动与系统托盘 / WebView2 设置页检查**：
    - 运行 `apps\win-companion\build\SunDeckWinCompanion.exe`（确认同目录已自动复制 `WebView2Loader.dll` 与 `ui\index.html`）。
