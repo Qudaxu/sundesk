@@ -6,7 +6,7 @@ SunDeck is a closed-source commercial companion suite for official Sunshine (mac
 
 - `docs/SunDeck_PRD.md` — Read before planning or implementing any Milestone (product goals, HiDPI algorithm, keymap modes, Milestone DoD).
 - `docs/PROTOCOL.md` — Read before modifying Unix Socket IPC, TLS 6-digit PIN pairing, WebSocket clipboard sync, HTTP file upload, or error codes.
-- `packages/protocol-schemas/` — Authoritative JSON Schema (Draft 2020-12) definitions; validate all cross-platform wire payloads and keymap/license files against these schemas.
+- `packages/protocol-schemas/` — Authoritative JSON Schema (Draft 2020-12) definitions; validate all cross-platform wire payloads and license files against these schemas.
 
 ## Open-Source Compliance & Legal Red Lines (Mandatory)
 
@@ -28,15 +28,18 @@ Sunshine and Moonlight are **GPL-3.0**. Keep SunDeck 100% commercially clean by 
 
 1. **License Audit First**: Verify upstream license compatibility against the whitelist above before adding or updating any entry in `vcpkg.json`, `Package.swift`, or `package.json`.
 2. **Atomic Backup & Replace for Sunshine Configs**: Before modifying any Sunshine config on macOS, create an atomic backup (`sunshine.conf.bak`), write the new content to a temporary file in the same directory, and commit via atomic `rename(2)` so partial writes never break remote access.
-3. **Structured, Redacted File Logging**: Emit structured logs to `~/Library/Logs/SunDeck/` (macOS) and `%LOCALAPPDATA%\SunDeck\logs\` (Windows). Redact Bearer Tokens, pairing PINs, License Keys, and sensitive clipboard text before logging. On Windows, dispatch logs asynchronously — never perform disk/file I/O inside the `WH_KEYBOARD_LL` hook callback (300ms OS timeout risk).
+3. **Structured, Redacted File Logging**: Emit structured logs to `~/Library/Logs/SunDeck/` (macOS) and `%LOCALAPPDATA%\SunDeck\logs\` (Windows). Redact Bearer Tokens, pairing PINs, License Keys, and sensitive clipboard text before logging. On Windows, dispatch logs asynchronously so disk/file I/O never blocks UI or clipboard message handling.
 4. **Milestone-Gated Single-Step Verification**: Deliver strictly one Milestone at a time (`M1 → M2 → M3 → M4`); keep cross-milestone code out of earlier commits. Every Milestone must ship with local automated verification:
-   - macOS: CLI end-to-end simulation via `sundeck-cli` with `SUNSHINE_CLIENT_*` environment variables when Sunshine is unavailable.
-   - Windows: Catch2 v3 unit tests covering the keymap state machine, protocol payloads, and offline license verification.
+   - macOS: CLI end-to-end simulation via `sundeck-cli` with `SUNSHINE_CLIENT_*` environment variables when Sunshine is unavailable, plus `swift test` covering virtual display, B2 input, and SyncServer.
+   - Windows: Catch2 v3 unit tests covering protocol payloads, TLS pinning, clipboard anti-loop, multipart streaming, log redaction, and offline license verification.
 
 ## Critical Platform Invariants
 
 - **macOS `CGVirtualDisplay` Ownership**: `CGVirtualDisplay` instances terminate immediately when their owning process exits. `apps/mac-companion` MUST own the display handle; `apps/mac-cli` only sends an IPC request over Unix Domain Socket and exits immediately.
-- **Windows Low-Level Hook Safety**:
-  - Run `WH_KEYBOARD_LL` in a dedicated `std::thread` pumping a Win32 message loop (`GetMessageW` / `DispatchMessageW`); clean up with `PostThreadMessageW(..., WM_QUIT, ...)` + `UnhookWindowsHookEx`.
-  - Stamp all synthetic `SendInput` events with `kSunDeckExtraInfo = 0x53554E44` and bypass events carrying that tag at hook entry to prevent infinite recursion.
-  - On `Moonlight.exe` focus loss (`EVENT_SYSTEM_FOREGROUND` transition `true → false`), immediately release all tracked pressed virtual keys (`KEYEVENTF_KEYUP`) to prevent stuck modifiers.
+- **macOS B2 `CGEventTap` Safety**:
+  - Run `CGEventTap` on a dedicated `.userInteractive` thread (`CFRunLoop`), intercepting ONLY events whose `eventSourceUnixProcessID` belongs to `Sunshine` (zero interference with local physical keyboards).
+  - Stamp all synthetic `CGEvent` emissions with `eventSourceUserData = 0x53554E44` and bypass tagged events at tap entry to prevent infinite recursion.
+  - Flush all synthetic keys (`releaseAllSyntheticKeys()`) on mode switch, pause, `tapDisabledByTimeout`, and virtual display session stop.
+- **Windows Process-Boundary Companion Scope**:
+  - Do NOT install `WH_KEYBOARD_LL` hooks or call `SendInput` in `apps/win-companion` (keymapping is owned exclusively by macOS B2 `CGEventTap` + Moonlight native shortcut capture).
+  - Keep `FocusMonitor` strictly read-only (`EVENT_SYSTEM_FOREGROUND` + `QueryFullProcessImageNameW`), use `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) with 3-layer anti-loop suppression, keep global file-send `RegisterHotKey` (`Ctrl+Alt+U`) opt-in and disabled by default, store credentials via DPAPI (`CryptProtectData`), and never hook/subclass `Moonlight.exe`.

@@ -30,15 +30,15 @@
 ```
 
 ### 1.2 网络监听与双栈绑定
-- Mac 端同步服务（`apps/mac-companion/Core/SyncServer`）默认绑定双栈监听地址：`[::]:47999`（IPv6 socket 启用双栈映射，同时接收 Tailscale `100.64.0.0/10`、IPv4 局域网与公网单播 IPv6 连接）。
-- 客户端连接 IPv6 字面量时须使用方括号形式，例如 `https://[240e:xxxx::1]:47999`。
+- Mac 端同步服务（`apps/mac-companion/Core/SyncServer`）默认绑定双栈监听地址：`[::]:48100`（独立于 Sunshine 默认 `47984–48010` 端口段，IPv6 socket 启用双栈映射，同时接收 Tailscale `100.64.0.0/10`、IPv4 局域网与公网单播 IPv6 连接；端口可配置，若遇 `EADDRINUSE` 冲突支持告警与切换）。
+- 客户端连接 IPv6 字面量时须使用方括号形式，例如 `https://[240e:xxxx::1]:48100`。
 
 ### 1.3 TLS 与证书指纹校验
 - **传输加密**: 所有跨端 HTTP 与 WebSocket 通信必须走 **HTTPS / WSS**（TLS 1.2 及以上，优先 TLS 1.3），严禁明文降级。
-- **自签名证书**: Mac 端首次启动时在本地生成 ECDSA P-256 自签名 X.509 证书并持久化私钥至 macOS Keychain（或受保护应用支持目录 `0600`）。
+- **自签名证书**: Mac 端首次启动时在本地生成 ECDSA P-256 自签名 X.509 证书并持久化私钥至受保护应用支持目录 `0600`（macOS 15+ 使用 `kSecImportToMemoryOnly` 无弹窗内存加载，macOS 13–14 使用应用私有文件 Keychain）。
 - **证书指纹定义**: `cert_sha256` 为服务器叶证书 **DER 编码字节流的 SHA-256（64 位小写 Hex）**。
 - **防中间人攻击（Certificate Pinning）**:
-  - **一键配对串（推荐）**: Mac 端展示与二维码均采用 `sundeck://pair?host=<ip_or_bracketed_ipv6>&port=47999&pin=<6位数字>&fp=<64位小写Hex>` 格式；Windows 端发起 `POST /api/v1/pair` 前，在 TLS 握手阶段校验服务端叶证书指纹是否等于 `fp`，不一致则直接中止并报 `AUTH_TLS_FINGERPRINT_MISMATCH`。
+  - **一键配对串（推荐）**: Mac 端展示与二维码均采用 `sundeck://pair?host=<ip_or_bracketed_ipv6>&port=48100&pin=<6位数字>&fp=<64位小写Hex>` 格式；Windows 端发起 `POST /api/v1/pair` 前，在 TLS 握手阶段校验服务端叶证书指纹是否等于 `fp`，不一致则直接中止并报 `AUTH_TLS_FINGERPRINT_MISMATCH`。
   - **手动输入 IP + PIN（静默 TOFU）**: 用户手动输入 IP 与 6 位 PIN 码时，首次配对请求通过静默 TOFU（Trust On First Use）捕获并绑定对端证书指纹 `cert_sha256`。
   - **配对后严格 Pinning**: 配对成功后将 `cert_sha256`、`server_id` 与 `Bearer Token`（Windows 端使用 DPAPI `CryptProtectData`）持久化绑定；后续所有 HTTPS/WSS 请求必须在 TLS 验证回调中严格比对对端叶证书指纹是否等于已绑定的 `cert_sha256`，不匹配即中止连接并报 `AUTH_TLS_FINGERPRINT_MISMATCH`。
 
@@ -155,7 +155,7 @@ Sunshine 调用 `sundeck-cli` 时注入的环境变量按如下规则映射为 I
 
 ```mermaid
 sequenceDiagram
-    participant Mac as SunDeck Mac App (:47999)
+    participant Mac as SunDeck Mac App (:48100)
     participant Win as SunDeck Win App
     Mac->>Mac: 生成 6 位 CSPRNG PIN (TTL 300s) 并展示地址与指纹
     Win->>Mac: TLS 握手 + 读取服务端证书指纹 cert_sha256
@@ -224,7 +224,7 @@ Schema 定义见 [`pairing.schema.json`](../packages/protocol-schemas/pairing.sc
 ## 4. WebSocket 双向剪贴板同步与防死循环协议
 
 ### 4.1 连接握手与保活
-- **Endpoint**: `wss://<host>:47999/api/v1/ws`
+- **Endpoint**: `wss://<host>:48100/api/v1/ws`
 - **鉴权请求头**:
   - `Authorization: Bearer <token>`（必填）
   - `X-Client-Id: <uuid>`（推荐，用于服务端识别来源设备并排除回声广播）
@@ -269,7 +269,7 @@ Schema 定义见 [`clipboard.schema.json`](../packages/protocol-schemas/clipboar
   "origin_device_id": "550e8400-e29b-41d4-a716-446655440000"
 }
 ```
-3. 接收方凭同一 `Authorization: Bearer <token>` 请求 `GET https://<host>:47999/api/v1/blobs/{sha256}` 下载图片字节，校验实际 SHA-256 与消息中的 `sha256` 一致后写入本地剪贴板。
+3. 接收方凭同一 `Authorization: Bearer <token>` 请求 `GET https://<host>:48100/api/v1/blobs/{sha256}` 下载图片字节，校验实际 SHA-256 与消息中的 `sha256` 一致后写入本地剪贴板。
 
 #### (3) `clipboard_ack` — 接收确认帧
 ```json
@@ -308,7 +308,7 @@ Schema 定义见 [`clipboard.schema.json`](../packages/protocol-schemas/clipboar
 用于 Windows 端拖拽或快捷键将大文件流式直传至 Mac 端 `~/Downloads/SunDeckInbox/`。Schema 见 [`file-upload.schema.json`](../packages/protocol-schemas/file-upload.schema.json)。
 
 ### 5.1 请求规范
-- **Endpoint**: `POST https://<host>:47999/api/v1/files/upload`
+- **Endpoint**: `POST https://<host>:48100/api/v1/files/upload`
 - **鉴权**: `Authorization: Bearer <token>`（必填）
 - **Content-Type**: `multipart/form-data; boundary=...`
 - **表单字段**: 固定文件字段名 `file`（单次请求上传一个文件）。
@@ -400,5 +400,5 @@ Schema 定义见 [`clipboard.schema.json`](../packages/protocol-schemas/clipboar
 | [`pairing.schema.json`](../packages/protocol-schemas/pairing.schema.json) | 6 位 PIN 配对请求响应及 `GET /api/v1/status`（含 `license_key` 下发） |
 | [`clipboard.schema.json`](../packages/protocol-schemas/clipboard.schema.json) | WebSocket `clipboard_sync`（文本 / HTTP Blob 图片引用）、`clipboard_ack`、`ping`/`pong`/`error` |
 | [`file-upload.schema.json`](../packages/protocol-schemas/file-upload.schema.json) | Multipart 文件上传响应与 Blob 上传响应 |
-| [`keymap.schema.json`](../packages/protocol-schemas/keymap.schema.json) | Windows 端 `keymap_profiles.json` 键位映射配置 |
+| [`keymap.schema.json`](../packages/protocol-schemas/keymap.schema.json) | M2 遗留参考 Schema（Windows 本地键位模块已于 M3 移除；Mac B2 使用 `mac_input_config.json`） |
 | [`license.schema.json`](../packages/protocol-schemas/license.schema.json) | 单行文本 License Key（`SUNDECK1.<payload_b64>.<sig_b64>`）与解码 Payload 结构 |

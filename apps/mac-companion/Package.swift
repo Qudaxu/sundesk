@@ -34,7 +34,6 @@ let package = Package(
             exclude: [
                 "Power",
                 "Sunshine",
-                "SyncServer",
                 "License"
             ],
             linkerSettings: [
@@ -43,8 +42,12 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ColorSync"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("CryptoKit"),
                 .linkedFramework("Foundation"),
-                .linkedFramework("Security")
+                .linkedFramework("Network"),
+                .linkedFramework("Security"),
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(
@@ -53,6 +56,7 @@ let package = Package(
             path: "UI",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("CoreImage"),
                 .linkedFramework("SwiftUI")
             ]
         ),

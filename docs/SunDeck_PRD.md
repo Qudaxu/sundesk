@@ -14,7 +14,7 @@
 | 目标端 | 视频串流与基础交互（复用生态） | 本产品提供的商业化增强能力 |
 | :--- | :--- | :--- |
 | **macOS（被控端：Mac mini）** | 官方原版 Sunshine | **SunDeck Mac Companion**：动态 HiDPI 虚拟屏引擎、Sunshine 联动桥接、**B2 原生 `CGEventTap` 键位映射引擎 + 远程光标防消失守护**、防休眠/防黑屏守护、剪贴板/文件同步服务端、一键配置向导 |
-| **Windows（主控端）** | 官方原版 Moonlight（开启“捕获系统快捷键”） | **SunDeck Win Companion**：原生 Win32 + WebView2 伴侣、本地键位状态/配置界面（可保留作为本地直连备选，B2 模式下由 Moonlight 原生捕获并由 Mac 端精准改写）、双向剪贴板同步、快捷键/拖拽传文件、设备发现与快捷启动 |
+| **Windows（主控端）** | 官方原版 Moonlight（开启“捕获系统快捷键”） | **SunDeck Win Companion**：原生 Win32 + WebView2 伴侣（不含 `WH_KEYBOARD_LL` / `SendInput` 本地键盘钩子，键盘改写完全由 Mac 端 B2 引擎负责）、只读 `Moonlight.exe` 焦点状态检测、双向剪贴板同步、快捷键/拖拽传文件、设备发现与快捷启动 |
 | **iOS / iPadOS（移动控端）** | 官方原版 Moonlight | 无需安装额外 App 即可享受 **Mac 端自动按设备物理分辨率创建无黑边 HiDPI 虚拟屏**；后续版本通过浏览器 PWA 或轻量端补齐剪贴板/快捷指令 |
 | **HarmonyOS NEXT（鸿蒙控端）** | 社区版 Moonlight OHOS | 同 iOS，连接时由 Sunshine 上报客户端分辨率触发 Mac 端无黑边动态虚拟屏；后续通过 ArkWeb 轻壳/PWA 补齐剪贴板与文件互传 |
 
@@ -40,7 +40,7 @@ Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保�
 | 痛点领域 | 原版痛点描述 | SunDeck 解决方案 | 优先级 |
 | :--- | :--- | :--- | :--- |
 | **无头 Mac 虚拟屏与黑边** | Mac mini 不接显示器无法正常串流或分辨率发糊；手机、平板、笔记本比例各不相同导致严重黑边 | **动态 HiDPI 虚拟屏引擎**：挂钩 Sunshine `Prep Commands`，连接瞬间读取客户端宽高/帧率，动态创建匹配比例的 Retina HiDPI 虚拟屏并设为主屏；断开自动销毁，附带崩溃恢复兜底 | **P0 (MVP)** |
-| **Win → Mac 键位割裂** | 按 `Win` 键弹本地开始菜单；`Ctrl+C/V` 肌肉记忆失效；`Win/Alt` 物理位置与 Mac 键盘相反 | **焦点感知全局键盘钩子**：仅在 `Moonlight.exe` 处于前台焦点时接管键盘，拦截系统热键防穿透；内置 UU 远程默认映射、物理键位对齐、以及一键切换“办公模式（`Ctrl+C/V/X/Z/A/S/F` 重写为 `Cmd+...`）” | **P0 (MVP)** |
+| **Win → Mac 键位割裂** | 按 `Win` 键弹本地开始菜单；`Ctrl+C/V` 肌肉记忆失效；`Win/Alt` 物理位置与 Mac 键盘相反 | **Mac 端 B2 原生 `CGEventTap` 引擎**：Windows 侧开启 Moonlight 原生“捕获系统快捷键”直传原始按键；Mac 端按 `Sunshine` 进程来源与前台应用精确改写为 UU 办公模式（`Ctrl+C/V/X/Z/A/S/F` → `Cmd+...`）、物理对齐模式或直通模式，彻底免除 Windows 侧钩子冲突与杀软误报 | **P0 (MVP)** |
 | **无剪贴板与文件传输** | Sunshine/Moonlight 为游戏设计，无法跨设备复制粘贴文本/图片，也无法传文件 | **独立高速同步通道**：复用已打通的 Tailscale / IPv6 / 局域网，在 Win 与 Mac 伴侣间建立加密 WebSocket + HTTP 通道，支持文本/图片双向无感剪贴板同步，以及快捷键/拖拽文件直传 | **P1 (MVP)** |
 | **极客配置门槛高** | 装 Tailscale、查公网 IPv6、改 Sunshine 配置文件、开启 YUV 4:4:4、配对 PIN 码步骤极度劝退 | **可视化一键配置向导**：自动检测本机公网 IPv6 连通性、Tailscale 在线状态、Sunshine 安装与权限状态（录屏/辅助功能）；一键写入“办公文字锐利预设（4:4:4 + 高码率 + 自动钩子注入）” | **P1 (MVP)** |
 | **Mac 休眠断连** | Mac mini 长时间无物理键鼠输入自动休眠，导致外出无法远程连入 | **会话级电源接管**：远程连接期间通过 macOS IOKit 阻止系统与显示器休眠；支持空闲防睡眠开关 | **P1 (MVP)** |
@@ -58,7 +58,7 @@ Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保�
 | 一键写入 Sunshine 办公优化配置 | 支持 | 支持 |
 | 固定单分辨率基础虚拟屏（如 1080p） | 支持 | 支持 |
 | **动态自适应 HiDPI 虚拟屏（按设备自动无黑边 + 多设备预设）** | 不支持 | **支持** |
-| **Win-to-Mac 全局键盘钩子 + 办公模式快捷键重写** | 基础键位 | **完整办公模式 + 自定义键位方案** |
+| **Win-to-Mac 键位引擎（Mac 端 B2 办公模式 + 自定义键位方案）** | 基础键位 | **完整办公模式 + 自定义键位方案** |
 | **双向文字/图片剪贴板 + 局域网/IPv6 极速传文件** | 仅纯文本 | **图片 + 大文件拖拽传输** |
 | **离线设备授权数量** | 1 台 Mac + 1 台 Win | 1 台 Mac + 无限控制端 |
 
@@ -101,7 +101,7 @@ Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保�
 | :--- | :--- | :--- |
 | **Mac 端伴侣 (`apps/mac-companion`)** | **Swift 5.10+ / SwiftUI + Objective-C Bridging** | 必须直接调用 `CoreGraphics` 私有 API、`IOKit`、`NSPasteboard`；菜单栏常驻内存占用极低（<30MB） |
 | **Mac 端 CLI 桥接 (`apps/mac-cli`)** | **Swift（极简可执行文件）** | 供 Sunshine `Prep Commands` 调用，毫秒级发送 Unix Domain Socket 指令后立刻退出，避免阻塞 Sunshine 启动流 |
-| **Windows 端伴侣 (`apps/win-companion`)** | **C++20 + CMake + MSVC + 原生 Win32 API + WebView2**（前端 UI：React 19 + TypeScript + Tailwind CSS v4） | 原生 C++ 调用 `WH_KEYBOARD_LL` / `SendInput` 零开销、无 GC 停顿、极低延迟；系统托盘由 Win32 原生承载，配置页与悬浮窗由系统自带 Edge WebView2 渲染（零体积膨胀、100% 商业友好协议） |
+| **Windows 端伴侣 (`apps/win-companion`)** | **C++20 + CMake + MSVC + 原生 Win32 API + WebView2**（前端 UI：React 19 + TypeScript + Tailwind CSS v4） | 原生 C++ 调用 Win32 `AddClipboardFormatListener` / DPAPI / WIC 编解码与 Edge WebView2（零体积膨胀、100% 商业友好协议），**无任何 `WH_KEYBOARD_LL` / `SendInput` 键盘钩子**，降低杀软/EDR 误报风险；托盘由 Win32 原生承载，设置页由 WebView2 渲染 |
 | **Windows 端 C++ 核心依赖（vcpkg 管理）** | **Boost.Beast**（按需仅引 `boost-beast` + `openssl`，BSL-1.0 / Apache-2.0）、**nlohmann/json**（MIT）、**libsodium**（ISC，Ed25519 验签与 SHA-256）、**spdlog**（MIT）、**webview2**（BSD-3-Clause，动态 `WebView2Loader.dll` 随安装包分发）+ **wil**（MIT）、**Catch2 v3**（BSL-1.0，单元测试） | 全部为商业友好协议，支持双栈 IPv6 与 TLS 证书指纹校验，生态成熟，AI 编写与排错极友好 |
 | **跨端通信协议 (`packages/protocol-schemas`)** | **WebSocket (JSON) + HTTP/1.1 Multipart** | 零外部中间件依赖，天然支持 IPv6 (`[::]:port`) 与 Tailscale (`100.x.y.z:port`)，同时便于未来移动端浏览器直接接入 |
 | **授权验证模块** | **Ed25519 非对称离线签名**（`SUNDECK1.<payload_b64>.<sig_b64>`，买断制 `expires_at: null`） | 客户端内置公钥，Mac 端激活下发与 Win 端 `libsodium` 独立离线验签并用，无服务器依赖 |
@@ -192,24 +192,24 @@ SunDeck 一键配置向导自动向 Sunshine 配置写入全局前置/后置命�
 | **模式 2：Mac 物理键位对齐模式** | 交换 `LAlt` (`0x3A`) 与 `LCmd` (`0x37`)：`LAlt` → `⌘ Command`（紧邻空格键），`LWin` → `⌥ Option`；不重写 `LCtrl` 组合键 | 熟悉 Mac 键盘物理手感的重度 Mac/终端开发者 |
 | **模式 3：直通模式（Bypass）** | 关闭全部映射，完全保留 Moonlight 原生键位直达 macOS（仅保留热切换与暂停快捷键） | 玩游戏或排查按键冲突 |
 
-#### 3. Windows 端规则配置 Schema（`keymap_profiles.json`）与 Mac 端配置（`mac_input_config.json`）
-* Windows 端 `apps/win-companion` 保留 `packages/protocol-schemas/keymap.schema.json` 校验与 Catch2 状态机实现，供未来本地模式/直连备选；
+#### 3. Mac 端入力配置（`mac_input_config.json`）与 Windows 端定位
+* M3 起彻底移除 `apps/win-companion` 中的本地 `WH_KEYBOARD_LL` / `SendInput` 与 `src/keymap/` 状态机，Windows 端仅保留只读 `FocusMonitor` 供状态感知与同步辅助（`packages/protocol-schemas/keymap.schema.json` 保留作 M2 历史参考）；后续如需在 Win 端切换键位模式，改由 M3 TLS 通道远程通知 Mac B2 引擎；
 * Mac 端 `apps/mac-companion` 通过 `~/Library/Application Support/SunDeck/mac_input_config.json` 原子持久化 `activeMode`、`interceptAltTab`、`terminalBypassEnabled`、`cursorGuardEnabled` 与 `terminalBundleIDs`。
 
 ---
 
 ### 6.3 模块 C：跨设备加密同步协议（双向剪贴板 + 文件传输）
 
-Mac 端伴侣默认监听双栈端口（`[::]:47999`，同时接受 IPv4/Tailscale 与 IPv6 连接）。
+Mac 端伴侣默认监听双栈端口（`[::]:48100`，独立于 Sunshine 默认 `47984–48010` 端口段，同时接受 IPv4/Tailscale 与 IPv6 连接；端口可配置）。
 
 #### 1. 安全配对与鉴权（携带指纹配对串 + 静默 TOFU + 严格 Pinning）
-* **首次配对**：Mac 端生成 6 位随机 PIN 码（有效期 5 分钟）、自签名 TLS 证书指纹（`cert_sha256`）及一键配对串/二维码（`sundeck://pair?host=<ip>&port=47999&pin=<6位>&fp=<64位小写Hex>`）。
+* **首次配对**：Mac 端生成 6 位随机 PIN 码（有效期 5 分钟）、自签名 TLS 证书指纹（`cert_sha256`）及一键配对串/二维码（`sundeck://pair?host=<ip>&port=48100&pin=<6位>&fp=<64位小写Hex>`）。
   * 使用一键配对串或扫码时，Windows 端在发起 `POST /api/v1/pair` 前即预检对端证书指纹是否与 `fp` 一致。
   * 手动输入 IP（Tailscale IP 或 IPv6）与 6 位 PIN 码时，首次配对请求通过静默 TOFU 捕获并绑定服务端证书指纹。
   * 配对成功换取长期 `Bearer Token`（256-bit 随机串），Windows 端使用 DPAPI 持久化保存 `Token` 与 `cert_sha256`；若 Mac 端已激活授权，配对响应同时下发已签名 License 原件。
 * **后续通信**：所有 WebSocket 与 HTTP 请求均须携带 `Authorization: Bearer <token>`，强制 TLS 1.2+ 加密并**严格校验已绑定的 `cert_sha256`（Certificate Pinning）**，不匹配即中止连接，防止中间人攻击。
 
-#### 2. 双向剪贴板同步（WebSocket: `wss://<host>:47999/api/v1/ws`）
+#### 2. 双向剪贴板同步（WebSocket: `wss://<host>:48100/api/v1/ws`）
 * **强制双层防死循环机制**：
   * Mac 端每 300ms 轮询 `NSPasteboard.general.changeCount`；Windows 端在隐藏消息窗口中注册 `AddClipboardFormatListener` 接收 `WM_CLIPBOARDUPDATE` 事件。
   * **第 1 层（规范化内容哈希）**：写入系统剪贴板前，计算内容的 `SHA-256`（文本统一 `\r\n`→`\n`）存入 `lastReceivedHash`；本地监听触发时，若新内容哈希等于 `lastReceivedHash`，则忽略不上报。
@@ -242,7 +242,7 @@ Mac 端伴侣默认监听双栈端口（`[::]:47999`，同时接受 IPv4/Tailsca
 #### 3. 极速文件传输（HTTP Multipart）
 * **上传接口**：`POST /api/v1/files/upload`（流式写入临时文件，默认单文件上限 **4 GiB / `4294967296` 字节**，带 **URL Percent-Encoded UTF-8** 的 `X-File-Name` 与 `X-File-SHA256` 校验头）。
 * **落盘策略**：默认保存到 Mac 端 `~/Downloads/SunDeckInbox/`，同名文件采用**自动编号不覆盖**（如 `report (1).pdf`）并通过临时文件 + SHA-256 校验 + 原子 `rename(2)` 提交；保存完毕后在 Mac 端可选触发系统通知或自动在 Finder 中高亮该文件。
-* **Windows 端交互**：支持将文件拖拽到 SunDeck 悬浮小窗/托盘图标，或在资源管理器选中文件后按自定义全局快捷键一键发送至 Mac。
+* **Windows 端交互**：支持将文件拖拽到 SunDeck 设置页 / 悬浮胶囊小窗，或通过托盘文件选择器及可选全局快捷键（默认关闭，开启后在资源管理器选中文件按 `Ctrl+Alt+U` 一键发送至 Mac）。
 
 ---
 
@@ -336,13 +336,12 @@ sundeck/
 │       ├── vcpkg.json              # 依赖清单（boost-beast, openssl, nlohmann-json, libsodium, spdlog, webview2, wil, catch2）
 │       ├── src/
 │       │   ├── main.cpp            # WinMain + 系统托盘 + 隐藏消息窗口
-│       │   ├── hook/               # Win32 WH_KEYBOARD_LL + SetWinEventHook (独立 std::thread)
-│       │   ├── keymap/             # 键位状态机与办公模式组合键重写引擎
-│       │   ├── clipboard/          # Win32 WM_CLIPBOARDUPDATE 监听与读写
-│       │   ├── sync/               # TLS WebSocket/HTTP 客户端与配对管理
-│       │   ├── license/            # libsodium Ed25519 离线授权校验
-│       │   └── ui/                 # WebView2 宿主窗口与 JS/C++ Bridge
-│       ├── tests/                  # Catch2 (v3) 键位状态机与协议单元测试
+│       │   ├── hook/               # 只读 FocusMonitor (SetWinEventHook 检测 Moonlight.exe 焦点)
+│       │   ├── clipboard/          # Win32 WM_CLIPBOARDUPDATE 监听、WIC 编解码与防死循环
+│       │   ├── sync/               # TLS WebSocket/HTTP 客户端、Pinning/TOFU、DPAPI 与流式上传
+│       │   ├── license/            # libsodium Ed25519 离线授权校验 (M4)
+│       │   └── ui/                 # WebView2 宿主窗口、悬浮拖放窗与 Explorer 选定读取
+│       ├── tests/                  # Catch2 (v3) 同步协议、Pinning、防死循环与离线授权单元测试
 │       └── frontend/               # React + TypeScript + Tailwind CSS v4 配置与悬浮窗 UI
 └── scripts/
     ├── build-mac.sh                # 打包 .app / 签名 / 公证脚本

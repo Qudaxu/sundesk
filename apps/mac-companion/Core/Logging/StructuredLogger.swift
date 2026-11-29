@@ -152,9 +152,21 @@ public final class StructuredLogger: @unchecked Sendable {
         }
 
         // Scrub "pin=<digits>" query/text fragments.
-        if let pinRegex = try? NSRegularExpression(pattern: #"(?i)(pin\s*[=:]\s*)[0-9]{4,8}"#) {
+        if let pinRegex = try? NSRegularExpression(pattern: #"(?i)(pin\s*[=:]\s*"?)([0-9]{4,8})"#) {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = pinRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1[REDACTED]")
+        }
+
+        // Scrub JSON "token":"..." values.
+        if let tokenJsonRegex = try? NSRegularExpression(pattern: #"(?i)("token"\s*:\s*")([^"]+)(")"#) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = tokenJsonRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1[REDACTED]$3")
+        }
+
+        // Scrub JSON "payload_utf8":"..." clipboard contents.
+        if let payloadRegex = try? NSRegularExpression(pattern: #"(?i)("payload_utf8"\s*:\s*")((?:[^"\\]|\\.)*)(")"#) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = payloadRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1[REDACTED]$3")
         }
 
         return result

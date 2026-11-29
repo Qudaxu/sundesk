@@ -7,6 +7,7 @@ import SwiftUI
 final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var displayState: VirtualDisplayStateSnapshot = .inactive
     @Published private(set) var inputState: MacInputStateSnapshot = MacInputStateSnapshot()
+    @Published private(set) var syncState: SyncServerSnapshot = SyncServerSnapshot()
     @Published private(set) var ipcServerRunning = false
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
@@ -17,6 +18,10 @@ final class SunDeckCompanionModel: ObservableObject {
 
     fileprivate func updateInputState(_ state: MacInputStateSnapshot) {
         inputState = state
+    }
+
+    fileprivate func updateSyncState(_ state: SyncServerSnapshot) {
+        syncState = state
     }
 
     fileprivate func updateServerStatus(running: Bool, socketPath: String, error: String? = nil) {
@@ -34,6 +39,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var displayManager: VirtualDisplayManager?
     private var inputInterceptor: MacInputInterceptor?
     private var ipcServer: IPCServer?
+    private var syncServer: SyncServer?
+    private var pairingWindowController: PairingWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private var wasStreamingSession = false
 
@@ -72,6 +79,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.displayManager = manager
         self.inputInterceptor = interceptor
         self.ipcServer = server
+        self.pairingWindowController = PairingWindowController()
 
         _ = interceptor.start()
         model.updateInputState(interceptor.currentSnapshot())
@@ -87,6 +95,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 self?.model.updateServerStatus(running: false, socketPath: socketPath, error: error.localizedDescription)
             }
         }
+
+        startSyncServer(manager: manager, logger: logger)
 
         if manager.persistentStandby {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -104,9 +114,77 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         logger?.info("app.terminating", "SunDeck Mac Companion shutting down gracefully.")
+        syncServer?.stop()
         inputInterceptor?.stop()
         ipcServer?.stop()
         displayManager?.shutdown()
+    }
+
+    private func startSyncServer(manager: VirtualDisplayManager, logger: StructuredLogger) {
+        let statusProvider = SyncDisplayStatusProvider(
+            virtualDisplayActive: { [weak manager] in
+                manager?.currentState().activeDisplayId != nil
+            },
+            activeDisplayId: { [weak manager] in
+                manager?.currentState().activeDisplayId.map { Int($0) }
+            }
+        )
+
+        do {
+            let sync = try SyncServer(displayStatusProvider: statusProvider, logger: logger)
+            sync.onSnapshotChange = { [weak self] snapshot in
+                Task { @MainActor [weak self] in
+                    self?.model.updateSyncState(snapshot)
+                }
+            }
+            self.syncServer = sync
+            try sync.start()
+            model.updateSyncState(sync.currentSnapshot())
+        } catch {
+            logger.error("app.sync_start_failed", "Failed to start SyncServer: \(error.localizedDescription)")
+            if let sync = self.syncServer {
+                model.updateSyncState(sync.currentSnapshot())
+            }
+        }
+    }
+
+    func openPairingWindow() {
+        pairingWindowController?.show(model: model, delegate: self)
+    }
+
+    func refreshPairingPin() {
+        _ = syncServer?.refreshPairingPin()
+    }
+
+    func toggleClipboardSync() {
+        guard let syncServer else { return }
+        syncServer.setClipboardSyncEnabled(!model.syncState.clipboardSyncEnabled)
+    }
+
+    func changeSyncPort(_ newPort: UInt16) {
+        do {
+            try syncServer?.changePort(newPort)
+        } catch {
+            logger?.error("app.sync_port_change_failed", "Failed to bind SyncServer on port \(newPort): \(error.localizedDescription)")
+        }
+        if let syncServer {
+            model.updateSyncState(syncServer.currentSnapshot())
+        }
+    }
+
+    func revokePairedClient(clientId: String) {
+        syncServer?.revokePairedClient(clientId: clientId)
+    }
+
+    func openInboxFolder() {
+        let url = URL(fileURLWithPath: model.syncState.inboxPath, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    func revealReceivedFile(_ record: ReceivedFileRecord) {
+        let fileURL = URL(fileURLWithPath: record.savedPath, isDirectory: false)
+        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
     }
 
     func setKeymapMode(_ mode: MacKeymapMode) {
@@ -308,6 +386,41 @@ private struct SunDeckMenuContent: View {
 
         Button((model.inputState.cursorGuardEnabled ? "✓ " : "   ") + "Remote Cursor Guard") {
             delegate.toggleCursorGuard()
+        }
+
+        Divider()
+
+        if let portErr = model.syncState.portConflictError {
+            Text("⚠️ Sync Server: \(portErr)")
+            Button("Switch Sync Port to \(SyncProtocolConstants.fallbackPort)") {
+                delegate.changeSyncPort(SyncProtocolConstants.fallbackPort)
+            }
+        } else if model.syncState.isListening {
+            Text("Sync Server: [::]:\(model.syncState.listenPort) (\(model.syncState.connectedClientCount) online)")
+        } else {
+            Text("Sync Server: Stopped")
+        }
+
+        Button("Pair New Device (PIN / QR)...") {
+            delegate.openPairingWindow()
+        }
+
+        Button((model.syncState.clipboardSyncEnabled ? "✓ " : "   ") + "Clipboard Sync (Text & Image)") {
+            delegate.toggleClipboardSync()
+        }
+
+        Button("Open SunDeckInbox") {
+            delegate.openInboxFolder()
+        }
+
+        if !model.syncState.recentFiles.isEmpty {
+            Menu("Recent Received Files (\(model.syncState.recentFiles.count))") {
+                ForEach(model.syncState.recentFiles.prefix(5)) { record in
+                    Button("\(record.savedName) (\(ByteCountFormatter.string(fromByteCount: Int64(record.sizeBytes), countStyle: .file)))") {
+                        delegate.revealReceivedFile(record)
+                    }
+                }
+            }
         }
 
         Divider()

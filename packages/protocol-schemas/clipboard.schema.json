@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sundeck.local/schemas/v1/clipboard.schema.json",
   "title": "SunDeck WebSocket Clipboard Sync",
-  "description": "Bidirectional clipboard sync messages and control frames over wss://<host>:47999/api/v1/ws (images strictly via HTTP Blob references).",
+  "description": "Bidirectional clipboard sync messages and control frames over wss://<host>:48100/api/v1/ws (images strictly via HTTP Blob references).",
   "$defs": {
     "ClipboardTextSync": {
       "type": "object",
