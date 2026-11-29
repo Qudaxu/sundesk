@@ -73,7 +73,9 @@ if(WIN32)
     find_package(wil CONFIG REQUIRED)
     find_package(boost_beast CONFIG REQUIRED)
     target_sources(sundeck_win_tests PRIVATE
+        tests/MoonlightDetectorTests.cpp
         tests/SyncHttpClientTests.cpp
+        src/hook/MoonlightDetector.cpp
         src/license/LicenseStore.cpp
         src/sync/CredentialStore.cpp
         src/sync/SyncHttpClient.cpp
@@ -82,7 +84,7 @@ if(WIN32)
     target_link_libraries(sundeck_win_tests PRIVATE
         Boost::beast
         OpenSSL::SSL
-        ws2_32 crypt32 bcrypt
+        ws2_32 crypt32 bcrypt psapi
     )
     target_compile_definitions(sundeck_win_tests PRIVATE _WIN32_WINNT=0x0A00)
     find_package(unofficial-webview2 CONFIG QUIET)
@@ -107,6 +109,7 @@ if(WIN32)
         src/app.manifest
         src/app.rc
         src/hook/FocusMonitor.cpp
+        src/hook/MoonlightDetector.cpp
         src/license/LicenseStore.cpp
         src/logging/AsyncLogger.cpp
         src/clipboard/ClipboardService.cpp
@@ -131,7 +134,7 @@ if(WIN32)
         ${SUNDECK_WEBVIEW2_TARGET}
         nlohmann_json::nlohmann_json
         user32 shell32 ole32 shlwapi advapi32 dwmapi
-        ws2_32 crypt32 windowscodecs bcrypt oleaut32
+        ws2_32 crypt32 windowscodecs bcrypt oleaut32 psapi
     )
     if(NOT "${WEBVIEW2_INCLUDE_DIR}" STREQUAL "")
         target_include_directories(SunDeckWinCompanion PRIVATE ${WEBVIEW2_INCLUDE_DIR})

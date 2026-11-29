@@ -1,8 +1,8 @@
-# SunDeck Milestone 4 阶段性交接报告：Mac 端已验证通过，Windows 端待本机 MSVC 编译、Catch2 单测与联调验收
+# SunDeck Milestone 4 阶段性交接报告：Mac 已验证，Windows 编译测试通过，有效 Pro 真机下发待收尾
 
 > **更新日期**：2026-11-29  
 > **适用分支**：`main`  
-> **当前状态**：Mac 端 Phase 1/2（IOKit 防休眠、Sunshine 体检与原子配置、Ed25519 离线授权、`OnboardingWindow`、`build-mac.sh`）及 Windows 端 Phase 3/4 代码与前端资源构建均已提交；**Windows C++20 编译（MSVC + vcpkg 拉取 `libsodium`）、Catch2 v3 单元测试与双端真机 DoD 联调待在 Windows 开发机执行**。
+> **当前状态**：Mac 端 Phase 1/2 已通过 58/58 + 3/3 Swift 测试；Windows 端已在本机完成 MSVC Release 编译、前端构建及 **38/38 CTest**，WebView2 与隔离环境离线授权恢复已实测（§6）。**Mac 导入有效签名 Key 后向 Windows 自动下发并转 Pro 的真机联调仍待执行**。
 
 ---
 
@@ -26,7 +26,7 @@
 - `UI/OnboardingWindow.swift` & `UI/SunDeckApp.swift`：四步式体检向导（首次未完成且缺权限/未配钩子时自动弹出）与菜单栏防休眠/授权状态集成。
 - **Mac 验证结果**：执行 `./scripts/build-mac.sh` 全部通过——`SunDeckCoreTests` **58/58 通过**（含 `LiveIOPMAssertionDriver` 实测 `pmset -g assertions` 断言创建与释放、原子配置备份/回滚、共享向量 `V1–V7`、TLS 端到端下发）、`SunDeckCLITests` **3/3 通过**、`dist/SunDeck.app` 组装完成。
 
-### 2.2 Windows 端（已落地源码与前端构建，待 Win 本机 C++ 编译验证）
+### 2.2 Windows 端（本机 C++ 编译与单测已通过，详见 §6）
 - `apps/win-companion/vcpkg.json` & `CMakeLists.txt`：新增白名单依赖 `libsodium`（`ISC`），链接 `unofficial-sodium::sodium` 至 `sundeck_sync_core`。
 - `apps/win-companion/src/license/LicenseVerifier.{hpp,cpp}` & `LicenseStore.{hpp,cpp}`：实现 `libsodium` `crypto_sign_verify_detached` + `sodium_base642bin`（严格对齐 `license.schema.json`）及 DPAPI `%LOCALAPPDATA%\SunDeck\license.dat` 持久化；默认内置 32 字节占位公钥（与 Mac 端完全一致，无生产私钥）。
 - `apps/win-companion/src/sync/SyncClientService.{hpp,cpp}`：在 `DoPair` 与 WS 连接后 `RefreshServerStatus()`（`GET /api/v1/status`）自动接收并独立验签缓存 `license_key`；新增 `ImportManualLicense`、`ClearLocalLicense`。
@@ -36,7 +36,7 @@
 
 ---
 
-## 3. Windows Agent 接手后的待办任务
+## 3. Windows Agent 原接手待办（执行结果见 §6）
 
 1. **vcpkg 依赖拉取 + MSVC Release 构建 + Catch2 v3 全量单测**
    - 在 `apps\win-companion` 执行：
@@ -70,3 +70,29 @@
 - `diagnosing-bugs`：若 MSVC 编译（`/W4 /permissive-`）、`vcpkg` `unofficial-sodium` 链接或 Catch2 用例出现报错，按“复现 → 最小化 → 假设 → 验证 → 回归测试”排查修复。
 - `code-review`：Windows 验收通过后，对 M4 整体改动做 Standards / Spec 双轴收尾检查。
 - `tdd`：若在 Windows 侧补充 UI Bridge 或授权状态边界用例，采用测试先行补齐回归。
+
+---
+
+## 6. Windows 本机验收记录（2026-11-29）
+
+### 6.1 已通过
+
+- 在 `apps\win-companion` 使用 `D:\software\vcpkg` 执行完整 `scripts\build-win.ps1`：前端 TypeScript/Vite 构建成功，vcpkg 安装并链接 `libsodium:x64-windows@1.0.22#1`（ISC）；Visual Studio 18 / MSVC 14.51 的实际编译参数包含 `/W4 /utf-8 /permissive-`。
+- 首次编译在 `LicenseVerifier.hpp` 默认实参 `DefaultClock()` 触发 C2440；改为函数引用 `DefaultClock` 后原失败消失。最终恢复默认占位公钥后再次运行不跳过任何阶段的完整构建，产物与 `ui\`/`WebView2Loader.dll` 齐全。
+- CTest **38/38 通过（0 失败）**：保留 M3 34 项，新增 M4 4 项（V1–V7、严格/软门控、License 脱敏、DPAPI 读写回环）。
+- `SunDeckWinCompanion.exe --settings` 的 WebView2 中四步向导和离线授权卡片正常渲染；向导收起/展开、从 Mac 刷新状态、清除授权按钮可用。默认公钥最终产物已与 `192.168.3.72:48100` 的 Mac 建立 WSS。
+- 使用临时 RFC 8032 测试公钥及构建目录下独立 `LOCALAPPDATA` 验收 V1：生产 `LicenseVerifier`/`LicenseStore` 保存后新进程读取为 Pro；真实应用在无配对凭据、未连接 Mac 的重启中显示“Pro 买断永久 / Windows 本地导入”。点击清除后 UI 回到 Free 且 `license.dat` 删除。测试公钥、测试授权与一次性 harness 均已清理，真实用户凭据未读取或改写。
+- 源码检索未发现 `WH_KEYBOARD_LL`、`SendInput`、`SetWindowsHookEx` 或 `src/keymap/`；保留只读 `FocusMonitor`、DPAPI 与默认关闭的可选 `RegisterHotKey`。
+
+### 6.2 尚待完成 / 限制
+
+- 当前真实 Mac 未激活授权，`GET /api/v1/status` 刷新后 Windows 正确保持 Free/未导入；因此**有效 `license_key` 真机下发、Windows 自动验签转 `mac_sync` Pro** 尚未闭环。需在 Mac 测试构建中临时注入同一 RFC 8032 公钥并导入 V1，再点击“从 Mac 同步授权”，完成后双端均恢复默认占位公钥。
+- GUI 文本输入因另一 Computer Use 会话持续占用而未执行；畸形 Key 拒绝由 V7 Catch2 用例覆盖，但畸形输入的 WebView2 提示未单独实测。
+- 收尾审查发现既有规格缺口，未在本次 Windows 编译修复中扩大改动：V7 共享测试矩阵未完整覆盖 87 字符签名、非法 JSON、缺字段及双端额外字段；`SUNDECK_ENFORCE_LICENSE=1` 尚未在全部实际操作路径强制执行；Mac 向导缺少显式跳过语义，且全新安装时配置回滚不能恢复“无配置文件”的初始状态。
+
+### 6.3 Moonlight 自定义安装路径与向导状态修复
+
+- 新增只读 `MoonlightDetector`：保留默认安装目录检测，使用 `EnumProcesses` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` 识别运行中的自定义路径 `Moonlight.exe`；不读取 Moonlight 配置、不注入输入、不挂接窗口。
+- 已验证路径写入 `sync_settings.json` 的 `moonlight_path`，设置页提供“手动选择 Moonlight.exe”文件对话框；焦点变化不再改变已安装判定。
+- 第 2 步改用持久化的 `moonlight_optimized` 用户确认，不再以 Moonlight 聚焦或 Mac 配对状态冒充设置检查结果。
+- 新增自定义路径 Catch2 回归用例；最终完整构建 **39/39 CTest 通过**。本机实测在 Moonlight 未聚焦时仍正确显示 `D:\Moonlight\Moonlight.exe`，手动选择对话框可用，路径与第 2 步确认均可跨重启恢复；验收中的代为确认已撤销。

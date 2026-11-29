@@ -2,6 +2,8 @@
 
 #include <filesystem>
 
+#include "hook/MoonlightDetector.hpp"
+
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <exdisp.h>
@@ -69,7 +71,10 @@ std::vector<std::wstring> SelectedExplorerFiles() {
     return empty;
 }
 
-std::vector<std::wstring> ChooseFilesWithDialog(HWND owner) {
+namespace {
+
+std::vector<std::wstring> ChooseFilesWithDialogImpl(
+    HWND owner, const wchar_t* title, bool allowMultiple, const COMDLG_FILTERSPEC* filter) {
     std::vector<std::wstring> files;
     wil::com_ptr<IFileOpenDialog> dialog;
     if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -77,10 +82,12 @@ std::vector<std::wstring> ChooseFilesWithDialog(HWND owner) {
         return files;
     }
     DWORD options = 0;
-    if (FAILED(dialog->GetOptions(&options)) ||
-        FAILED(dialog->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST |
-                                  FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)) ||
-        FAILED(dialog->SetTitle(L"发送文件到 Mac")) ||
+    if (FAILED(dialog->GetOptions(&options))) return files;
+    options |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM;
+    if (allowMultiple) options |= FOS_ALLOWMULTISELECT;
+    if (FAILED(dialog->SetOptions(options)) ||
+        FAILED(dialog->SetTitle(title)) ||
+        (filter != nullptr && FAILED(dialog->SetFileTypes(1, filter))) ||
         FAILED(dialog->Show(owner))) {
         return files;
     }
@@ -98,6 +105,19 @@ std::vector<std::wstring> ChooseFilesWithDialog(HWND owner) {
         }
     }
     return files;
+}
+
+}  // namespace
+
+std::vector<std::wstring> ChooseFilesWithDialog(HWND owner) {
+    return ChooseFilesWithDialogImpl(owner, L"发送文件到 Mac", true, nullptr);
+}
+
+std::wstring ChooseMoonlightExecutableWithDialog(HWND owner) {
+    const COMDLG_FILTERSPEC filter{L"Moonlight 客户端", L"Moonlight.exe"};
+    auto files = ChooseFilesWithDialogImpl(owner, L"选择 Moonlight.exe", false, &filter);
+    if (files.empty() || !IsMoonlightExecutablePath(files.front())) return {};
+    return files.front();
 }
 
 std::vector<std::wstring> ExplorerSelectionOrDialog(HWND owner) {

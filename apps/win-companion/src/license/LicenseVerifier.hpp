@@ -73,7 +73,7 @@ public:
 
     explicit LicenseVerifier(
         std::array<unsigned char, 32> publicKey = DefaultPublicKey(),
-        Clock clock = DefaultClock());
+        Clock clock = DefaultClock);
 
     [[nodiscard]] LicenseVerificationResult Verify(std::string_view rawKey) const;
 

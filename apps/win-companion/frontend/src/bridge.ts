@@ -62,6 +62,8 @@ export interface SundeckState {
   last_error_code: string;
   moonlight_focused: boolean;
   moonlight_installed: boolean;
+  moonlight_path: string;
+  moonlight_optimized: boolean;
   clipboard_paused: boolean;
   last_clipboard: ClipboardSummary | null;
   uploads: UploadItem[];
@@ -99,6 +101,9 @@ export const setDropPill = (visible: boolean): void =>
   post({ type: 'set_drop_pill', visible });
 export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
   post({ type: 'set_hotkey', ...hotkey });
+export const chooseMoonlightPath = (): void => post({ type: 'choose_moonlight' });
+export const setMoonlightOptimized = (confirmed: boolean): void =>
+  post({ type: 'set_moonlight_optimized', confirmed });
 export const importLicense = (key: string): void => post({ type: 'import_license', key });
 export const clearLicense = (): void => post({ type: 'clear_license' });
 export const refreshStatus = (): void => post({ type: 'refresh_status' });
@@ -132,6 +137,8 @@ export const browserPreviewState: SundeckState = {
   last_error_code: '',
   moonlight_focused: true,
   moonlight_installed: true,
+  moonlight_path: 'C:\\Program Files\\Moonlight Game Streaming Project\\Moonlight.exe',
+  moonlight_optimized: true,
   clipboard_paused: false,
   last_clipboard: { direction: 'received', mime: 'image/png', size_bytes: 420150, timestamp: 1732500005 },
   uploads: [],

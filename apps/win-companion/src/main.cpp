@@ -12,6 +12,7 @@
 
 #include "clipboard/ClipboardService.hpp"
 #include "hook/FocusMonitor.hpp"
+#include "hook/MoonlightDetector.hpp"
 #include "logging/AsyncLogger.hpp"
 #include "sync/SyncClientService.hpp"
 #include "ui/AppMessages.hpp"
@@ -56,8 +57,10 @@ struct AppContext {
     std::unique_ptr<sundeck::sync::SyncClientService> sync;
     sundeck::clipboard::ClipboardService clipboard;
     std::filesystem::path settingsPath;
+    std::filesystem::path moonlightPath;
     HotkeySettings hotkey;
     bool moonlightFocused = false;
+    bool moonlightOptimized = false;
     bool clipboardPaused = false;
     bool dropPillEnabled = false;
     bool paired = false;
@@ -69,7 +72,6 @@ struct AppContext {
     std::string clientId;
     std::string lastError;
     std::string lastErrorCode;
-    bool moonlightInstalled = false;
     nlohmann::json lastClipboard = nullptr;
     nlohmann::json uploads = nlohmann::json::array();
     nlohmann::json license = {
@@ -112,6 +114,11 @@ std::wstring Utf8ToWide(std::string_view utf8) {
                               result.data(), length);
     }
     return result;
+}
+
+std::string PathToUtf8(const std::filesystem::path& path) {
+    const auto value = path.u8string();
+    return std::string(value.begin(), value.end());
 }
 
 std::string KeyName(int virtualKey) {
@@ -165,30 +172,14 @@ std::string HotkeyLabel(const HotkeySettings& hotkey) {
     return label;
 }
 
-bool DetectMoonlightInstalled() {
-    std::error_code ec;
-    const wchar_t* candidates[] = {
-        L"C:\\Program Files\\Moonlight Game Streaming Project\\Moonlight.exe",
-        L"C:\\Program Files\\Moonlight Game Streaming\\Moonlight.exe",
-        L"C:\\Program Files (x86)\\Moonlight Game Streaming\\Moonlight.exe"
-    };
-    for (const auto* path : candidates) {
-        if (std::filesystem::exists(path, ec) && !ec) return true;
-    }
-    wchar_t localAppData[MAX_PATH] = {};
-    if (::GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
-        const auto userPath = std::filesystem::path(localAppData) / L"Programs" / L"Moonlight" / L"Moonlight.exe";
-        if (std::filesystem::exists(userPath, ec) && !ec) return true;
-    }
-    return false;
-}
-
 nlohmann::json AppContext::BuildStateJson() const {
     return {{"paired", paired}, {"server_name", serverName}, {"host", host}, {"port", port},
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
             {"moonlight_focused", moonlightFocused},
-            {"moonlight_installed", moonlightInstalled || moonlightFocused},
+            {"moonlight_installed", !moonlightPath.empty()},
+            {"moonlight_path", PathToUtf8(moonlightPath)},
+            {"moonlight_optimized", moonlightOptimized},
             {"clipboard_paused", clipboardPaused},
             {"last_clipboard", lastClipboard}, {"uploads", uploads},
             {"drop_pill_visible", dropPillEnabled},
@@ -202,6 +193,8 @@ nlohmann::json AppContext::BuildStateJson() const {
 void SaveSettings(const AppContext& ctx) {
     const nlohmann::json value = {{"clipboard_paused", ctx.clipboardPaused},
                                   {"drop_pill_visible", ctx.dropPillEnabled},
+                                  {"moonlight_path", PathToUtf8(ctx.moonlightPath)},
+                                  {"moonlight_optimized", ctx.moonlightOptimized},
                                   {"hotkey", {{"enabled", ctx.hotkey.enabled}, {"ctrl", ctx.hotkey.ctrl},
                                                {"alt", ctx.hotkey.alt}, {"shift", ctx.hotkey.shift},
                                                {"win", ctx.hotkey.win}, {"virtual_key", ctx.hotkey.virtualKey}}}};
@@ -224,6 +217,10 @@ void LoadSettings(AppContext& ctx) {
         const auto value = nlohmann::json::parse(input);
         ctx.clipboardPaused = value.value("clipboard_paused", false);
         ctx.dropPillEnabled = value.value("drop_pill_visible", false);
+        ctx.moonlightOptimized = value.value("moonlight_optimized", false);
+        if (value.contains("moonlight_path") && value.at("moonlight_path").is_string()) {
+            ctx.moonlightPath = Utf8ToWide(value.at("moonlight_path").get<std::string>());
+        }
         if (value.contains("hotkey")) {
             const auto& hotkey = value.at("hotkey");
             ctx.hotkey.enabled = hotkey.value("enabled", false);
@@ -239,6 +236,8 @@ void LoadSettings(AppContext& ctx) {
         ctx.hotkey = {};
         ctx.dropPillEnabled = false;
         ctx.clipboardPaused = false;
+        ctx.moonlightPath.clear();
+        ctx.moonlightOptimized = false;
     }
 }
 
@@ -274,6 +273,22 @@ void SetClipboardPaused(AppContext& ctx, bool paused) {
 void SetDropPillVisible(AppContext& ctx, bool visible) {
     ctx.dropPillEnabled = visible;
     if (ctx.dropPill) ctx.dropPill->Show(visible);
+    SaveSettings(ctx);
+    RefreshUi(ctx);
+}
+
+void SetMoonlightOptimized(AppContext& ctx, bool confirmed) {
+    ctx.moonlightOptimized = confirmed;
+    SaveSettings(ctx);
+    RefreshUi(ctx);
+}
+
+void ChooseMoonlightPath(AppContext& ctx) {
+    auto selected = sundeck::win::ChooseMoonlightExecutableWithDialog(ctx.window);
+    if (selected.empty()) return;
+    ctx.moonlightPath = std::filesystem::path(std::move(selected));
+    ctx.lastError.clear();
+    ctx.lastErrorCode.clear();
     SaveSettings(ctx);
     RefreshUi(ctx);
 }
@@ -343,6 +358,10 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             SendFilesWithDialog(ctx);
         } else if (type == "set_drop_pill") {
             SetDropPillVisible(ctx, message.at("visible").get<bool>());
+        } else if (type == "choose_moonlight") {
+            ChooseMoonlightPath(ctx);
+        } else if (type == "set_moonlight_optimized") {
+            SetMoonlightOptimized(ctx, message.at("confirmed").get<bool>());
         } else if (type == "set_hotkey") {
             HotkeySettings candidate{message.value("enabled", false), message.value("ctrl", true),
                                      message.value("alt", true), message.value("shift", false),
@@ -514,6 +533,12 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_TIMER:
             if (wParam == kFocusTimer) {
                 const bool focused = sundeck::win::IsMoonlightForeground();
+                if (focused && ctx->moonlightPath.empty()) {
+                    if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
+                        ctx->moonlightPath = *detected;
+                        SaveSettings(*ctx);
+                    }
+                }
                 if (focused != ctx->moonlightFocused) {
                     ctx->moonlightFocused = focused;
                     RefreshUi(*ctx);
@@ -552,7 +577,17 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     sundeck::log::Log()->info("SunDeck Win Companion starting (Milestone 4)");
     LoadSettings(ctx);
-    ctx.moonlightInstalled = DetectMoonlightInstalled();
+    std::error_code moonlightPathError;
+    if (!ctx.moonlightPath.empty() &&
+        (!sundeck::win::IsMoonlightExecutablePath(ctx.moonlightPath) ||
+         !std::filesystem::is_regular_file(ctx.moonlightPath, moonlightPathError) || moonlightPathError)) {
+        ctx.moonlightPath.clear();
+    }
+    if (ctx.moonlightPath.empty()) {
+        if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
+            ctx.moonlightPath = *detected;
+        }
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

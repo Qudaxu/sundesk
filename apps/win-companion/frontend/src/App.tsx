@@ -4,9 +4,9 @@ import {
   ListChecks, LoaderCircle, Moon, MonitorCheck, RefreshCw, ShieldCheck, Trash2, Unplug, UploadCloud,
 } from 'lucide-react';
 import {
-  browserPreviewState, chooseFiles, clearLicense, importLicense, isInsideWebView, onState,
+  browserPreviewState, chooseFiles, chooseMoonlightPath, clearLicense, importLicense, isInsideWebView, onState,
   pairManual, pairWithUri, refreshStatus, requestState, sendDroppedFiles, setClipboardPaused,
-  setDropPill, setHotkey, unpair, type HotkeyState, type SundeckState,
+  setDropPill, setHotkey, setMoonlightOptimized, unpair, type HotkeyState, type SundeckState,
 } from './bridge';
 
 const emptyState: SundeckState = {
@@ -19,6 +19,8 @@ const emptyState: SundeckState = {
   sync_state: 'disconnected',
   moonlight_focused: false,
   moonlight_installed: false,
+  moonlight_path: '',
+  moonlight_optimized: false,
   last_clipboard: null,
 };
 
@@ -100,18 +102,26 @@ export default function App() {
   const isPro = state.license.status === 'valid' && state.license.tier === 'pro';
   const fingerprint = state.cert_sha256 ? `${state.cert_sha256.slice(0, 12)}…${state.cert_sha256.slice(-8)}` : '—';
 
-  const onboardingSteps = [
+  const onboardingSteps: { title: string; done: boolean; detail: string; action?: React.ReactNode }[] = [
     {
       title: '1. 安装官方原版 Moonlight 客户端',
       done: state.moonlight_installed,
       detail: state.moonlight_installed
-        ? '已检测到官方 Moonlight.exe，请保持使用官方未修改版本。'
-        : '未在默认目录检测到 Moonlight.exe，请从官方 moonlight-stream.org 下载安装。',
+        ? `已检测到 Moonlight.exe：${state.moonlight_path}`
+        : '未自动检测到 Moonlight.exe；请从官方 moonlight-stream.org 安装，或手动选择已有安装路径。',
+      action: <button type="button" onClick={chooseMoonlightPath}
+        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-slate-700">
+        <FolderOpen size={12} />手动选择 Moonlight.exe
+      </button>,
     },
     {
       title: '2. 开启 Moonlight「捕获系统快捷键」与 YUV 4:4:4',
-      done: state.moonlight_focused || state.paired,
-      detail: '在 Moonlight 设置中勾选“捕获系统快捷键（Always/Fullscreen）”以配合 Mac B2 办公键位引擎；文字锐利推荐勾选 YUV 4:4:4。',
+      done: state.moonlight_optimized,
+      detail: '请在 Moonlight 设置中开启“捕获系统快捷键（Always/Fullscreen）”与 YUV 4:4:4；完成后明确确认，配对状态不再代替设置检查。',
+      action: <button type="button" onClick={() => setMoonlightOptimized(!state.moonlight_optimized)}
+        className={`rounded-lg px-2.5 py-1.5 text-[11px] ${state.moonlight_optimized ? 'bg-emerald-500/10 text-emerald-300' : 'bg-blue-600 text-white hover:bg-blue-500'}`}>
+        {state.moonlight_optimized ? '已确认开启（点击撤销）' : '我已开启上述两项设置'}
+      </button>,
     },
     {
       title: '3. 与 Mac mini 完成 6 位 PIN TLS 配对',
@@ -168,6 +178,7 @@ export default function App() {
                 <span className={step.done ? 'text-slate-100' : 'text-amber-100'}>{step.title}</span>
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">{step.detail}</p>
+              {step.action && <div className="mt-3">{step.action}</div>}
             </div>
           ))}
         </div> : <p className="text-xs text-slate-400">向导已收起，随时可点击右上角展开核对 Moonlight 与配对步骤。</p>}
