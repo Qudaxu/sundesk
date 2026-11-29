@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Check, ChevronRight, Clipboard, FileUp, FolderOpen, Keyboard, Link2,
-  LoaderCircle, Moon, MonitorCheck, ShieldCheck, Unplug, UploadCloud,
+  Check, ChevronDown, ChevronRight, Clipboard, FileUp, FolderOpen, KeyRound, Keyboard, Link2,
+  ListChecks, LoaderCircle, Moon, MonitorCheck, RefreshCw, ShieldCheck, Trash2, Unplug, UploadCloud,
 } from 'lucide-react';
 import {
-  browserPreviewState, chooseFiles, isInsideWebView, onState, pairManual, pairWithUri,
-  requestState, sendDroppedFiles, setClipboardPaused, setDropPill, setHotkey, unpair,
-  type HotkeyState, type SundeckState,
+  browserPreviewState, chooseFiles, clearLicense, importLicense, isInsideWebView, onState,
+  pairManual, pairWithUri, refreshStatus, requestState, sendDroppedFiles, setClipboardPaused,
+  setDropPill, setHotkey, unpair, type HotkeyState, type SundeckState,
 } from './bridge';
 
 const emptyState: SundeckState = {
@@ -18,6 +18,7 @@ const emptyState: SundeckState = {
   client_id: '',
   sync_state: 'disconnected',
   moonlight_focused: false,
+  moonlight_installed: false,
   last_clipboard: null,
 };
 
@@ -36,9 +37,12 @@ function Badge({ connected, children }: { connected: boolean; children: React.Re
   </span>;
 }
 
-function Card({ title, icon, children }: { title: string; icon: React.ReactNode; children: React.ReactNode }) {
+function Card({ title, icon, right, children }: { title: string; icon: React.ReactNode; right?: React.ReactNode; children: React.ReactNode }) {
   return <section className="rounded-2xl border border-slate-700/60 bg-slate-800/45 p-5 shadow-xl shadow-black/10">
-    <h2 className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-200">{icon}{title}</h2>
+    <div className="mb-4 flex items-center justify-between gap-3">
+      <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-200">{icon}{title}</h2>
+      {right}
+    </div>
     {children}
   </section>;
 }
@@ -54,6 +58,16 @@ const connectionLabels: Record<string, string> = {
 };
 const connectionLabel = (state: string) => connectionLabels[state] ?? '未连接';
 
+function licenseBadgeLabel(state: SundeckState): string {
+  const lic = state.license;
+  if (lic.status === 'valid' && lic.tier === 'pro') {
+    return lic.perpetual ? 'Pro 买断永久' : 'Pro 限时有效';
+  }
+  if (lic.status === 'expired') return '授权已过期 (Free)';
+  if (lic.status === 'invalid_signature') return '签名无效 (Free)';
+  return lic.strict_gate_enforced ? 'Free 基础版' : 'Free（预览模式全开）';
+}
+
 export default function App() {
   const inWebView = useMemo(isInsideWebView, []);
   const [state, setState] = useState<SundeckState>(inWebView ? emptyState : browserPreviewState);
@@ -62,6 +76,8 @@ export default function App() {
   const [hostName, setHostName] = useState('');
   const [port, setPort] = useState(48100);
   const [pin, setPin] = useState('');
+  const [licenseInput, setLicenseInput] = useState('');
+  const [showOnboarding, setShowOnboarding] = useState(true);
   const [capturing, setCapturing] = useState(false);
   const [draft, setDraft] = useState<Omit<HotkeyState, 'label'>>({
     enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U',
@@ -81,7 +97,37 @@ export default function App() {
 
   const connected = state.sync_state === 'connected';
   const pairing = state.sync_state === 'pairing';
+  const isPro = state.license.status === 'valid' && state.license.tier === 'pro';
   const fingerprint = state.cert_sha256 ? `${state.cert_sha256.slice(0, 12)}…${state.cert_sha256.slice(-8)}` : '—';
+
+  const onboardingSteps = [
+    {
+      title: '1. 安装官方原版 Moonlight 客户端',
+      done: state.moonlight_installed,
+      detail: state.moonlight_installed
+        ? '已检测到官方 Moonlight.exe，请保持使用官方未修改版本。'
+        : '未在默认目录检测到 Moonlight.exe，请从官方 moonlight-stream.org 下载安装。',
+    },
+    {
+      title: '2. 开启 Moonlight「捕获系统快捷键」与 YUV 4:4:4',
+      done: state.moonlight_focused || state.paired,
+      detail: '在 Moonlight 设置中勾选“捕获系统快捷键（Always/Fullscreen）”以配合 Mac B2 办公键位引擎；文字锐利推荐勾选 YUV 4:4:4。',
+    },
+    {
+      title: '3. 与 Mac mini 完成 6 位 PIN TLS 配对',
+      done: state.paired && connected,
+      detail: state.paired
+        ? `已配对 ${state.server_name}（${connected ? 'WSS 在线' : connectionLabel(state.sync_state)}）。`
+        : '在 Mac 端打开 SunDeck 配对窗口，复制配对串或输入 Tailscale / 公网 IPv6 与 6 位 PIN。',
+    },
+    {
+      title: '4. 离线授权就绪（Free / Pro 买断）',
+      done: isPro || !state.license.strict_gate_enforced,
+      detail: isPro
+        ? 'Pro 买断授权已通过 libsodium Ed25519 本地验签并加密缓存，断网重启仍生效。'
+        : '配对后自动同步 Mac 端已激活授权；也可在下方粘贴 SUNDECK1... 离线授权码。',
+    },
+  ];
 
   return <main className="min-h-full bg-[radial-gradient(ellipse_at_top,#142441_0%,#0b1220_48%)] text-slate-100">
     <div className="mx-auto flex max-w-4xl flex-col gap-5 px-7 py-8">
@@ -90,11 +136,42 @@ export default function App() {
           <div className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-b from-blue-500 to-blue-700 shadow-lg shadow-blue-950/40"><Moon size={22} /></div>
           <div><h1 className="text-xl font-bold tracking-tight">SunDeck</h1><p className="mt-0.5 text-xs text-slate-400">Windows 同步伴侣 · 默认端口 48100</p></div>
         </div>
-        <div className="flex flex-col items-end gap-1.5"><Badge connected={connected}>{connectionLabel(state.sync_state)}</Badge><Badge connected={state.paired}>{state.paired ? '严格证书 Pinning' : 'TOFU / 指纹预检'}</Badge></div>
+        <div className="flex flex-col items-end gap-1.5">
+          <Badge connected={connected}>{connectionLabel(state.sync_state)}</Badge>
+          <div className="flex items-center gap-1.5">
+            <Badge connected={isPro}>{licenseBadgeLabel(state)}</Badge>
+            <Badge connected={state.paired}>{state.paired ? '严格证书 Pinning' : 'TOFU / 指纹预检'}</Badge>
+          </div>
+        </div>
       </header>
 
       {!inWebView && <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">普通浏览器预览模式；请从 SunDeck 托盘打开设置页以控制真实服务。</div>}
       {state.last_error && <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs leading-relaxed text-rose-200"><span className="mr-2 font-mono text-rose-300">{state.last_error_code}</span>{state.last_error}</div>}
+
+      <Card
+        title="四步快速配置向导 (Onboarding)"
+        icon={<ListChecks size={17} className="text-blue-400" />}
+        right={
+          <button type="button" onClick={() => setShowOnboarding(v => !v)}
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-900/60 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700/60">
+            {showOnboarding ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {showOnboarding ? '收起' : '展开'}
+          </button>
+        }>
+        {showOnboarding ? <div className="grid gap-2.5 sm:grid-cols-2">
+          {onboardingSteps.map(step => (
+            <div key={step.title} className="rounded-xl border border-slate-700/60 bg-slate-900/45 p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold">
+                <span className={`flex size-4 shrink-0 items-center justify-center rounded-full ${step.done ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}`}>
+                  {step.done ? <Check size={11} /> : '·'}
+                </span>
+                <span className={step.done ? 'text-slate-100' : 'text-amber-100'}>{step.title}</span>
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">{step.detail}</p>
+            </div>
+          ))}
+        </div> : <p className="text-xs text-slate-400">向导已收起，随时可点击右上角展开核对 Moonlight 与配对步骤。</p>}
+      </Card>
 
       <Card title="跨设备配对与连接" icon={<Link2 size={17} className="text-blue-400" />}>
         {state.paired ? <div className="space-y-4">
@@ -124,6 +201,59 @@ export default function App() {
           </div>}
           <p className="mt-3 text-[11px] leading-relaxed text-slate-500">配对串在 TLS 握手时强制校验指纹；手动方式仅在首次使用时信任，随后所有 HTTPS/WSS 请求均严格 Pinning。</p>
         </div>}
+      </Card>
+
+      <Card
+        title="离线授权管理（Ed25519 + DPAPI · Free + Pro 买断）"
+        icon={<KeyRound size={17} className="text-blue-400" />}
+        right={
+          state.paired && <button type="button" onClick={refreshStatus}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900/60 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700/60">
+            <RefreshCw size={12} />从 Mac 同步授权
+          </button>
+        }>
+        <div className="space-y-4">
+          <div className="grid gap-3 rounded-xl bg-slate-900/50 p-4 text-xs sm:grid-cols-3">
+            <div><dt className="text-slate-500">当前等级</dt><dd className="mt-1 font-medium text-slate-200">{licenseBadgeLabel(state)}</dd></div>
+            <div><dt className="text-slate-500">授权来源</dt><dd className="mt-1 text-slate-300">{state.license.source === 'mac_sync' ? 'Mac 端配对同步' : state.license.source === 'manual' ? 'Windows 本地导入' : '未导入'}</dd></div>
+            <div><dt className="text-slate-500">License ID</dt><dd className="mt-1 truncate font-mono text-slate-300">{state.license.license_id ?? '—'}</dd></div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <Badge connected={state.license.capabilities.dynamic_hidpi}>动态 HiDPI 虚拟屏</Badge>
+            <Badge connected={state.license.capabilities.uu_office_keymap}>UU 办公键位模式</Badge>
+            <Badge connected={state.license.capabilities.clipboard_image}>图片剪贴板同步</Badge>
+            <Badge connected={state.license.capabilities.file_upload}>4 GiB 文件直传</Badge>
+          </div>
+
+          <div className="space-y-2.5">
+            <input
+              value={licenseInput}
+              onChange={e => setLicenseInput(e.target.value)}
+              placeholder="手动导入 SUNDECK1.<payload_b64>.<sig_b64> 离线授权码"
+              className="w-full rounded-xl border border-slate-600 bg-slate-900/70 px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-blue-400"
+            />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button type="button" disabled={!licenseInput.trim()}
+                onClick={() => { importLicense(licenseInput); setLicenseInput(''); }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50">
+                <KeyRound size={13} />离线验签并加密缓存
+              </button>
+              {state.license.source !== 'none' && (
+                <button type="button" onClick={clearLicense}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/10">
+                  <Trash2 size={13} />清除本地授权
+                </button>
+              )}
+            </div>
+          </div>
+
+          {state.license_feedback && (
+            <div className={`rounded-xl border px-3.5 py-2.5 text-xs ${state.license_feedback.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-rose-500/30 bg-rose-500/10 text-rose-200'}`}>
+              {state.license_feedback.message}
+            </div>
+          )}
+        </div>
       </Card>
 
       <Card title="双向剪贴板同步" icon={<Clipboard size={17} className="text-blue-400" />}>
@@ -207,7 +337,7 @@ export default function App() {
         <p className="mt-3 text-xs leading-relaxed text-slate-500">Win→Mac 键位改写已由 Mac 端 B2 引擎全权处理。Windows 端不安装键盘钩子、不调用输入注入，也不挂接 Moonlight.exe。</p>
       </Card>
 
-      <footer className="flex items-center justify-center gap-2 pb-4 text-[11px] text-slate-600"><ShieldCheck size={13} />TLS 1.2+ · DPAPI 凭据保护 · 异步脱敏日志 · 同名文件不覆盖</footer>
+      <footer className="flex items-center justify-center gap-2 pb-4 text-[11px] text-slate-600"><ShieldCheck size={13} />TLS 1.2+ · DPAPI 凭据保护 · libsodium Ed25519 · 异步脱敏日志</footer>
     </div>
   </main>;
 }

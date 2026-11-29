@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  SunDeck Windows Companion one-shot build script (Milestone 3).
+  SunDeck Windows Companion one-shot build script (Milestone 4).
 
 .DESCRIPTION
   Pipeline (all optional stages controllable via switches):
     1. Frontend build (React 19 + TypeScript + Tailwind v4 -> frontend/dist)
-    2. CMake Release configure (Ninja + vcpkg manifest + MSVC + Boost.Beast/OpenSSL)
+    2. CMake Release configure (Ninja + vcpkg manifest + MSVC + Boost.Beast/OpenSSL/libsodium)
     3. CMake build (SunDeckWinCompanion.exe + sundeck_win_tests)
-    4. CTest run (Catch2 v3 unit tests)
+    4. CTest run (Catch2 v3 unit tests including libsodium Ed25519 license suite)
     5. Post-build validation (WebView2Loader.dll + ui\ next to the exe)
 
   The MSVC environment (vcvars64) is imported automatically via vswhere, so

@@ -26,6 +26,30 @@ export interface ClipboardSummary {
   timestamp: number;
 }
 
+export interface LicenseCapabilities {
+  dynamic_hidpi: boolean;
+  uu_office_keymap: boolean;
+  clipboard_image: boolean;
+  file_upload: boolean;
+}
+
+export interface LicenseState {
+  status: 'unlicensed' | 'valid' | 'expired' | 'invalid_signature' | 'malformed';
+  tier: 'free' | 'pro';
+  perpetual: boolean;
+  expires_at: number | null;
+  license_id: string | null;
+  source: 'none' | 'mac_sync' | 'manual';
+  strict_gate_enforced: boolean;
+  message: string;
+  capabilities: LicenseCapabilities;
+}
+
+export interface LicenseFeedback {
+  ok: boolean;
+  message: string;
+}
+
 export interface SundeckState {
   paired: boolean;
   server_name: string;
@@ -37,11 +61,14 @@ export interface SundeckState {
   last_error: string;
   last_error_code: string;
   moonlight_focused: boolean;
+  moonlight_installed: boolean;
   clipboard_paused: boolean;
   last_clipboard: ClipboardSummary | null;
   uploads: UploadItem[];
   drop_pill_visible: boolean;
   hotkey: HotkeyState;
+  license: LicenseState;
+  license_feedback: LicenseFeedback | null;
 }
 
 interface WebView2Host {
@@ -72,6 +99,9 @@ export const setDropPill = (visible: boolean): void =>
   post({ type: 'set_drop_pill', visible });
 export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
   post({ type: 'set_hotkey', ...hotkey });
+export const importLicense = (key: string): void => post({ type: 'import_license', key });
+export const clearLicense = (): void => post({ type: 'clear_license' });
+export const refreshStatus = (): void => post({ type: 'refresh_status' });
 
 export function sendDroppedFiles(files: File[]): boolean {
   const current = host();
@@ -101,9 +131,22 @@ export const browserPreviewState: SundeckState = {
   last_error: '',
   last_error_code: '',
   moonlight_focused: true,
+  moonlight_installed: true,
   clipboard_paused: false,
   last_clipboard: { direction: 'received', mime: 'image/png', size_bytes: 420150, timestamp: 1732500005 },
   uploads: [],
   drop_pill_visible: false,
   hotkey: { enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U', label: 'Ctrl+Alt+U' },
+  license: {
+    status: 'unlicensed',
+    tier: 'free',
+    perpetual: false,
+    expires_at: null,
+    license_id: null,
+    source: 'none',
+    strict_gate_enforced: false,
+    message: '',
+    capabilities: { dynamic_hidpi: true, uu_office_keymap: true, clipboard_image: true, file_upload: true },
+  },
+  license_feedback: null,
 };

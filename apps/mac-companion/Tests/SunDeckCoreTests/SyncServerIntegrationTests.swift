@@ -232,6 +232,93 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(revokeErr.error.code, .authTokenRevoked)
     }
 
+    func testSyncServerDistributesSignedLicenseOverPairAndStatusEndpoints() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-sync-lic-it-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let testPubHex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        let testVectorPro =
+            "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJpc3N1ZWRfYXQiOjE3MzI1MDAwMDAsImxpY2Vuc2VfaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJtYXhfY29udHJvbGxlcnMiOm51bGwsIm1heF9tYWNfaG9zdHMiOjEsInRpZXIiOiJwcm8ifQ.qELK7FdL7aG0DcTlj9lnVwUfPn0wv6DXNPG83-gUCLZ4jS95USmDvnwRkj6vr3rLKcjfHmZn-2ZrJQTzJFdJCw"
+
+        let pk = try XCTUnwrap(Ed25519LicenseVerifier.dataFromHex(testPubHex))
+        let verifier = try Ed25519LicenseVerifier(
+            publicKeyRaw: pk,
+            now: { Date(timeIntervalSince1970: 1_750_000_000) }
+        )
+        let licenseManager = LicenseManager(
+            storageURL: tmpRoot.appendingPathComponent("license.key"),
+            verifier: verifier,
+            strictGateEnforced: true
+        )
+        if case .activated = licenseManager.importKey(testVectorPro) {
+            // activated
+        } else {
+            return XCTFail("Expected test license to activate")
+        }
+
+        let config = SyncServerConfig(
+            listenPort: 0,
+            clipboardSyncEnabled: true,
+            notifyOnFileReceived: false,
+            revealInFinder: false,
+            inboxPath: tmpRoot.appendingPathComponent("Inbox", isDirectory: true).path,
+            serverId: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        )
+        let server = try SyncServer(
+            config: config,
+            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
+            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls", isDirectory: true),
+            pairingStorageURL: tmpRoot.appendingPathComponent("paired_clients.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
+            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.currentListeningPort()
+        let expectedFP = server.identityBundle.certSHA256
+        let (pin, _) = server.refreshPairingPin()
+
+        let pairReq = PairRequest(
+            pin: pin,
+            clientId: "550e8400-e29b-41d4-a716-446655440001",
+            clientName: "WinProTest",
+            clientOS: .windows,
+            clientVersion: "0.1.0"
+        )
+        let pairHTTP = try sendTLSHTTPRequest(
+            port: port,
+            expectedCertSHA256: expectedFP,
+            rawRequest: buildHTTPRequest(
+                method: "POST",
+                path: "/api/v1/pair",
+                headers: ["Content-Type": "application/json"],
+                body: try JSONEncoder().encode(pairReq)
+            )
+        )
+        XCTAssertEqual(pairHTTP.statusCode, 200)
+        let pairResp = try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
+        XCTAssertEqual(pairResp.licenseKey, testVectorPro)
+        XCTAssertTrue(pairResp.capabilities.clipboardImage)
+        XCTAssertTrue(pairResp.capabilities.fileUpload)
+
+        let statusHTTP = try sendTLSHTTPRequest(
+            port: port,
+            expectedCertSHA256: expectedFP,
+            rawRequest: buildHTTPRequest(
+                method: "GET",
+                path: "/api/v1/status",
+                headers: ["Authorization": "Bearer \(pairResp.token)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(statusHTTP.statusCode, 200)
+        let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
+        XCTAssertEqual(statusResp.licenseTier, "pro")
+        XCTAssertEqual(statusResp.licenseKey, testVectorPro)
+    }
+
     // MARK: - TLS Loopback Test Helpers
 
     private func makePinnedTLSParameters(expectedCertSHA256: String) -> NWParameters {

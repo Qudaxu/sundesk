@@ -49,6 +49,7 @@ public final class PairingManager: @unchecked Sendable {
     private let logger: StructuredLogger?
     private let now: () -> Date
     private let licenseKeyProvider: (@Sendable () -> String?)?
+    private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
 
     private var activePin: String?
     private var pinExpiresAt: Date?
@@ -73,7 +74,8 @@ public final class PairingManager: @unchecked Sendable {
         certSHA256: String,
         logger: StructuredLogger? = nil,
         now: @escaping () -> Date = { Date() },
-        licenseKeyProvider: (@Sendable () -> String?)? = nil
+        licenseKeyProvider: (@Sendable () -> String?)? = nil,
+        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil
     ) {
         self.storageURL = storageURL
         self.serverId = serverId
@@ -82,6 +84,7 @@ public final class PairingManager: @unchecked Sendable {
         self.logger = logger
         self.now = now
         self.licenseKeyProvider = licenseKeyProvider
+        self.licenseInfoProvider = licenseInfoProvider
         loadFromDisk()
     }
 
@@ -205,6 +208,28 @@ public final class PairingManager: @unchecked Sendable {
             ))
         }
 
+        let licenseInfo = licenseInfoProvider?() ?? SyncLicenseInfo(
+            tier: "free",
+            licenseKey: licenseKeyProvider?(),
+            capabilities: SyncCapabilities(),
+            maxControllers: nil
+        )
+
+        if let maxControllers = licenseInfo.maxControllers {
+            let distinctOtherClients = Set(clientsByTokenHash.values.map(\.clientId))
+                .subtracting([request.clientId])
+            if distinctOtherClients.count >= maxControllers {
+                logger?.warn("sync.pair_controller_limit", "Rejected pairing due to license max_controllers limit.", fields: [
+                    "max_controllers": .int(maxControllers)
+                ])
+                return .failure(IPCErrorResponse(
+                    code: .ipcPermissionDenied,
+                    message: "Controller limit (\(maxControllers)) reached under current license tier. Revoke an existing device or upgrade to Pro.",
+                    retryable: false
+                ))
+            }
+        }
+
         // Single-use PIN consumed immediately on success.
         activePin = nil
         pinExpiresAt = nil
@@ -246,8 +271,8 @@ public final class PairingManager: @unchecked Sendable {
             serverId: serverId,
             serverName: serverName,
             certSHA256: certSHA256,
-            licenseKey: licenseKeyProvider?(),
-            capabilities: SyncCapabilities()
+            licenseKey: licenseInfo.licenseKey ?? licenseKeyProvider?(),
+            capabilities: licenseInfo.capabilities
         ))
     }
 

@@ -18,6 +18,8 @@
 #include <boost/asio/io_context.hpp>
 #include <nlohmann/json.hpp>
 
+#include "license/LicenseStore.hpp"
+#include "license/LicenseVerifier.hpp"
 #include "sync/CredentialStore.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
@@ -37,7 +39,10 @@ public:
         RemoteImage onRemoteImage;
     };
 
-    SyncClientService(CredentialStore store, Callbacks callbacks);
+    SyncClientService(
+        CredentialStore store,
+        Callbacks callbacks,
+        license::LicenseStore licenseStore = license::LicenseStore::Default());
     ~SyncClientService();
     SyncClientService(const SyncClientService&) = delete;
     SyncClientService& operator=(const SyncClientService&) = delete;
@@ -47,6 +52,9 @@ public:
     void PairManual(std::string host, std::uint16_t port, std::string pin);
     void Unpair();
     void SetClipboardPaused(bool paused) noexcept;
+    void ImportManualLicense(std::string rawKey);
+    void ClearLocalLicense();
+    void RefreshServerStatus();
 
     void SendLocalText(std::string text, std::string sha256);
     void SendLocalImage(std::vector<std::byte> png, std::string sha256);
@@ -71,8 +79,13 @@ private:
                  std::optional<ErrorDetail> error = std::nullopt);
     void EnqueueJob(std::function<void()> job);
     void UploadLoop();
+    void ApplyLicenseKey(const std::string& rawKey, const std::string& source,
+                         bool persist, bool emitFeedback);
+    void EmitLicenseState();
 
     CredentialStore store_;
+    license::LicenseStore licenseStore_;
+    license::LicenseVerifier licenseVerifier_;
     Callbacks callbacks_;
     boost::asio::io_context io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> workGuard_;
@@ -80,6 +93,9 @@ private:
     std::shared_ptr<WebSocketSession> session_;
     std::mutex credentialsMutex_;
     std::optional<SyncCredentials> credentials_;
+    std::mutex licenseMutex_;
+    license::LicenseVerificationResult licenseResult_;
+    std::string licenseSource_ = "none";
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
 

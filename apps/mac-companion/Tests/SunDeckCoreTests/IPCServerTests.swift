@@ -2,6 +2,15 @@ import XCTest
 import Darwin
 @testable import SunDeckCore
 
+private final class TestNoOpPowerDriver: IOPMAssertionDriver, @unchecked Sendable {
+    private var nextID: UInt32 = 1
+    func createAssertion(kind: PowerAssertionKind, reason: String) throws -> UInt32 {
+        defer { nextID += 1 }
+        return nextID
+    }
+    func releaseAssertion(id: UInt32) -> Bool { true }
+}
+
 private final class MockVirtualDisplayDriver: VirtualDisplayDriver, @unchecked Sendable {
     var nextDisplayID: CGDirectDisplayID = 77
     var createCount = 0
@@ -160,6 +169,7 @@ final class IPCServerTests: XCTestCase {
         let manager = VirtualDisplayManager(
             driver: driver,
             watchdog: watchdog,
+            powerManager: PowerAssertionManager(driver: TestNoOpPowerDriver(), logger: logger),
             logger: logger,
             persistentStandby: false
         )
@@ -202,7 +212,7 @@ final class IPCServerTests: XCTestCase {
         XCTAssertEqual(startRes["applied_logical_width"] as? Int, 1280)
         XCTAssertEqual(startRes["applied_logical_height"] as? Int, 800)
         XCTAssertEqual(startRes["hidpi"] as? Bool, true)
-        XCTAssertEqual(startRes["power_assertion_active"] as? Bool, false)
+        XCTAssertEqual(startRes["power_assertion_active"] as? Bool, true)
 
         // 4. Larger resolution (3840x2160 > 2560x1600) in ephemeral mode replaces display cleanly
         let replaceRes = try sendNDJSON(
@@ -213,10 +223,11 @@ final class IPCServerTests: XCTestCase {
         XCTAssertEqual(replaceRes["display_id"] as? Int, 78)
         XCTAssertEqual(driver.invalidateCount, 1)
 
-        // 5. session_stop destroys active display in ephemeral mode
+        // 5. session_stop destroys active display in ephemeral mode and releases power assertion
         let stopRes = try sendNDJSON(#"{"action":"session_stop","reason":"sunshine_undo"}"#, to: socketPath)
         XCTAssertEqual(stopRes["ok"] as? Bool, true)
         XCTAssertEqual(stopRes["destroyed_display_id"] as? Int, 78)
+        XCTAssertEqual(stopRes["power_assertion_released"] as? Bool, true)
         XCTAssertEqual(driver.invalidateCount, 2)
     }
 

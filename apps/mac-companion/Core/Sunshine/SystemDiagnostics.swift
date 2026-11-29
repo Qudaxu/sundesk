@@ -1,0 +1,373 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
+import Foundation
+
+public struct PermissionDiagnostics: Equatable, Sendable {
+    public let screenRecordingGranted: Bool
+    public let accessibilityGranted: Bool
+
+    public init(screenRecordingGranted: Bool, accessibilityGranted: Bool) {
+        self.screenRecordingGranted = screenRecordingGranted
+        self.accessibilityGranted = accessibilityGranted
+    }
+
+    public var allGranted: Bool {
+        screenRecordingGranted && accessibilityGranted
+    }
+}
+
+public struct SunshineInstallDiagnostics: Equatable, Sendable {
+    public let installed: Bool
+    public let binaryPath: String?
+    public let runningPIDs: [Int32]
+    public let configPath: String
+    public let configExists: Bool
+    public let backupPath: String
+    public let backupExists: Bool
+    public let appsJSONPath: String
+    public let appsJSONExists: Bool
+    public let launchAgentPlistExists: Bool
+    public let legacyAppSupportConfigPath: String?
+
+    public var isRunning: Bool { !runningPIDs.isEmpty }
+
+    public init(
+        installed: Bool,
+        binaryPath: String?,
+        runningPIDs: [Int32],
+        configPath: String,
+        configExists: Bool,
+        backupPath: String,
+        backupExists: Bool,
+        appsJSONPath: String,
+        appsJSONExists: Bool,
+        launchAgentPlistExists: Bool,
+        legacyAppSupportConfigPath: String? = nil
+    ) {
+        self.installed = installed
+        self.binaryPath = binaryPath
+        self.runningPIDs = runningPIDs
+        self.configPath = configPath
+        self.configExists = configExists
+        self.backupPath = backupPath
+        self.backupExists = backupExists
+        self.appsJSONPath = appsJSONPath
+        self.appsJSONExists = appsJSONExists
+        self.launchAgentPlistExists = launchAgentPlistExists
+        self.legacyAppSupportConfigPath = legacyAppSupportConfigPath
+    }
+}
+
+public struct NetworkDiagnosticsSummary: Equatable, Sendable {
+    public let candidates: [CandidateNetworkAddress]
+    public let tailscaleAddresses: [CandidateNetworkAddress]
+    public let publicIPv6Addresses: [CandidateNetworkAddress]
+    public let lanIPv4Addresses: [CandidateNetworkAddress]
+
+    public var hasTailscale: Bool { !tailscaleAddresses.isEmpty }
+    public var hasPublicIPv6: Bool { !publicIPv6Addresses.isEmpty }
+    public var hasRemotePath: Bool { hasTailscale || hasPublicIPv6 }
+    public var recommendedAddress: CandidateNetworkAddress? { candidates.first }
+
+    public init(candidates: [CandidateNetworkAddress]) {
+        self.candidates = candidates
+        self.tailscaleAddresses = candidates.filter { $0.kind == .tailscaleIPv4 || $0.kind == .tailscaleIPv6 }
+        self.publicIPv6Addresses = candidates.filter { $0.kind == .publicIPv6 }
+        self.lanIPv4Addresses = candidates.filter { $0.kind == .lanIPv4 }
+    }
+}
+
+public struct FullSystemDiagnosticsReport: Equatable, Sendable {
+    public let permissions: PermissionDiagnostics
+    public let sunshine: SunshineInstallDiagnostics
+    public let network: NetworkDiagnosticsSummary
+    public let configAudit: SunshineConfigAudit
+    public let checkedAt: Date
+
+    public init(
+        permissions: PermissionDiagnostics,
+        sunshine: SunshineInstallDiagnostics,
+        network: NetworkDiagnosticsSummary,
+        configAudit: SunshineConfigAudit,
+        checkedAt: Date = Date()
+    ) {
+        self.permissions = permissions
+        self.sunshine = sunshine
+        self.network = network
+        self.configAudit = configAudit
+        self.checkedAt = checkedAt
+    }
+}
+
+public enum SystemDiagnostics {
+    public static let screenRecordingSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    )!
+    public static let accessibilitySettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    )!
+
+    public static func defaultSunshineConfigDirectory(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("sunshine", isDirectory: true)
+    }
+
+    public static func defaultSunshineConfigURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        defaultSunshineConfigDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("sunshine.conf", isDirectory: false)
+    }
+
+    public static func defaultAppsJSONURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        defaultSunshineConfigDirectory(homeDirectory: homeDirectory)
+            .appendingPathComponent("apps.json", isDirectory: false)
+    }
+
+    public static func checkPermissions() -> PermissionDiagnostics {
+        PermissionDiagnostics(
+            screenRecordingGranted: CGPreflightScreenCaptureAccess(),
+            accessibilityGranted: AXIsProcessTrusted()
+        )
+    }
+
+    @discardableResult
+    public static func requestScreenRecordingAccess() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
+    public static func requestAccessibilityPrompt() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    public static func openScreenRecordingSettings() {
+        DispatchQueue.main.async {
+            NSWorkspace.shared.open(screenRecordingSettingsURL)
+        }
+    }
+
+    public static func openAccessibilitySettings() {
+        SunshineProcessTracker.openAccessibilitySettings()
+    }
+
+    public static func findRunningSunshinePIDs() -> [Int32] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
+            return []
+        }
+
+        let count = size / MemoryLayout<kinfo_proc>.stride
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+        guard sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) == 0 else {
+            return []
+        }
+
+        let actualCount = size / MemoryLayout<kinfo_proc>.stride
+        var pids: [Int32] = []
+        for i in 0..<actualCount {
+            var comm = procs[i].kp_proc.p_comm
+            let name = withUnsafePointer(to: &comm) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name.caseInsensitiveCompare("sunshine") == .orderedSame {
+                pids.append(procs[i].kp_proc.p_pid)
+            }
+        }
+        return pids.sorted()
+    }
+
+    public static func detectSunshineInstallation(
+        configURL: URL = defaultSunshineConfigURL(),
+        appsJSONURL: URL? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default,
+        runningPIDsProvider: () -> [Int32] = { findRunningSunshinePIDs() }
+    ) -> SunshineInstallDiagnostics {
+        let resolvedAppsURL = appsJSONURL ?? configURL.deletingLastPathComponent().appendingPathComponent("apps.json")
+        let backupURL = SunshineConfigManager.backupURL(for: configURL)
+
+        var candidateBinaries = [
+            "/opt/homebrew/bin/sunshine",
+            "/usr/local/bin/sunshine",
+            "/Applications/Sunshine.app/Contents/MacOS/sunshine"
+        ]
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir), isDirectory: true)
+                    .appendingPathComponent("sunshine", isDirectory: false)
+                    .path
+                if !candidateBinaries.contains(candidate) {
+                    candidateBinaries.append(candidate)
+                }
+            }
+        }
+
+        let foundBinary = candidateBinaries.first { fileManager.isExecutableFile(atPath: $0) }
+        let appBundleExists = fileManager.fileExists(atPath: "/Applications/Sunshine.app")
+        let pids = runningPIDsProvider()
+
+        let launchAgentPlist = homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("LaunchAgents", isDirectory: true)
+            .appendingPathComponent("homebrew.mxcl.sunshine.plist", isDirectory: false)
+        let legacyConfig = homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("sunshine", isDirectory: true)
+            .appendingPathComponent("sunshine.conf", isDirectory: false)
+
+        let primaryExists = fileManager.fileExists(atPath: configURL.path)
+        let legacyExists = !primaryExists && fileManager.fileExists(atPath: legacyConfig.path)
+
+        return SunshineInstallDiagnostics(
+            installed: foundBinary != nil || appBundleExists || !pids.isEmpty,
+            binaryPath: foundBinary ?? (appBundleExists ? "/Applications/Sunshine.app" : nil),
+            runningPIDs: pids,
+            configPath: configURL.path,
+            configExists: primaryExists,
+            backupPath: backupURL.path,
+            backupExists: fileManager.fileExists(atPath: backupURL.path),
+            appsJSONPath: resolvedAppsURL.path,
+            appsJSONExists: fileManager.fileExists(atPath: resolvedAppsURL.path),
+            launchAgentPlistExists: fileManager.fileExists(atPath: launchAgentPlist.path),
+            legacyAppSupportConfigPath: legacyExists ? legacyConfig.path : nil
+        )
+    }
+
+    public static func collectFullReport(
+        configManager: SunshineConfigManager = SunshineConfigManager()
+    ) -> FullSystemDiagnosticsReport {
+        let perms = checkPermissions()
+        let sunshine = detectSunshineInstallation(
+            configURL: configManager.configURL,
+            appsJSONURL: configManager.appsJSONURL
+        )
+        let net = NetworkDiagnosticsSummary(candidates: NetworkAddressDiscovery.discoverCandidates())
+        let audit = configManager.auditCurrentConfig()
+        return FullSystemDiagnosticsReport(
+            permissions: perms,
+            sunshine: sunshine,
+            network: net,
+            configAudit: audit
+        )
+    }
+
+    /// Triggers Sunshine's official local REST restart endpoint when credentials are stored in Keychain.
+    public static func restartSunshineViaLocalREST(
+        baseURL: URL = URL(string: "https://127.0.0.1:47990")!,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        guard let credentials = loadKeychainCredentials() else {
+            completion(.failure(NSError(
+                domain: "com.sundeck.sunshine",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "未在 Keychain 找到 Sunshine 本地凭据，请通过 Web UI 或 brew services restart sunshine 重启。"]
+            )))
+            return
+        }
+
+        let authRaw = "\(credentials.username):\(credentials.password)"
+        guard let authData = authRaw.data(using: .utf8),
+              let url = URL(string: "/api/restart", relativeTo: baseURL) else {
+            completion(.failure(NSError(
+                domain: "com.sundeck.sunshine",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "无效的 Sunshine API 地址或凭据编码。"]
+            )))
+            return
+        }
+
+        let session = URLSession(
+            configuration: .ephemeral,
+            delegate: LocalhostRestartTrustDelegate(),
+            delegateQueue: nil
+        )
+        var request = URLRequest(url: url, timeoutInterval: 3.0)
+        request.httpMethod = "POST"
+        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+
+        let task = session.dataTask(with: request) { _, response, error in
+            defer { session.finishTasksAndInvalidate() }
+            if let error {
+                completion(.failure(error))
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                completion(.failure(NSError(
+                    domain: "com.sundeck.sunshine",
+                    code: 500,
+                    userInfo: [NSLocalizedDescriptionKey: "Sunshine 未返回 HTTP 响应。"]
+                )))
+                return
+            }
+            if (200..<300).contains(http.statusCode) {
+                completion(.success(()))
+            } else {
+                completion(.failure(NSError(
+                    domain: "com.sundeck.sunshine",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "Sunshine /api/restart 返回状态码 \(http.statusCode)。"]
+                )))
+            }
+        }
+        task.resume()
+    }
+
+    private static func loadKeychainCredentials() -> SunshineCredentials? {
+        let env = ProcessInfo.processInfo.environment
+        if let user = env["SUNDECK_SUNSHINE_USERNAME"],
+           let pass = env["SUNDECK_SUNSHINE_PASSWORD"],
+           !user.isEmpty, !pass.isEmpty {
+            return SunshineCredentials(username: user, password: pass)
+        }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.sundeck.sunshine.api",
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let dict = item as? [String: Any],
+              let username = dict[kSecAttrAccount as String] as? String,
+              let passwordData = dict[kSecValueData as String] as? Data,
+              let password = String(data: passwordData, encoding: .utf8),
+              !username.isEmpty, !password.isEmpty else {
+            return nil
+        }
+        return SunshineCredentials(username: username, password: password)
+    }
+}
+
+private final class LocalhostRestartTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let host = challenge.protectionSpace.host as String?,
+           (host == "127.0.0.1" || host == "localhost" || host == "::1"),
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}

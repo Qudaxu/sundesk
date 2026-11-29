@@ -69,8 +69,26 @@ struct AppContext {
     std::string clientId;
     std::string lastError;
     std::string lastErrorCode;
+    bool moonlightInstalled = false;
     nlohmann::json lastClipboard = nullptr;
     nlohmann::json uploads = nlohmann::json::array();
+    nlohmann::json license = {
+        {"status", "unlicensed"},
+        {"tier", "free"},
+        {"perpetual", false},
+        {"expires_at", nullptr},
+        {"license_id", nullptr},
+        {"source", "none"},
+        {"strict_gate_enforced", false},
+        {"message", ""},
+        {"capabilities", {
+            {"dynamic_hidpi", true},
+            {"uu_office_keymap", true},
+            {"clipboard_image", true},
+            {"file_upload", true}
+        }}
+    };
+    nlohmann::json licenseFeedback = nullptr;
 
     [[nodiscard]] nlohmann::json BuildStateJson() const;
 };
@@ -147,13 +165,35 @@ std::string HotkeyLabel(const HotkeySettings& hotkey) {
     return label;
 }
 
+bool DetectMoonlightInstalled() {
+    std::error_code ec;
+    const wchar_t* candidates[] = {
+        L"C:\\Program Files\\Moonlight Game Streaming Project\\Moonlight.exe",
+        L"C:\\Program Files\\Moonlight Game Streaming\\Moonlight.exe",
+        L"C:\\Program Files (x86)\\Moonlight Game Streaming\\Moonlight.exe"
+    };
+    for (const auto* path : candidates) {
+        if (std::filesystem::exists(path, ec) && !ec) return true;
+    }
+    wchar_t localAppData[MAX_PATH] = {};
+    if (::GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) > 0) {
+        const auto userPath = std::filesystem::path(localAppData) / L"Programs" / L"Moonlight" / L"Moonlight.exe";
+        if (std::filesystem::exists(userPath, ec) && !ec) return true;
+    }
+    return false;
+}
+
 nlohmann::json AppContext::BuildStateJson() const {
     return {{"paired", paired}, {"server_name", serverName}, {"host", host}, {"port", port},
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
-            {"moonlight_focused", moonlightFocused}, {"clipboard_paused", clipboardPaused},
+            {"moonlight_focused", moonlightFocused},
+            {"moonlight_installed", moonlightInstalled || moonlightFocused},
+            {"clipboard_paused", clipboardPaused},
             {"last_clipboard", lastClipboard}, {"uploads", uploads},
             {"drop_pill_visible", dropPillEnabled},
+            {"license", license},
+            {"license_feedback", licenseFeedback},
             {"hotkey", {{"enabled", hotkey.enabled}, {"ctrl", hotkey.ctrl}, {"alt", hotkey.alt},
                          {"shift", hotkey.shift}, {"win", hotkey.win},
                          {"key", KeyName(hotkey.virtualKey)}, {"label", HotkeyLabel(hotkey)}}}};
@@ -309,6 +349,12 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                                      message.value("win", false), 0};
             candidate.virtualKey = VirtualKeyFromName(message.at("key").get<std::string>());
             (void)ApplyHotkey(ctx, candidate);
+        } else if (type == "import_license") {
+            ctx.sync->ImportManualLicense(message.at("key").get<std::string>());
+        } else if (type == "clear_license") {
+            ctx.sync->ClearLocalLicense();
+        } else if (type == "refresh_status") {
+            ctx.sync->RefreshServerStatus();
         }
     } catch (const std::exception& error) {
         ctx.lastErrorCode = "PROTO_BAD_REQUEST";
@@ -371,6 +417,14 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.tray.ShowBalloon(L"SunDeck 同步提示", Utf8ToWide(ctx.lastError));
     } else if (type == "clipboard") {
         ctx.lastClipboard = event;
+    } else if (type == "license") {
+        nlohmann::json clean = event;
+        clean.erase("type");
+        ctx.license = std::move(clean);
+    } else if (type == "license_feedback") {
+        nlohmann::json clean = event;
+        clean.erase("type");
+        ctx.licenseFeedback = std::move(clean);
     } else if (type.starts_with("upload_")) {
         const auto id = event.value("id", "");
         auto* upload = FindUpload(ctx, id);
@@ -496,8 +550,9 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     if (!sundeck::log::Initialize((LocalAppDataSunDeck() / L"logs").wstring())) {
         sundeck::log::Log()->error("failed to open rotating log file");
     }
-    sundeck::log::Log()->info("SunDeck Win Companion starting (Milestone 3)");
+    sundeck::log::Log()->info("SunDeck Win Companion starting (Milestone 4)");
     LoadSettings(ctx);
+    ctx.moonlightInstalled = DetectMoonlightInstalled();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

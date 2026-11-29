@@ -8,6 +8,9 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var displayState: VirtualDisplayStateSnapshot = .inactive
     @Published private(set) var inputState: MacInputStateSnapshot = MacInputStateSnapshot()
     @Published private(set) var syncState: SyncServerSnapshot = SyncServerSnapshot()
+    @Published private(set) var powerState: PowerAssertionSnapshot = PowerAssertionSnapshot()
+    @Published private(set) var licenseState: LicenseStatusSnapshot = LicenseStatusSnapshot()
+    @Published private(set) var diagnostics: FullSystemDiagnosticsReport = SystemDiagnostics.collectFullReport()
     @Published private(set) var ipcServerRunning = false
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
@@ -24,6 +27,18 @@ final class SunDeckCompanionModel: ObservableObject {
         syncState = state
     }
 
+    fileprivate func updatePowerState(_ state: PowerAssertionSnapshot) {
+        powerState = state
+    }
+
+    fileprivate func updateLicenseState(_ state: LicenseStatusSnapshot) {
+        licenseState = state
+    }
+
+    fileprivate func updateDiagnostics(_ report: FullSystemDiagnosticsReport) {
+        diagnostics = report
+    }
+
     fileprivate func updateServerStatus(running: Bool, socketPath: String, error: String? = nil) {
         self.ipcServerRunning = running
         self.socketPath = socketPath
@@ -33,6 +48,8 @@ final class SunDeckCompanionModel: ObservableObject {
 
 @MainActor
 final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
+    private static let onboardingCompletedDefaultsKey = "SunDeckOnboardingCompleted"
+
     let model = SunDeckCompanionModel()
 
     private var logger: StructuredLogger?
@@ -40,7 +57,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var inputInterceptor: MacInputInterceptor?
     private var ipcServer: IPCServer?
     private var syncServer: SyncServer?
+    private var licenseManager: LicenseManager?
+    private var sunshineConfigManager: SunshineConfigManager?
     private var pairingWindowController: PairingWindowController?
+    private var onboardingWindowController: OnboardingWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private var wasStreamingSession = false
 
@@ -49,9 +69,37 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
         let logURL = StructuredLogger.defaultLogFileURL(fileName: "companion.log")
         let logger = StructuredLogger(logFileURL: logURL, component: "mac-companion")
-        let manager = VirtualDisplayManager(logger: logger)
+        let licenseMgr = LicenseManager(logger: logger)
+        let sunshineMgr = SunshineConfigManager(logger: logger)
+        let powerMgr = PowerAssertionManager(logger: logger)
+        let manager = VirtualDisplayManager(
+            powerManager: powerMgr,
+            dynamicHiDPIAllowed: { [weak licenseMgr] in
+                licenseMgr?.currentSnapshot().entitlements.dynamicHiDPI ?? true
+            },
+            logger: logger
+        )
         let interceptor = MacInputInterceptor(logger: logger)
         let socketPath = IPCServer.defaultSocketPath()
+
+        model.updateLicenseState(licenseMgr.currentSnapshot())
+        model.updatePowerState(powerMgr.currentSnapshot())
+
+        powerMgr.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.model.updatePowerState(state)
+            }
+        }
+
+        licenseMgr.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.model.updateLicenseState(state)
+                if !state.entitlements.uuOfficeKeymap, self.model.inputState.activeMode == .uuOffice {
+                    self.inputInterceptor?.setMode(.macPhysical)
+                }
+            }
+        }
 
         interceptor.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
@@ -79,7 +127,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.displayManager = manager
         self.inputInterceptor = interceptor
         self.ipcServer = server
+        self.licenseManager = licenseMgr
+        self.sunshineConfigManager = sunshineMgr
         self.pairingWindowController = PairingWindowController()
+        self.onboardingWindowController = OnboardingWindowController()
 
         _ = interceptor.start()
         model.updateInputState(interceptor.currentSnapshot())
@@ -96,7 +147,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        startSyncServer(manager: manager, logger: logger)
+        startSyncServer(manager: manager, licenseManager: licenseMgr, logger: logger)
 
         if manager.persistentStandby {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -105,10 +156,14 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         installSignalHandlers()
+        refreshDiagnostics()
+        maybeAutoPresentOnboarding()
+
         logger.info("app.launched", "SunDeck Mac Companion launched.", fields: [
             "version": .string(SunDeckVersion.current),
             "socket_path": .string(socketPath),
-            "persistent_standby": .bool(manager.persistentStandby)
+            "persistent_standby": .bool(manager.persistentStandby),
+            "tier": .string(licenseMgr.currentSnapshot().effectiveTier.rawValue)
         ])
     }
 
@@ -120,7 +175,11 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         displayManager?.shutdown()
     }
 
-    private func startSyncServer(manager: VirtualDisplayManager, logger: StructuredLogger) {
+    private func startSyncServer(
+        manager: VirtualDisplayManager,
+        licenseManager: LicenseManager,
+        logger: StructuredLogger
+    ) {
         let statusProvider = SyncDisplayStatusProvider(
             virtualDisplayActive: { [weak manager] in
                 manager?.currentState().activeDisplayId != nil
@@ -131,7 +190,16 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         )
 
         do {
-            let sync = try SyncServer(displayStatusProvider: statusProvider, logger: logger)
+            let sync = try SyncServer(
+                displayStatusProvider: statusProvider,
+                logger: logger,
+                licenseKeyProvider: { [weak licenseManager] in
+                    licenseManager?.activeLicenseKeyForDistribution()
+                },
+                licenseInfoProvider: { [weak licenseManager] in
+                    licenseManager?.syncLicenseInfo() ?? SyncLicenseInfo()
+                }
+            )
             sync.onSnapshotChange = { [weak self] snapshot in
                 Task { @MainActor [weak self] in
                     self?.model.updateSyncState(snapshot)
@@ -208,6 +276,79 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func openAccessibilitySettings() {
         SunshineProcessTracker.openAccessibilitySettings()
+    }
+
+    func openScreenRecordingSettings() {
+        SystemDiagnostics.openScreenRecordingSettings()
+    }
+
+    func openOnboardingWindow(initialStep: OnboardingStep = .environment) {
+        onboardingWindowController?.show(model: model, delegate: self, initialStep: initialStep)
+    }
+
+    func markOnboardingCompleted() {
+        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedDefaultsKey)
+    }
+
+    func refreshDiagnostics() {
+        guard let sunshineConfigManager else { return }
+        let report = SystemDiagnostics.collectFullReport(configManager: sunshineConfigManager)
+        model.updateDiagnostics(report)
+    }
+
+    func applySunshineOfficePreset() throws -> SunshineConfigApplyResult {
+        guard let sunshineConfigManager else {
+            throw SunshineConfigError.atomicWriteFailed("Config manager unavailable.")
+        }
+        let result = try sunshineConfigManager.applyOfficePreset()
+        refreshDiagnostics()
+        return result
+    }
+
+    func restoreSunshineBackup() throws {
+        guard let sunshineConfigManager else {
+            throw SunshineConfigError.backupNotFound("Config manager unavailable.")
+        }
+        try sunshineConfigManager.restoreFromBackup()
+        refreshDiagnostics()
+    }
+
+    func restartSunshineViaAPI(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        SystemDiagnostics.restartSunshineViaLocalREST { [weak self] result in
+            Task { @MainActor [weak self] in
+                completion(result)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                self?.refreshDiagnostics()
+            }
+        }
+    }
+
+    func toggleIdleKeepAwake() {
+        guard let powerManager = displayManager?.powerManager else { return }
+        _ = powerManager.setIdleKeepAwake(!powerManager.isIdleKeepAwakeEnabled)
+    }
+
+    func importLicenseKey(_ rawKey: String) -> LicenseImportResult {
+        guard let licenseManager else {
+            return .rejected(.malformed("License manager unavailable."))
+        }
+        return licenseManager.importKey(rawKey)
+    }
+
+    func clearLicense() {
+        licenseManager?.clearLicense()
+    }
+
+    private func maybeAutoPresentOnboarding() {
+        if ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] == "1" {
+            return
+        }
+        let completed = UserDefaults.standard.bool(forKey: Self.onboardingCompletedDefaultsKey)
+        guard !completed else { return }
+        let needsSetup = !model.diagnostics.permissions.allGranted || !model.diagnostics.configAudit.hasSunDeckPrepCommand
+        if needsSetup {
+            openOnboardingWindow(initialStep: .environment)
+        }
     }
 
     func retryInputInterceptor() {
@@ -316,12 +457,28 @@ private struct SunDeckMenuContent: View {
         }
 
         Text(model.ipcServerRunning ? "IPC Socket: Listening" : "IPC Socket: Stopped")
+        Text("Power Assertion: \(model.powerState.sessionAssertionActive ? "Session Active" : (model.powerState.idleKeepAwakeEnabled ? "Idle Keep-Awake" : "Idle"))")
+        Text("License: \(model.licenseState.statusSummaryText)")
         Text("Tip: Launch SunDeck before Sunshine")
         if let hint = model.displayState.sunshineRestartHint {
             Text("⚠️ \(hint)")
         }
         if let err = model.lastError {
             Text("Error: \(err)")
+        }
+
+        Divider()
+
+        Button("Setup Wizard & Diagnostics...") {
+            delegate.openOnboardingWindow(initialStep: .environment)
+        }
+
+        Button("License & Pro Activation...") {
+            delegate.openOnboardingWindow(initialStep: .license)
+        }
+
+        Button((model.powerState.idleKeepAwakeEnabled ? "✓ " : "   ") + "Prevent System Idle Sleep") {
+            delegate.toggleIdleKeepAwake()
         }
 
         Divider()

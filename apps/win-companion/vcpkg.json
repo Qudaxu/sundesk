@@ -2,11 +2,12 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "sundeck-win-companion",
   "version-semver": "0.1.0",
-  "description": "SunDeck Windows Companion M3. Whitelisted dependencies only; no GPL/AGPL/LGPL and no Sunshine/Moonlight code.",
+  "description": "SunDeck Windows Companion M4. Whitelisted dependencies only; no GPL/AGPL/LGPL and no Sunshine/Moonlight code.",
   "builtin-baseline": "e6d62cc9ce8f8d9687df14521118f2ec3c10ee6a",
   "dependencies": [
     "boost-beast",
     "openssl",
+    "libsodium",
     "nlohmann-json",
     "spdlog",
     {

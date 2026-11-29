@@ -1,0 +1,27 @@
+#pragma once
+
+#include <filesystem>
+#include <optional>
+#include <string>
+
+namespace sundeck::license {
+
+struct StoredLicenseRecord {
+    std::string license_key;
+    std::string source;  // "mac_sync" | "manual"
+};
+
+class LicenseStore {
+public:
+    explicit LicenseStore(std::filesystem::path filePath);
+
+    [[nodiscard]] static LicenseStore Default();
+    [[nodiscard]] std::optional<StoredLicenseRecord> Load() const;
+    void Save(const StoredLicenseRecord& record) const;
+    void Clear() const;
+
+private:
+    std::filesystem::path filePath_;
+};
+
+}  // namespace sundeck::license

@@ -31,11 +31,6 @@ let package = Package(
             name: "SunDeckCore",
             dependencies: ["CGVirtualDisplayBridge"],
             path: "Core",
-            exclude: [
-                "Power",
-                "Sunshine",
-                "License"
-            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
@@ -45,6 +40,7 @@ let package = Package(
                 .linkedFramework("CoreImage"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("Foundation"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
                 .linkedFramework("UserNotifications")

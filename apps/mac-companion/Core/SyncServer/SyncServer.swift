@@ -27,6 +27,8 @@ public final class SyncServer: @unchecked Sendable {
     private let configURL: URL
     private let logger: StructuredLogger?
     private let displayStatusProvider: SyncDisplayStatusProvider
+    private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
+    private let legacyLicenseKeyProvider: (@Sendable () -> String?)?
     private let queue = DispatchQueue(label: "com.sundeck.sync.server", qos: .userInitiated)
     private let lock = NSLock()
 
@@ -49,7 +51,8 @@ public final class SyncServer: @unchecked Sendable {
         blobStore: BlobStore = BlobStore(),
         displayStatusProvider: SyncDisplayStatusProvider = SyncDisplayStatusProvider(),
         logger: StructuredLogger? = nil,
-        licenseKeyProvider: (@Sendable () -> String?)? = nil
+        licenseKeyProvider: (@Sendable () -> String?)? = nil,
+        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil
     ) throws {
         self.configURL = configURL
         let resolvedConfig = config ?? SyncServerConfigStore.loadOrCreate(at: configURL)
@@ -57,6 +60,8 @@ public final class SyncServer: @unchecked Sendable {
         self.actualPort = resolvedConfig.listenPort
         self.logger = logger
         self.displayStatusProvider = displayStatusProvider
+        self.legacyLicenseKeyProvider = licenseKeyProvider
+        self.licenseInfoProvider = licenseInfoProvider
         self.blobStore = blobStore
 
         let tlsManager = TLSIdentityManager(storageDirectory: tlsDirectoryURL)
@@ -67,7 +72,8 @@ public final class SyncServer: @unchecked Sendable {
             serverId: resolvedConfig.serverId,
             certSHA256: identityBundle.certSHA256,
             logger: logger,
-            licenseKeyProvider: licenseKeyProvider
+            licenseKeyProvider: licenseKeyProvider,
+            licenseInfoProvider: licenseInfoProvider
         )
         self.fileReceiver = FileUploadReceiver(
             inboxDirectory: URL(fileURLWithPath: resolvedConfig.inboxPath, isDirectory: true)
@@ -480,12 +486,28 @@ public final class SyncServer: @unchecked Sendable {
         emitSnapshot()
     }
 
+    fileprivate func currentLicenseInfo() -> SyncLicenseInfo {
+        if let licenseInfoProvider {
+            return licenseInfoProvider()
+        }
+        return SyncLicenseInfo(
+            tier: "free",
+            licenseKey: legacyLicenseKeyProvider?(),
+            capabilities: SyncCapabilities(),
+            maxControllers: nil
+        )
+    }
+
     fileprivate func buildStatusResponse() -> ServerStatusResponse {
-        ServerStatusResponse(
+        let info = currentLicenseInfo()
+        return ServerStatusResponse(
             serverId: config.serverId,
             serverName: Host.current().localizedName ?? "SunDeck-Mac",
+            licenseTier: info.tier,
+            licenseKey: info.licenseKey,
             virtualDisplayActive: displayStatusProvider.virtualDisplayActive(),
-            activeDisplayId: displayStatusProvider.activeDisplayId()
+            activeDisplayId: displayStatusProvider.activeDisplayId(),
+            capabilities: info.capabilities
         )
     }
 
@@ -705,6 +727,14 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 authenticatedClientId = client.id
             }
 
+            if !server.currentLicenseInfo().capabilities.fileUpload {
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .ipcPermissionDenied,
+                    message: "File upload requires an active SunDeck Pro license when strict licensing is enforced."
+                )))
+                return
+            }
+
             switch server.fileReceiver.beginStreamingUpload(
                 headers: head.headers,
                 contentTypeHeader: head.headers["content-type"]
@@ -873,6 +903,13 @@ private final class SyncConnectionSession: @unchecked Sendable {
             case .error(let err):
                 sendHTTPAndClose(HTTPResponseBuilder.error(err))
             case .authorized:
+                if !server.currentLicenseInfo().capabilities.clipboardImage {
+                    sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                        code: .ipcPermissionDenied,
+                        message: "Image clipboard sync requires an active SunDeck Pro license when strict licensing is enforced."
+                    )))
+                    return
+                }
                 let mime = head.headers["content-type"] ?? ""
                 let expectedSHA = head.headers["x-content-sha256"]
                 switch server.blobStore.store(data: body, mime: mime, expectedSHA256: expectedSHA) {

@@ -16,9 +16,11 @@ endif()
 
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(unofficial-sodium CONFIG REQUIRED)
 
 add_library(sundeck_sync_core STATIC
     src/clipboard/ClipboardAntiLoop.cpp
+    src/license/LicenseVerifier.cpp
     src/logging/Redactor.cpp
     src/sync/CertPinning.cpp
     src/sync/MultipartBuilder.cpp
@@ -32,6 +34,7 @@ target_include_directories(sundeck_sync_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(sundeck_sync_core PUBLIC
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
+    unofficial-sodium::sodium
 )
 if(MSVC)
     target_compile_options(sundeck_sync_core PRIVATE /W4 /utf-8 /permissive-)
@@ -46,6 +49,7 @@ endif()
 add_executable(sundeck_win_tests
     tests/CertPinningTests.cpp
     tests/ClipboardAntiLoopTests.cpp
+    tests/LicenseVerifierTests.cpp
     tests/MultipartBuilderTests.cpp
     tests/PairingUriTests.cpp
     tests/ProtocolMessagesTests.cpp
@@ -70,6 +74,7 @@ if(WIN32)
     find_package(boost_beast CONFIG REQUIRED)
     target_sources(sundeck_win_tests PRIVATE
         tests/SyncHttpClientTests.cpp
+        src/license/LicenseStore.cpp
         src/sync/CredentialStore.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
@@ -102,6 +107,7 @@ if(WIN32)
         src/app.manifest
         src/app.rc
         src/hook/FocusMonitor.cpp
+        src/license/LicenseStore.cpp
         src/logging/AsyncLogger.cpp
         src/clipboard/ClipboardService.cpp
         src/clipboard/ImageCodecWic.cpp

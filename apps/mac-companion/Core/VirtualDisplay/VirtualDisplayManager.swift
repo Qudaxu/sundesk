@@ -278,6 +278,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     private let driver: VirtualDisplayDriver
     private let watchdog: SunshineWatchdog
+    public let powerManager: PowerAssertionManager
+    private let dynamicHiDPIAllowed: @Sendable () -> Bool
     private let logger: StructuredLogger
     private let startTime: Date
     private let queue = DispatchQueue(label: "com.sundeck.virtualdisplay.manager")
@@ -294,6 +296,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     public init(
         driver: VirtualDisplayDriver? = nil,
         watchdog: SunshineWatchdog? = nil,
+        powerManager: PowerAssertionManager? = nil,
+        dynamicHiDPIAllowed: @escaping @Sendable () -> Bool = { true },
         logger: StructuredLogger? = nil,
         startTime: Date = Date(),
         persistentStandby: Bool? = nil,
@@ -308,6 +312,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             topologyManager: DisplayTopologyManager(logger: resolvedLogger)
         )
         self.watchdog = watchdog ?? SunshineWatchdog(logger: resolvedLogger, environment: environment)
+        self.powerManager = powerManager ?? PowerAssertionManager(logger: resolvedLogger)
+        self.dynamicHiDPIAllowed = dynamicHiDPIAllowed
         self.startTime = startTime
         if let persistentStandby {
             self.persistentStandby = persistentStandby
@@ -389,12 +395,23 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     public func sessionStart(_ request: SessionStartRequest, enableWatchdog: Bool = true) -> IPCResponse {
         queue.sync {
-            let plan = HiDPICalculator.calculatePlan(
-                clientWidth: request.clientWidth,
-                clientHeight: request.clientHeight,
-                clientFPS: request.clientFPS,
-                scaleMode: request.scaleMode
-            )
+            let plan: VirtualDisplayPlan
+            if dynamicHiDPIAllowed() {
+                plan = HiDPICalculator.calculatePlan(
+                    clientWidth: request.clientWidth,
+                    clientHeight: request.clientHeight,
+                    clientFPS: request.clientFPS,
+                    scaleMode: request.scaleMode
+                )
+            } else {
+                // Free strict-gate fallback: fixed 1080p 1x without dynamic HiDPI.
+                plan = HiDPICalculator.calculatePlan(
+                    clientWidth: 1920,
+                    clientHeight: 1080,
+                    clientFPS: request.clientFPS,
+                    scaleMode: .native1x
+                )
+            }
 
             var replacedDisplayID: CGDirectDisplayID?
 
@@ -425,6 +442,9 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                         activeAppName = request.appName
                         isStreamingSession = true
 
+                        let assertionActive = powerManager.acquireSessionAssertions(
+                            reason: "SunDeck Remote Streaming Session (\(request.appName))"
+                        )
                         configureWatchdogLocked(enabled: enableWatchdog)
 
                         logger.info(
@@ -437,7 +457,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                                 "hidpi": .bool(applied.hiDPI),
                                 "refresh_rate": .int(applied.refreshRate),
                                 "app_name": .string(request.appName),
-                                "watchdog_enabled": .bool(enableWatchdog)
+                                "watchdog_enabled": .bool(enableWatchdog),
+                                "power_assertion_active": .bool(assertionActive)
                             ]
                         )
 
@@ -450,7 +471,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                                 appliedLogicalHeight: applied.logicalHeight,
                                 hidpi: applied.hiDPI,
                                 appliedRefreshRate: applied.refreshRate,
-                                powerAssertionActive: false,
+                                powerAssertionActive: assertionActive,
                                 requestId: request.requestId
                             )
                         )
@@ -522,6 +543,9 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     )
                 }
 
+                let assertionActive = powerManager.acquireSessionAssertions(
+                    reason: "SunDeck Remote Streaming Session (\(request.appName))"
+                )
                 configureWatchdogLocked(enabled: enableWatchdog)
 
                 logger.info(
@@ -534,7 +558,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                         "hidpi": .bool(created.hiDPI),
                         "refresh_rate": .int(created.appliedRefreshRate),
                         "app_name": .string(request.appName),
-                        "watchdog_enabled": .bool(enableWatchdog)
+                        "watchdog_enabled": .bool(enableWatchdog),
+                        "power_assertion_active": .bool(assertionActive)
                     ]
                 )
 
@@ -547,11 +572,12 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                         appliedLogicalHeight: created.appliedLogicalHeight,
                         hidpi: created.hiDPI,
                         appliedRefreshRate: created.appliedRefreshRate,
-                        powerAssertionActive: false,
+                        powerAssertionActive: assertionActive,
                         requestId: request.requestId
                     )
                 )
             } catch {
+                _ = powerManager.releaseSessionAssertions(reason: "create_failed")
                 driver.restoreTopologySnapshot(topologySnapshot, excludingVirtualDisplayID: nil)
                 topologySnapshot = nil
                 activeAppName = nil
@@ -577,6 +603,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     public func sessionStop(_ request: SessionStopRequest) -> IPCResponse {
         queue.sync {
             watchdog.stopMonitoring()
+            let stopReason = request.reason ?? "sunshine_undo"
 
             if persistentStandby, let existing = activeDisplay {
                 let snapshotToRestore = topologySnapshot
@@ -611,6 +638,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
                 activeAppName = nil
                 isStreamingSession = false
+                let released = powerManager.releaseSessionAssertions(reason: stopReason)
 
                 if standbyReverted {
                     logger.info(
@@ -619,7 +647,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                         fields: [
                             "display_id": .int(Int(existing.displayID)),
                             "stay_main": .bool(stayMain),
-                            "reason": request.reason.map { .string($0) } ?? .null
+                            "reason": request.reason.map { .string($0) } ?? .null,
+                            "power_assertion_released": .bool(released)
                         ]
                     )
                 }
@@ -629,17 +658,18 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 return .sessionStop(
                     SessionStopResponse(
                         destroyedDisplayId: standbyReverted ? nil : Int(existing.displayID),
-                        powerAssertionReleased: false,
+                        powerAssertionReleased: released,
                         requestId: request.requestId
                     )
                 )
             }
 
-            let destroyedID = destroyVirtualDisplayLocked(reason: request.reason ?? "sunshine_undo")
+            let released = powerManager.releaseSessionAssertions(reason: stopReason)
+            let destroyedID = destroyVirtualDisplayLocked(reason: stopReason)
             return .sessionStop(
                 SessionStopResponse(
                     destroyedDisplayId: destroyedID,
-                    powerAssertionReleased: false,
+                    powerAssertionReleased: released,
                     requestId: request.requestId
                 )
             )
@@ -653,7 +683,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             return .status(
                 StatusResponse(
                     activeDisplayId: activeID,
-                    powerAssertionActive: false,
+                    powerAssertionActive: powerManager.isAnyAssertionActive,
                     companionVersion: SunDeckVersion.current,
                     uptimeSeconds: uptime,
                     requestId: request.requestId
@@ -671,12 +701,14 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     public func shutdown() {
         _ = destroyVirtualDisplay(reason: "app_shutdown")
+        powerManager.releaseAll(reason: "app_shutdown")
         logger.flush()
     }
 
     @discardableResult
     private func destroyVirtualDisplayLocked(reason: String) -> Int? {
         watchdog.stopMonitoring()
+        _ = powerManager.releaseSessionAssertions(reason: reason)
 
         let destroyedID = activeDisplay.map { Int($0.displayID) }
         let rawID = activeDisplay?.displayID
@@ -726,6 +758,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 return
             }
             self.watchdog.stopMonitoring()
+            _ = self.powerManager.releaseSessionAssertions(reason: "windowserver_termination")
             self.activeDisplay = nil
             self.activeAppliedMode = nil
             self.activeAppName = nil
@@ -745,7 +778,17 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     private func makeStateSnapshotLocked() -> VirtualDisplayStateSnapshot {
         guard let activeDisplay else {
-            return .inactive
+            return VirtualDisplayStateSnapshot(
+                activeDisplayId: nil,
+                logicalWidth: nil,
+                logicalHeight: nil,
+                hiDPI: false,
+                refreshRate: nil,
+                appName: nil,
+                powerAssertionActive: powerManager.isAnyAssertionActive,
+                isStandby: false,
+                sunshineRestartHint: nil
+            )
         }
         let width = activeAppliedMode?.logicalWidth ?? activeDisplay.appliedLogicalWidth
         let height = activeAppliedMode?.logicalHeight ?? activeDisplay.appliedLogicalHeight
@@ -758,7 +801,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             hiDPI: hidpi,
             refreshRate: refresh,
             appName: activeAppName,
-            powerAssertionActive: false,
+            powerAssertionActive: powerManager.isAnyAssertionActive,
             isStandby: persistentStandby && !isStreamingSession,
             sunshineRestartHint: sunshineRestartHint
         )

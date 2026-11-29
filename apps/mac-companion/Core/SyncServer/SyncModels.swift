@@ -698,10 +698,31 @@ public extension IPCErrorCode {
         case .fileInvalidFilename, .fileMissingHeader, .protoBadRequest, .protoUnsupportedVersion:
             return 400
         case .fileIOError, .protoInternalError, .ipcInvalidRequest, .ipcMissingEnv,
-             .ipcDisplayCreateFailed, .ipcDisplayNotActive, .ipcPermissionDenied,
+             .ipcDisplayCreateFailed, .ipcDisplayNotActive,
              .ipcTimeout, .authTLSFingerprintMismatch, .clipboardWriteFailed:
             return 500
+        case .ipcPermissionDenied:
+            return 403
         }
+    }
+}
+
+public struct SyncLicenseInfo: Equatable, Sendable {
+    public let tier: String
+    public let licenseKey: String?
+    public let capabilities: SyncCapabilities
+    public let maxControllers: Int?
+
+    public init(
+        tier: String = "free",
+        licenseKey: String? = nil,
+        capabilities: SyncCapabilities = SyncCapabilities(),
+        maxControllers: Int? = nil
+    ) {
+        self.tier = tier
+        self.licenseKey = licenseKey
+        self.capabilities = capabilities
+        self.maxControllers = maxControllers
     }
 }
 
