@@ -1,11 +1,5 @@
-// SettingsWindow.cpp — WebView2 host implementation.
-//
-// COM/threading notes:
-//  * All WebView2 objects live on the main STA thread; the async creation
-//    callbacks arrive via the main message loop.
-//  * Completion/event handlers are hand-rolled minimal COM implementations
-//    (WRL headers were removed from recent Windows SDKs; keeping this file
-//    dependency-free beyond WebView2 + WIL com_ptr).
+// WebView2 host implementation. All COM objects and callbacks live on the
+// main STA thread; handlers are minimal ref-counted implementations.
 
 #include "ui/SettingsWindow.hpp"
 
@@ -22,7 +16,7 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"SunDeckSettingsWindow";
 constexpr wchar_t kWindowTitle[] = L"SunDeck 设置";
 constexpr int kWindowWidth = 980;
-constexpr int kWindowHeight = 680;
+constexpr int kWindowHeight = 780;
 constexpr wchar_t kVirtualHost[] = L"app.sundeck.local";
 
 // Fallback page shown when frontend/dist has not been copied to ui\ yet.
@@ -38,7 +32,7 @@ code{background:#0f172a;padding:2px 6px;border-radius:6px;color:#7dd3fc;font-siz
 <p>请在仓库的 <code>apps\win-companion\frontend</code> 目录执行：</p>
 <p><code>npm install</code><br><code>npm run build</code></p>
 <p>随后重新构建或运行 <code>scripts\build-win.ps1</code>，再重新打开本窗口。</p>
-<p>键位映射引擎不受影响，仍在后台正常运行。</p></div></body></html>)html";
+<p>同步服务不受影响，仍在后台运行。</p></div></body></html>)html";
 
 std::filesystem::path ModuleDirectory() {
     wchar_t path[MAX_PATH] = {};
@@ -366,13 +360,30 @@ void SettingsWindow::OnWebMessage(
     const auto type = msg["type"].get<std::string>();
     if (type == "get_state") {
         PushState(callbacks_.buildState());
-    } else if (type == "set_profile" && msg.contains("profile_id") &&
-               msg["profile_id"].is_string()) {
-        callbacks_.onSetProfile(msg["profile_id"].get<std::string>());
-    } else if (type == "set_paused" && msg.contains("paused") &&
-               msg["paused"].is_boolean()) {
-        callbacks_.onSetPaused(msg["paused"].get<bool>());
+        return;
     }
+    std::vector<std::wstring> files;
+    if (type == "upload_files") {
+        wil::com_ptr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
+        wil::com_ptr<ICoreWebView2ObjectCollectionView> objects;
+        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(args2.put()))) && args2 &&
+            SUCCEEDED(args2->get_AdditionalObjects(objects.put())) && objects) {
+            UINT count = 0;
+            if (SUCCEEDED(objects->get_Count(&count))) {
+                for (UINT i = 0; i < count; ++i) {
+                    wil::com_ptr<IUnknown> item;
+                    wil::com_ptr<ICoreWebView2File> file;
+                    wil::unique_cotaskmem_string path;
+                    if (SUCCEEDED(objects->GetValueAtIndex(i, item.put())) && item &&
+                        SUCCEEDED(item.try_query_to(file.put())) && file &&
+                        SUCCEEDED(file->get_Path(path.put())) && path) {
+                        files.emplace_back(path.get());
+                    }
+                }
+            }
+        }
+    }
+    if (callbacks_.onCommand) callbacks_.onCommand(msg, files);
 }
 
 void SettingsWindow::Destroy() {

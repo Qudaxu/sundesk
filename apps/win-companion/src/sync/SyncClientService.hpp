@@ -1,0 +1,93 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <nlohmann/json.hpp>
+
+#include "sync/CredentialStore.hpp"
+#include "sync/PairingUri.hpp"
+#include "sync/ProtocolMessages.hpp"
+
+namespace sundeck::sync {
+
+class SyncClientService {
+public:
+    using Event = std::function<void(const nlohmann::json& event)>;
+    using RemoteText = std::function<void(const std::string& text, const std::string& sha256)>;
+    using RemoteImage = std::function<void(const std::vector<std::byte>& bytes,
+                                           const std::string& mime, const std::string& sha256)>;
+
+    struct Callbacks {
+        Event onEvent;
+        RemoteText onRemoteText;
+        RemoteImage onRemoteImage;
+    };
+
+    SyncClientService(CredentialStore store, Callbacks callbacks);
+    ~SyncClientService();
+    SyncClientService(const SyncClientService&) = delete;
+    SyncClientService& operator=(const SyncClientService&) = delete;
+
+    void Start();
+    void PairWithUri(std::string uri);
+    void PairManual(std::string host, std::uint16_t port, std::string pin);
+    void Unpair();
+    void SetClipboardPaused(bool paused) noexcept;
+
+    void SendLocalText(std::string text, std::string sha256);
+    void SendLocalImage(std::vector<std::byte> png, std::string sha256);
+    void EnqueueFiles(std::vector<std::filesystem::path> files);
+
+private:
+    class WebSocketSession;
+
+    void Emit(std::string type, nlohmann::json payload = nlohmann::json::object());
+    void EmitError(const std::string& code, const std::string& message);
+    void ReportException(const std::exception& error);
+    void DoPair(PairingTarget target, std::string pin,
+                std::optional<std::string> expectedFingerprint);
+    void CreateSession();
+    void ResetSession();
+    void RevokeLocally();
+    [[nodiscard]] std::optional<SyncCredentials> Credentials();
+    void SetCredentials(SyncCredentials credentials);
+    void SendJson(nlohmann::json message);
+    void HandleWsMessage(const nlohmann::json& message);
+    void SendAck(const std::string& id, const std::string& status,
+                 std::optional<ErrorDetail> error = std::nullopt);
+    void EnqueueJob(std::function<void()> job);
+    void UploadLoop();
+
+    CredentialStore store_;
+    Callbacks callbacks_;
+    boost::asio::io_context io_;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> workGuard_;
+    std::thread ioThread_;
+    std::shared_ptr<WebSocketSession> session_;
+    std::mutex credentialsMutex_;
+    std::optional<SyncCredentials> credentials_;
+    std::atomic<bool> stopped_ = false;
+    std::atomic<bool> clipboardPaused_ = false;
+
+    std::mutex jobsMutex_;
+    std::condition_variable jobsReady_;
+    std::deque<std::function<void()>> jobs_;
+    bool jobsStopped_ = false;
+    std::thread uploadThread_;
+};
+
+}  // namespace sundeck::sync

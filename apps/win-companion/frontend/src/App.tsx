@@ -1,289 +1,213 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Ban,
-  Check,
-  Circle,
-  Command,
-  Cpu,
-  Keyboard,
-  Moon,
-  PauseCircle,
-  PlayCircle,
-  Radio,
-  ShieldCheck,
+  Check, ChevronRight, Clipboard, FileUp, FolderOpen, Keyboard, Link2,
+  LoaderCircle, Moon, MonitorCheck, ShieldCheck, Unplug, UploadCloud,
 } from 'lucide-react';
 import {
-  browserPreviewState,
-  isInsideWebView,
-  onState,
-  requestState,
-  setPaused,
-  setProfile,
-  type SundeckProfile,
-  type SundeckState,
+  browserPreviewState, chooseFiles, isInsideWebView, onState, pairManual, pairWithUri,
+  requestState, sendDroppedFiles, setClipboardPaused, setDropPill, setHotkey, unpair,
+  type HotkeyState, type SundeckState,
 } from './bridge';
 
-const hotkeyLabel = (tokens: string[]): string =>
-  tokens
-    .map((t) =>
-      t
-        .replace('VK_RCONTROL', '右Ctrl')
-        .replace('VK_RSHIFT', '右Shift')
-        .replace(/^VK_L([A-Z]+)$/, '$1')
-        .replace(/^([A-Z])$/, '$1'),
-    )
-    .join(' + ');
+const emptyState: SundeckState = {
+  ...browserPreviewState,
+  paired: false,
+  server_name: '',
+  host: '',
+  cert_sha256: '',
+  client_id: '',
+  sync_state: 'disconnected',
+  moonlight_focused: false,
+  last_clipboard: null,
+};
 
-function ProfileCard({
-  profile,
-  active,
-  disabled,
-  onSelect,
-}: {
-  profile: SundeckProfile;
-  active: boolean;
-  disabled: boolean;
-  onSelect: () => void;
-}) {
-  const icon =
-    profile.mode === 'uu_office' ? (
-      <Command size={18} />
-    ) : profile.mode === 'mac_physical' ? (
-      <Keyboard size={18} />
-    ) : (
-      <Ban size={18} />
-    );
-  const desc =
-    profile.mode === 'uu_office'
-      ? 'Ctrl+C/V/Z 重写为 Mac ⌘ 组合键，LWin 透传为 Command，Alt+Tab 切换 Mac 应用'
-      : profile.mode === 'mac_physical'
-        ? '交换 LAlt 与 LWin，物理位置对齐 Mac 键盘，Ctrl 组合键不重写'
-        : '关闭全部拦截与改写，完全交给 Moonlight 原生处理（游戏/排障）';
+function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (value: boolean) => void; label: string }) {
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onSelect}
-      className={[
-        'group relative w-full rounded-2xl border p-4 text-left transition-all',
-        active
-          ? 'border-blue-400/70 bg-blue-500/10 shadow-[0_0_0_1px_rgba(96,165,250,0.4)]'
-          : 'border-slate-700/60 bg-slate-800/40 hover:border-slate-500/70 hover:bg-slate-800/70',
-        disabled ? 'cursor-default opacity-60' : 'cursor-pointer',
-      ].join(' ')}
-    >
-      <div className="flex items-center gap-3">
-        <div
-          className={[
-            'flex size-9 items-center justify-center rounded-xl',
-            active ? 'bg-blue-500/20 text-blue-300' : 'bg-slate-700/50 text-slate-300',
-          ].join(' ')}
-        >
-          {icon}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-[15px] font-semibold text-slate-100">
-              {profile.name}
-            </span>
-            {active && <Radio size={14} className="shrink-0 text-blue-400" />}
-          </div>
-          <div className="mt-0.5 truncate text-xs text-slate-400">{profile.id}</div>
-        </div>
-        {active && (
-          <span className="flex items-center gap-1 rounded-full bg-blue-500/15 px-2 py-0.5 text-[11px] font-medium text-blue-300">
-            <Check size={12} /> 当前
-          </span>
-        )}
-      </div>
-      <p className="mt-3 text-xs leading-relaxed text-slate-400">{desc}</p>
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)}
+      className={`relative h-7 w-13 shrink-0 rounded-full transition-colors ${checked ? 'bg-blue-500' : 'bg-slate-600'}`}>
+      <span className={`absolute top-1 size-5 rounded-full bg-white shadow transition-transform ${checked ? 'translate-x-7' : 'translate-x-1'}`} />
     </button>
   );
 }
 
-function StatusBadge({
-  ok,
-  children,
-}: {
-  ok: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <span
-      className={[
-        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium',
-        ok ? 'bg-emerald-500/10 text-emerald-300' : 'bg-slate-600/20 text-slate-400',
-      ].join(' ')}
-    >
-      <Circle size={8} className={ok ? 'fill-emerald-400 text-emerald-400' : 'fill-slate-500 text-slate-500'} />
-      {children}
-    </span>
-  );
+function Badge({ connected, children }: { connected: boolean; children: React.ReactNode }) {
+  return <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs ${connected ? 'bg-emerald-500/10 text-emerald-300' : 'bg-slate-700/60 text-slate-400'}`}>
+    <span className={`size-1.5 rounded-full ${connected ? 'bg-emerald-400' : 'bg-slate-500'}`} />{children}
+  </span>;
 }
+
+function Card({ title, icon, children }: { title: string; icon: React.ReactNode; children: React.ReactNode }) {
+  return <section className="rounded-2xl border border-slate-700/60 bg-slate-800/45 p-5 shadow-xl shadow-black/10">
+    <h2 className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-200">{icon}{title}</h2>
+    {children}
+  </section>;
+}
+
+const formatBytes = (bytes: number) => {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+};
+
+const connectionLabels: Record<string, string> = {
+  connected: '已安全连接', connecting: '正在连接', reconnecting: '等待重连', pairing: '正在配对', paired: '配对成功',
+};
+const connectionLabel = (state: string) => connectionLabels[state] ?? '未连接';
 
 export default function App() {
   const inWebView = useMemo(isInsideWebView, []);
-  const [state, setState] = useState<SundeckState>(
-    inWebView ? {
-      active_profile_id: '',
-      active_profile_name: '',
-      paused: false,
-      moonlight_focused: false,
-      hook_running: false,
-      profiles: [],
-      switch_hotkey: [],
-      pause_hotkey: [],
-    } : browserPreviewState,
-  );
+  const [state, setState] = useState<SundeckState>(inWebView ? emptyState : browserPreviewState);
+  const [mode, setMode] = useState<'uri' | 'manual'>('uri');
+  const [uri, setUri] = useState('');
+  const [hostName, setHostName] = useState('');
+  const [port, setPort] = useState(48100);
+  const [pin, setPin] = useState('');
+  const [capturing, setCapturing] = useState(false);
+  const [draft, setDraft] = useState<Omit<HotkeyState, 'label'>>({
+    enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U',
+  });
 
   useEffect(() => {
     const off = onState(setState);
-    if (inWebView) {
-      requestState();
-    }
+    if (inWebView) requestState();
     return off;
   }, [inWebView]);
+  useEffect(() => {
+    if (!capturing) {
+      const { enabled, ctrl, alt, shift, win, key } = state.hotkey;
+      setDraft({ enabled, ctrl, alt, shift, win, key });
+    }
+  }, [state.hotkey, capturing]);
 
-  return (
-    <div className="min-h-full bg-[radial-gradient(ellipse_at_top,#13223c_0%,#0b1220_55%)]">
-      <div className="mx-auto max-w-3xl px-8 py-10">
-        {/* Header */}
-        <header className="flex items-start justify-between">
-          <div className="flex items-center gap-3">
-            <div className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-b from-blue-500 to-blue-700 shadow-lg shadow-blue-900/40">
-              <Moon size={22} className="text-white" />
+  const connected = state.sync_state === 'connected';
+  const pairing = state.sync_state === 'pairing';
+  const fingerprint = state.cert_sha256 ? `${state.cert_sha256.slice(0, 12)}…${state.cert_sha256.slice(-8)}` : '—';
+
+  return <main className="min-h-full bg-[radial-gradient(ellipse_at_top,#142441_0%,#0b1220_48%)] text-slate-100">
+    <div className="mx-auto flex max-w-4xl flex-col gap-5 px-7 py-8">
+      <header className="mb-2 flex items-start justify-between">
+        <div className="flex items-center gap-3">
+          <div className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-b from-blue-500 to-blue-700 shadow-lg shadow-blue-950/40"><Moon size={22} /></div>
+          <div><h1 className="text-xl font-bold tracking-tight">SunDeck</h1><p className="mt-0.5 text-xs text-slate-400">Windows 同步伴侣 · 默认端口 48100</p></div>
+        </div>
+        <div className="flex flex-col items-end gap-1.5"><Badge connected={connected}>{connectionLabel(state.sync_state)}</Badge><Badge connected={state.paired}>{state.paired ? '严格证书 Pinning' : 'TOFU / 指纹预检'}</Badge></div>
+      </header>
+
+      {!inWebView && <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">普通浏览器预览模式；请从 SunDeck 托盘打开设置页以控制真实服务。</div>}
+      {state.last_error && <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs leading-relaxed text-rose-200"><span className="mr-2 font-mono text-rose-300">{state.last_error_code}</span>{state.last_error}</div>}
+
+      <Card title="跨设备配对与连接" icon={<Link2 size={17} className="text-blue-400" />}>
+        {state.paired ? <div className="space-y-4">
+          <div className="grid gap-3 rounded-xl bg-slate-900/50 p-4 text-xs sm:grid-cols-2">
+            <div><dt className="text-slate-500">服务器</dt><dd className="mt-1 font-medium text-slate-200">{state.server_name}</dd></div>
+            <div><dt className="text-slate-500">地址</dt><dd className="mt-1 font-mono text-slate-300">{state.host.includes(':') ? `[${state.host}]` : state.host}:{state.port}</dd></div>
+            <div className="sm:col-span-2"><dt className="text-slate-500">DER 证书 SHA-256</dt><dd className="mt-1 font-mono text-slate-300">{fingerprint}</dd></div>
+          </div>
+          <button type="button" onClick={unpair} className="inline-flex items-center gap-2 rounded-lg border border-rose-500/30 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/10"><Unplug size={14} />解除配对并撤销本设备</button>
+        </div> : <div>
+          <div className="mb-4 flex rounded-lg bg-slate-900/60 p-1 text-xs">
+            <button type="button" onClick={() => setMode('uri')} className={`flex-1 rounded-md px-3 py-2 ${mode === 'uri' ? 'bg-blue-600 text-white' : 'text-slate-400'}`}>粘贴配对串</button>
+            <button type="button" onClick={() => setMode('manual')} className={`flex-1 rounded-md px-3 py-2 ${mode === 'manual' ? 'bg-blue-600 text-white' : 'text-slate-400'}`}>手动 IP + PIN（TOFU）</button>
+          </div>
+          {mode === 'uri' ? <div className="space-y-3">
+            <textarea value={uri} onChange={e => setUri(e.target.value)} rows={3} placeholder="sundeck://pair?host=...&port=48100&pin=......&fp=..." className="w-full resize-none rounded-xl border border-slate-600 bg-slate-900/70 p-3 font-mono text-xs text-slate-200 outline-none focus:border-blue-400" />
+            <button type="button" disabled={!uri || pairing} onClick={() => { pairWithUri(uri); setUri(''); }} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium hover:bg-blue-500 disabled:opacity-50">{pairing ? <LoaderCircle size={14} className="animate-spin" /> : <ChevronRight size={14} />}校验指纹并配对</button>
+          </div> : <div className="space-y-3">
+            <div className="grid grid-cols-[1fr_110px] gap-3">
+              <input value={hostName} onChange={e => setHostName(e.target.value)} placeholder="Tailscale IP 或 [公网 IPv6]" className="rounded-lg border border-slate-600 bg-slate-900/70 px-3 py-2 text-xs outline-none focus:border-blue-400" />
+              <input type="number" min={1} max={65535} value={port} onChange={e => setPort(Number(e.target.value))} className="rounded-lg border border-slate-600 bg-slate-900/70 px-3 py-2 text-xs outline-none focus:border-blue-400" />
             </div>
-            <div>
-              <h1 className="text-xl font-bold tracking-tight text-slate-50">SunDeck</h1>
-              <p className="text-xs text-slate-400">Windows 伴侣 · 键位映射引擎 v0.1.0</p>
-            </div>
-          </div>
-          <div className="flex flex-col items-end gap-1.5">
-            <StatusBadge ok={state.hook_running}>
-              {state.hook_running ? '钩子运行中' : '钩子未运行'}
-            </StatusBadge>
-            <StatusBadge ok={state.moonlight_focused}>
-              {state.moonlight_focused ? 'Moonlight 已聚焦' : 'Moonlight 未聚焦'}
-            </StatusBadge>
-          </div>
-        </header>
-
-        {!inWebView && (
-          <div className="mt-6 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-300">
-            当前在普通浏览器中预览（演示数据）。请通过 SunDeck 托盘图标打开本页面以控制真实引擎。
-          </div>
-        )}
-
-        {/* Profiles */}
-        <section className="mt-8">
-          <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-300">
-            <Command size={15} className="text-blue-400" />
-            键位模式
-          </h2>
-          <div className="flex flex-col gap-3">
-            {state.profiles.map((p) => (
-              <ProfileCard
-                key={p.id}
-                profile={p}
-                active={p.id === state.active_profile_id}
-                disabled={state.paused || p.id === state.active_profile_id}
-                onSelect={() => setProfile(p.id)}
-              />
-            ))}
-          </div>
-        </section>
-
-        {/* Pause */}
-        <section className="mt-8 rounded-2xl border border-slate-700/60 bg-slate-800/40 p-4">
-          <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              {state.paused ? (
-                <PauseCircle size={22} className="text-amber-400" />
-              ) : (
-                <PlayCircle size={22} className="text-emerald-400" />
-              )}
-              <div>
-                <div className="text-sm font-semibold text-slate-100">
-                  {state.paused ? '键位引擎已暂停' : '键位引擎运行中'}
-                </div>
-                <div className="mt-0.5 text-xs text-slate-400">
-                  暂停后所有快捷键与改写全部放行，适合在终端中密集使用 Ctrl+C / D / Z
-                </div>
-              </div>
+              <input type="password" inputMode="numeric" maxLength={6} value={pin} onChange={e => setPin(e.target.value.replace(/\D/g, ''))} placeholder="6 位 PIN" className="w-36 rounded-lg border border-slate-600 bg-slate-900/70 px-3 py-2 text-center font-mono tracking-widest outline-none focus:border-blue-400" />
+              <button type="button" disabled={!hostName || pin.length !== 6 || pairing} onClick={() => { pairManual(hostName, port, pin); setPin(''); }} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium hover:bg-blue-500 disabled:opacity-50"><ShieldCheck size={14} />静默 TOFU 并配对</button>
             </div>
-            <button
-              type="button"
-              onClick={() => setPaused(!state.paused)}
-              className={[
-                'relative inline-flex h-8 w-16 shrink-0 items-center rounded-full transition-colors',
-                state.paused ? 'bg-amber-500/80' : 'bg-emerald-600/80',
-              ].join(' ')}
-              role="switch"
-              aria-checked={state.paused}
-            >
-              <span
-                className={[
-                  'inline-block size-6 transform rounded-full bg-white shadow transition-transform',
-                  state.paused ? 'translate-x-9' : 'translate-x-1',
-                ].join(' ')}
-              />
-            </button>
-          </div>
-        </section>
+          </div>}
+          <p className="mt-3 text-[11px] leading-relaxed text-slate-500">配对串在 TLS 握手时强制校验指纹；手动方式仅在首次使用时信任，随后所有 HTTPS/WSS 请求均严格 Pinning。</p>
+        </div>}
+      </Card>
 
-        {/* Hotkeys & info */}
-        <section className="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="rounded-2xl border border-slate-700/60 bg-slate-800/40 p-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
-              <Keyboard size={15} className="text-blue-400" />
-              全局热键（Moonlight 聚焦时生效）
-            </div>
-            <dl className="mt-3 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-400">循环切换模式</dt>
-                <dd className="rounded-md bg-slate-900/80 px-2 py-1 font-mono text-slate-200">
-                  {hotkeyLabel(state.switch_hotkey) || '—'}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-400">暂停 / 恢复引擎</dt>
-                <dd className="rounded-md bg-slate-900/80 px-2 py-1 font-mono text-slate-200">
-                  {hotkeyLabel(state.pause_hotkey) || '—'}
-                </dd>
-              </div>
-            </dl>
-          </div>
-          <div className="rounded-2xl border border-slate-700/60 bg-slate-800/40 p-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
-              <Cpu size={15} className="text-blue-400" />
-              引擎状态
-            </div>
-            <dl className="mt-3 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-400">当前模式</dt>
-                <dd className="text-slate-200">{state.active_profile_name || '—'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-400">日志文件</dt>
-                <dd className="truncate font-mono text-slate-300">
-                  %LOCALAPPDATA%\SunDeck\logs
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-400">配置文件</dt>
-                <dd className="truncate font-mono text-slate-300">
-                  %LOCALAPPDATA%\SunDeck\keymap_profiles.json
-                </dd>
-              </div>
-            </dl>
-          </div>
-        </section>
+      <Card title="双向剪贴板同步" icon={<Clipboard size={17} className="text-blue-400" />}>
+        <div className="flex items-center justify-between gap-4">
+          <div><p className="text-sm font-medium">{state.clipboard_paused ? '同步已暂停' : '中文文本与截图双向同步'}</p><p className="mt-1 text-xs text-slate-500">图片经加密 Blob 引用传输；密码管理器隐私标记自动跳过。</p></div>
+          <Toggle checked={!state.clipboard_paused} onChange={enabled => setClipboardPaused(!enabled)} label="启用双向剪贴板" />
+        </div>
+        <div className="mt-4 flex items-center gap-2 rounded-xl bg-slate-900/50 px-3 py-2.5 text-xs text-slate-400">
+          {state.last_clipboard ? <><Check size={14} className="text-emerald-400" />{state.last_clipboard.direction === 'sent' ? '已发送' : '已接收'} {state.last_clipboard.mime} · {formatBytes(state.last_clipboard.size_bytes)} · {new Date(state.last_clipboard.timestamp * 1000).toLocaleTimeString()}</> : '暂无同步记录；此处不会显示剪贴板正文。'}
+        </div>
+      </Card>
 
-        <footer className="mt-8 flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
-          <ShieldCheck size={12} />
-          仅在 Moonlight 聚焦时接管键盘 · 焦点丢失自动批量释放防卡键 · 全量异步脱敏日志
-        </footer>
-      </div>
+      <Card title="文件快传：三种方式任选其一" icon={<FileUp size={17} className="text-blue-400" />}>
+        <div className="mb-4 rounded-xl border border-blue-400/20 bg-blue-500/10 px-4 py-3 text-xs leading-relaxed text-blue-100">
+          选择文件或松开鼠标后就会<strong className="font-semibold">立即上传</strong>，不需要再点“发送”。所有方式的进度都会显示在本卡片底部。
+        </div>
+
+        <div onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }} onDrop={e => { e.preventDefault(); sendDroppedFiles(Array.from(e.dataTransfer.files)); }}
+          className="rounded-2xl border border-dashed border-blue-400/40 bg-blue-500/5 px-5 py-6 text-center transition-colors hover:border-blue-300/70 hover:bg-blue-500/10">
+          <span className="inline-flex rounded-full bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-300">方式 1 · 在设置页拖放</span>
+          <UploadCloud className="mx-auto mt-3 text-blue-400" size={28} />
+          <p className="mt-3 text-sm font-medium">从文件资源管理器把文件拖进这个虚线框，然后松开鼠标</p>
+          <p className="mx-auto mt-2 max-w-lg text-xs leading-relaxed text-slate-400">可同时拖入多个文件。若不方便拖放，点击下面按钮，在系统文件选择框中选择文件后也会立即上传。</p>
+          <button type="button" onClick={chooseFiles} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"><FolderOpen size={14} />选择文件并立即上传</button>
+        </div>
+
+        <div className="mt-4 rounded-xl border border-slate-700/60 bg-slate-900/45 p-4">
+          <div className="flex items-start justify-between gap-4">
+            <div><span className="text-[11px] font-medium text-blue-300">方式 2 · 悬浮 Drop Pill</span><p className="mt-1 text-sm font-medium">拖文件到屏幕右下角的小胶囊窗</p></div>
+            <Toggle checked={state.drop_pill_visible} onChange={setDropPill} label="显示悬浮拖放窗" />
+          </div>
+          <div className="mt-3 space-y-1.5 text-xs leading-relaxed text-slate-400">
+            <p>1. 先打开右侧开关，屏幕右下角会出现“拖放文件到 Mac”。</p>
+            <p>2. 从文件资源管理器把文件拖到该胶囊窗上并松开，即开始上传。</p>
+            <p>3. 小窗会显示进度；关闭右侧开关即可隐藏。它不会抢占 Moonlight 焦点。</p>
+          </div>
+        </div>
+
+        <div className="mt-4 rounded-xl border border-slate-700/60 bg-slate-900/45 p-4">
+          <div className="flex items-start justify-between gap-4">
+            <div><span className="text-[11px] font-medium text-blue-300">方式 3 · 文件资源管理器快捷键</span><p className="mt-1 text-sm font-medium">在 Explorer 选中文件后按 {state.hotkey.label}</p></div>
+            <Toggle checked={state.hotkey.enabled} onChange={enabled => setHotkey({ ...draft, enabled })} label="启用文件快传热键" />
+          </div>
+          <div className="mt-3 space-y-1.5 text-xs leading-relaxed text-slate-400">
+            <p>1. 先打开右侧开关；它默认关闭，不会安装键盘钩子。</p>
+            <p>2. 打开文件资源管理器，选中一个或多个文件，再按 {state.hotkey.label}。</p>
+            <p>3. 选中文件会直接上传；若没有可用的选中文件，会弹出系统文件选择框。</p>
+          </div>
+          <div className="mt-4 flex items-center gap-3 border-t border-slate-700/60 pt-4">
+            <Keyboard size={16} className="shrink-0 text-slate-400" />
+            <span className="shrink-0 text-xs text-slate-400">修改组合键：</span>
+            <button type="button" onKeyDown={e => {
+              if (!capturing) return;
+              e.preventDefault();
+              if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return;
+              let key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+              if (key === ' ') key = 'Space';
+              if (!/^[A-Z0-9]$|^F([1-9]|1[0-9]|2[0-4])$|^(Space|Tab|Enter|Delete|Insert|Home|End|PageUp|PageDown)$/.test(key)) return;
+              const next = { ...draft, key, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, win: e.metaKey };
+              if (!next.ctrl && !next.alt && !next.shift && !next.win) return;
+              setDraft(next); setHotkey(next); setCapturing(false);
+            }} onClick={() => setCapturing(true)} onBlur={() => setCapturing(false)} className={`rounded-lg px-3 py-2 font-mono text-xs ${capturing ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{capturing ? '请按下新组合…' : state.hotkey.label}</button>
+            <span className="text-[11px] leading-relaxed text-slate-500">点击当前组合，再按下新的组合键；若提示被占用，请换一组。</span>
+          </div>
+        </div>
+
+        <p className="mt-4 text-[11px] leading-relaxed text-slate-500">仅支持文件，不支持整个文件夹；单文件最大 4 GiB。保存到 Mac 的 ~/Downloads/SunDeckInbox/，同名自动编号，不覆盖原文件。</p>
+        {state.uploads.length > 0 && <div className="mt-4"><h3 className="mb-2 text-xs font-medium text-slate-300">上传队列</h3><div className="space-y-2">{[...state.uploads].reverse().slice(0, 6).map(upload => {
+          const percent = upload.state === 'complete' ? 100 : upload.total_bytes > 0 ? Math.min(100, Math.floor(upload.sent_bytes * 100 / upload.total_bytes)) : 0;
+          return <div key={upload.id} className="rounded-xl bg-slate-900/50 p-3">
+            <div className="flex items-center justify-between gap-3 text-xs"><span className="truncate font-medium text-slate-300">{upload.name}</span><span className="shrink-0 text-slate-500">{upload.state === 'complete' ? '已完成' : upload.state === 'error' ? '失败' : `${percent}%`}</span></div>
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-700"><div className={`h-full rounded-full ${upload.state === 'error' ? 'bg-rose-500' : 'bg-blue-500'}`} style={{ width: `${percent}%` }} /></div>
+            {upload.sha256 && <code className="mt-2 block break-all text-[10px] text-emerald-400/80">SHA-256 {upload.sha256}</code>}
+            {upload.error && <p className="mt-2 text-[11px] text-rose-300">{upload.error}</p>}
+          </div>;
+        })}</div></div>}
+      </Card>
+
+      <Card title="只读运行状态" icon={<MonitorCheck size={17} className="text-blue-400" />}>
+        <div className="flex items-center justify-between text-xs"><span className="text-slate-400">Moonlight.exe 前台焦点</span><Badge connected={state.moonlight_focused}>{state.moonlight_focused ? '已聚焦' : '未聚焦'}</Badge></div>
+        <p className="mt-3 text-xs leading-relaxed text-slate-500">Win→Mac 键位改写已由 Mac 端 B2 引擎全权处理。Windows 端不安装键盘钩子、不调用输入注入，也不挂接 Moonlight.exe。</p>
+      </Card>
+
+      <footer className="flex items-center justify-center gap-2 pb-4 text-[11px] text-slate-600"><ShieldCheck size={13} />TLS 1.2+ · DPAPI 凭据保护 · 异步脱敏日志 · 同名文件不覆盖</footer>
     </div>
-  );
+  </main>;
 }

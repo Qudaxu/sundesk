@@ -76,7 +76,7 @@ bool Initialize(const std::wstring& logDir) {
 
     // One dedicated background worker via the global registry pool;
     // overrun_oldest drops the OLDEST queued entry under pressure instead of
-    // blocking the hook thread.
+    // blocking UI or clipboard message handling.
     spdlog::init_thread_pool(kQueueSlots, 1);
     auto logger = std::make_shared<spdlog::async_logger>(
         kLoggerName, std::move(fileSink), spdlog::thread_pool(),

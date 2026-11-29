@@ -1,59 +1,54 @@
-// Redactor.cpp — std::regex (ECMAScript) based redaction. Runs on the spdlog
-// worker thread (formatting happens off the hook thread), so regex cost never
-// touches the WH_KEYBOARD_LL hot path.
-
 #include "logging/Redactor.hpp"
 
 #include <regex>
 
 namespace sundeck::log {
-
 namespace {
 
 constexpr std::string_view kRedacted = "[REDACTED]";
 
-// "Bearer <token>" (case-insensitive), token = RFC 6750 token68 chars.
 const std::regex& BearerPattern() {
-    static const std::regex kRe(
-        R"((bearer\s+)[A-Za-z0-9._~+\/=-]+)",
-        std::regex_constants::icase | std::regex_constants::optimize);
-    return kRe;
+    static const std::regex pattern(R"((bearer\s+)[A-Za-z0-9._~+\/=-]+)",
+                                    std::regex_constants::icase | std::regex_constants::optimize);
+    return pattern;
 }
 
-// "SUNDECK1.<payload_b64>.<sig_b64>" — URL-safe base64 segments.
 const std::regex& LicensePattern() {
-    static const std::regex kRe(
-        R"((SUNDECK1\.)[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)",
-        std::regex_constants::optimize);
-    return kRe;
+    static const std::regex pattern(R"((SUNDECK1\.)[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)",
+                                    std::regex_constants::optimize);
+    return pattern;
 }
 
-// 6-digit PIN in an explicit pin context:
-//   "pin": "123456"   pin=123456   pin: 123456   pin 123456
-// The context prefix (up to and including the quote/separator) is kept.
 const std::regex& PinPattern() {
-    static const std::regex kRe(
-        R"((\bpin["'\s:=]+\s*"?)(\d{6}))",
+    static const std::regex pattern(R"((\bpin["'\s:=]+\s*"?)(\d{6}))",
+                                    std::regex_constants::icase | std::regex_constants::optimize);
+    return pattern;
+}
+
+const std::regex& JsonSecretPattern() {
+    static const std::regex pattern(
+        R"json(("(?:token|payload_utf8)"\s*:\s*")((?:\\.|[^"\\])*)("))json",
         std::regex_constants::icase | std::regex_constants::optimize);
-    return kRe;
+    return pattern;
+}
+
+const std::regex& FingerprintPattern() {
+    static const std::regex pattern(R"((\bfp=)[0-9a-f]{64}\b)",
+                                    std::regex_constants::icase | std::regex_constants::optimize);
+    return pattern;
 }
 
 }  // namespace
 
 std::string Redact(std::string_view text) {
-    std::string s(text);
-    if (s.empty()) {
-        return s;
-    }
-    s = std::regex_replace(s, BearerPattern(),
-                           std::string("$1") + std::string(kRedacted));
-    s = std::regex_replace(s, LicensePattern(),
-                           std::string("$1") + std::string(kRedacted));
-    s = std::regex_replace(
-        s, PinPattern(),
-        std::string("$1") + std::string(kRedacted),
-        std::regex_constants::format_default);
-    return s;
+    std::string output(text);
+    if (output.empty()) return output;
+    output = std::regex_replace(output, BearerPattern(), std::string("$1") + std::string(kRedacted));
+    output = std::regex_replace(output, LicensePattern(), std::string("$1") + std::string(kRedacted));
+    output = std::regex_replace(output, PinPattern(), std::string("$1") + std::string(kRedacted));
+    output = std::regex_replace(output, JsonSecretPattern(), std::string("$1") + std::string(kRedacted) + "$3");
+    output = std::regex_replace(output, FingerprintPattern(), std::string("$1") + std::string(kRedacted));
+    return output;
 }
 
 }  // namespace sundeck::log

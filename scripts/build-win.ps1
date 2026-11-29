@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  SunDeck Windows Companion one-shot build script (Milestone 2).
+  SunDeck Windows Companion one-shot build script (Milestone 3).
 
 .DESCRIPTION
   Pipeline (all optional stages controllable via switches):
     1. Frontend build (React 19 + TypeScript + Tailwind v4 -> frontend/dist)
-    2. CMake Release configure (Ninja + vcpkg manifest + MSVC)
+    2. CMake Release configure (Ninja + vcpkg manifest + MSVC + Boost.Beast/OpenSSL)
     3. CMake build (SunDeckWinCompanion.exe + sundeck_win_tests)
     4. CTest run (Catch2 v3 unit tests)
     5. Post-build validation (WebView2Loader.dll + ui\ next to the exe)

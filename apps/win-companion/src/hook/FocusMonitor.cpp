@@ -1,4 +1,3 @@
-// FocusMonitor.cpp — Win32 implementation.
 
 #include "hook/FocusMonitor.hpp"
 

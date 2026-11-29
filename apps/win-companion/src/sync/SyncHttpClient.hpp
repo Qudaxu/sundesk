@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/io_context.hpp>
+
+#include "sync/CredentialStore.hpp"
+#include "sync/PairingUri.hpp"
+#include "sync/ProtocolMessages.hpp"
+#include "sync/TlsContext.hpp"
+
+namespace sundeck::sync {
+
+class SyncError : public std::runtime_error {
+public:
+    SyncError(std::string code, std::string message, unsigned int status = 0,
+              bool retryable = false);
+
+    std::string code;
+    unsigned int status;
+    bool retryable;
+};
+
+struct HttpResponse {
+    unsigned int status = 0;
+    std::string contentType;
+    std::vector<std::byte> body;
+};
+
+class SyncHttpClient {
+public:
+    using Progress = std::function<void(std::uint64_t sent, std::uint64_t total)>;
+
+    SyncHttpClient();
+    [[nodiscard]] PairResponse Pair(const PairingTarget& target, const std::string& pin,
+                                    const PairRequest& request, TlsContext& tls);
+    void Unpair(const SyncCredentials& credentials);
+    [[nodiscard]] ServerStatusResponse Status(const SyncCredentials& credentials);
+    [[nodiscard]] BlobUploadResponse UploadBlob(const SyncCredentials& credentials,
+                                                const std::vector<std::byte>& bytes,
+                                                const std::string& mime,
+                                                const std::string& sha256);
+    [[nodiscard]] std::vector<std::byte> DownloadBlob(const SyncCredentials& credentials,
+                                                      const std::string& fileUrl,
+                                                      const std::string& expectedSha256,
+                                                      const std::string& expectedMime);
+    [[nodiscard]] FileUploadResponse UploadFile(const SyncCredentials& credentials,
+                                                const std::filesystem::path& file,
+                                                const Progress& progress = {});
+
+private:
+    HttpResponse Perform(const PairingTarget& target, TlsContext& tls,
+                         const std::string& method, const std::string& path,
+                         const std::string& token, const std::string& contentType,
+                         const std::vector<std::byte>& body,
+                         const std::vector<std::pair<std::string, std::string>>& headers = {});
+    [[nodiscard]] static std::vector<std::byte> Bytes(std::string_view value);
+    [[nodiscard]] static std::string Text(const std::vector<std::byte>& value);
+    void CheckStatus(const HttpResponse& response);
+
+    boost::asio::io_context io_;
+};
+
+}  // namespace sundeck::sync

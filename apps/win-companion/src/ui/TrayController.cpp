@@ -1,16 +1,10 @@
-// TrayController.cpp — Win32 tray implementation.
-
 #include "ui/TrayController.hpp"
 
 #include "logging/AsyncLogger.hpp"
 
 namespace sundeck::win {
 
-// kTrayIconId lives in AppMessages.hpp (pulled in via TrayController.hpp).
-
-TrayController::~TrayController() {
-    Remove();
-}
+TrayController::~TrayController() { Remove(); }
 
 bool TrayController::Create(HWND owner, HINSTANCE instance, UINT iconResId) {
     owner_ = owner;
@@ -20,31 +14,23 @@ bool TrayController::Create(HWND owner, HINSTANCE instance, UINT iconResId) {
 }
 
 bool TrayController::AddIcon() {
-    if (owner_ == nullptr) {
-        return false;
-    }
+    if (owner_ == nullptr) return false;
     ZeroMemory(&nid_, sizeof(nid_));
     nid_.cbSize = sizeof(nid_);
     nid_.hWnd = owner_;
     nid_.uID = kTrayIconId;
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = WM_SUNDECK_TRAY;
-    nid_.hIcon = static_cast<HICON>(
-        ::LoadImageW(instance_, MAKEINTRESOURCEW(iconResId_), IMAGE_ICON, 0, 0,
-                     LR_DEFAULTSIZE | LR_SHARED));
-    if (nid_.hIcon == nullptr) {
-        nid_.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
-    }
+    nid_.hIcon = static_cast<HICON>(::LoadImageW(instance_, MAKEINTRESOURCEW(iconResId_), IMAGE_ICON,
+                                                  0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    if (nid_.hIcon == nullptr) nid_.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(nid_.szTip, L"SunDeck");
     added_ = ::Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
     if (!added_) {
-        // Retry once: the taskbar may not exist yet during logon.
         ::Sleep(1000);
         added_ = ::Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
     }
-    if (!added_) {
-        sundeck::log::Log()->error("Shell_NotifyIconW(NIM_ADD) failed");
-    }
+    if (!added_) sundeck::log::Log()->error("Shell_NotifyIconW(NIM_ADD) failed");
     return added_;
 }
 
@@ -56,29 +42,19 @@ void TrayController::Remove() {
 }
 
 void TrayController::UpdateTooltip(std::wstring text) {
-    if (!added_) {
-        return;
-    }
-    if (text.size() >= 128) {
-        text.resize(127);
-    }
+    if (!added_) return;
+    if (text.size() >= 128) text.resize(127);
     wcscpy_s(nid_.szTip, text.c_str());
     (void)::Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 
 void TrayController::ShowBalloon(std::wstring title, std::wstring text) {
-    if (!added_) {
-        return;
-    }
+    if (!added_) return;
     NOTIFYICONDATAW balloon = nid_;
     balloon.uFlags = NIF_INFO;
     balloon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
-    if (title.size() >= 64) {
-        title.resize(63);
-    }
-    if (text.size() >= 256) {
-        text.resize(255);
-    }
+    if (title.size() >= 64) title.resize(63);
+    if (text.size() >= 256) text.resize(255);
     wcscpy_s(balloon.szInfoTitle, title.c_str());
     wcscpy_s(balloon.szInfo, text.c_str());
     (void)::Shell_NotifyIconW(NIM_MODIFY, &balloon);
@@ -86,7 +62,6 @@ void TrayController::ShowBalloon(std::wstring title, std::wstring text) {
 
 void TrayController::HandleTaskbarRestart() {
     if (added_) {
-        // The old icon slot died with explorer; drop it and re-add.
         (void)::Shell_NotifyIconW(NIM_DELETE, &nid_);
         added_ = false;
     }
@@ -94,49 +69,28 @@ void TrayController::HandleTaskbarRestart() {
 }
 
 int TrayController::ShowContextMenu(const TrayMenuData& data) {
-    if (owner_ == nullptr) {
-        return 0;
-    }
+    if (owner_ == nullptr) return 0;
     const HMENU menu = ::CreatePopupMenu();
-    if (menu == nullptr) {
-        return 0;
-    }
-
-    // Profile section (radio-checked).
-    for (std::size_t i = 0; i < data.profiles.size() && i < 3; ++i) {
-        const auto& p = data.profiles[i];
-        UINT flags = MF_STRING | (i == 0 ? MF_ENABLED : MF_ENABLED);
-        if (p.id == data.activeProfileId) {
-            flags |= MF_CHECKED;
-        } else {
-            flags |= MF_UNCHECKED;
-        }
-        ::AppendMenuW(menu, flags, kTrayCmdProfileBase + static_cast<int>(i),
-                      p.name.c_str());
-    }
+    if (menu == nullptr) return 0;
+    ::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                  data.connected ? L"已连接 Mac 同步服务" : L"Mac 同步服务未连接");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    // Pause toggle (checkable).
-    ::AppendMenuW(menu,
-                  MF_STRING | (data.paused ? MF_CHECKED : MF_UNCHECKED),
-                  kTrayCmdPauseToggle,
-                  data.paused ? L"已暂停键位引擎(&P)"
-                              : L"暂停键位引擎(&P)");
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"打开设置页(&S)...");
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, L"发送文件到 Mac(&F)...");
+    ::AppendMenuW(menu, MF_STRING | (data.dropPillVisible ? MF_CHECKED : MF_UNCHECKED),
+                  kTrayCmdDropPill, L"悬浮拖放窗(&D)");
+    ::AppendMenuW(menu, MF_STRING | (data.clipboardPaused ? MF_CHECKED : MF_UNCHECKED),
+                  kTrayCmdClipboardPause, L"暂停双向剪贴板(&P)");
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"配对与设置(&S)...");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"退出 SunDeck(&X)");
-
-    // Tray menu quirk: foreground the owner so the menu dismisses on
-    // outside clicks.
     (void)::SetForegroundWindow(owner_);
     POINT cursor{};
     (void)::GetCursorPos(&cursor);
-    const int cmd = static_cast<int>(::TrackPopupMenu(
-        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, cursor.x, cursor.y,
-        0, owner_, nullptr));
-    (void)::PostMessageW(owner_, WM_NULL, 0, 0);  // required after TrackPopupMenu
-    (void)::DestroyMenu(menu);
-    return cmd;
+    const int command = static_cast<int>(::TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, cursor.x, cursor.y, 0, owner_, nullptr));
+    (void)::PostMessageW(owner_, WM_NULL, 0, 0);
+    ::DestroyMenu(menu);
+    return command;
 }
 
 }  // namespace sundeck::win

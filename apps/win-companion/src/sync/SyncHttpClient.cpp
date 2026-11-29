@@ -1,0 +1,291 @@
+#include "sync/SyncHttpClient.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+
+#include <boost/asio/connect.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/ssl.hpp>
+#include <boost/beast/version.hpp>
+
+#include "sync/CredentialStore.hpp"
+#include "sync/MultipartBuilder.hpp"
+#include "sync/Sha256.hpp"
+
+namespace sundeck::sync {
+namespace {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using tcp = asio::ip::tcp;
+using sslStream = asio::ssl::stream<tcp::socket>;
+
+constexpr std::uint64_t kMaxImageBytes = 10485760;
+constexpr std::uint64_t kMaxFileBytes = 4294967296ULL;
+
+[[noreturn]] void ThrowTransport(const std::string& message) {
+    throw SyncError("NETWORK_UNAVAILABLE", message, 0, true);
+}
+
+std::string FilenameUtf8(const std::filesystem::path& path) {
+    const auto native = path.filename().u8string();
+    return std::string(native.begin(), native.end());
+}
+
+void CheckJsonStatus(const HttpResponse& response) {
+    if (response.status >= 200 && response.status < 300) return;
+    try {
+        const auto error = ErrorResponseFromJson(nlohmann::json::parse(
+            std::string(reinterpret_cast<const char*>(response.body.data()), response.body.size())));
+        throw SyncError(error.error.code, error.error.message, response.status, error.error.retryable);
+    } catch (const SyncError&) {
+        throw;
+    } catch (const std::exception&) {
+        throw SyncError("PROTO_BAD_REQUEST", "HTTP request failed with status " +
+                        std::to_string(response.status), response.status,
+                        response.status >= 500 || response.status == 429);
+    }
+}
+
+}  // namespace
+
+SyncError::SyncError(std::string errorCode, std::string message, unsigned int httpStatus,
+                     bool canRetry)
+    : std::runtime_error(std::move(message)), code(std::move(errorCode)),
+      status(httpStatus), retryable(canRetry) {}
+
+SyncHttpClient::SyncHttpClient() = default;
+
+std::vector<std::byte> SyncHttpClient::Bytes(std::string_view value) {
+    std::vector<std::byte> result(value.size());
+    if (!value.empty()) std::memcpy(result.data(), value.data(), value.size());
+    return result;
+}
+
+std::string SyncHttpClient::Text(const std::vector<std::byte>& value) {
+    return std::string(reinterpret_cast<const char*>(value.data()), value.size());
+}
+
+HttpResponse SyncHttpClient::Perform(
+    const PairingTarget& target, TlsContext& tls, const std::string& method,
+    const std::string& path, const std::string& token, const std::string& contentType,
+    const std::vector<std::byte>& body,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+    try {
+        io_.restart();
+        tcp::resolver resolver(io_);
+        const auto endpoints = resolver.resolve(target.host, target.PortString());
+        sslStream stream(io_, tls.nativeContext());
+        tls.Configure(stream, target.host);
+        asio::connect(stream.next_layer(), endpoints);
+        stream.handshake(asio::ssl::stream_base::client);
+
+        http::request<http::string_body> request;
+        request.version(11);
+        request.method(method == "POST" ? http::verb::post :
+                       method == "DELETE" ? http::verb::delete_ : http::verb::get);
+        request.target(path);
+        request.set(http::field::host, target.HostHeader());
+        request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
+        request.set(http::field::accept, "application/json");
+        if (!token.empty()) request.set(http::field::authorization, "Bearer " + token);
+        if (!contentType.empty()) request.set(http::field::content_type, contentType);
+        for (const auto& [name, value] : headers) request.set(name, value);
+        request.body() = Text(body);
+        request.prepare_payload();
+        http::write(stream, request);
+
+        beast::flat_buffer buffer;
+        http::response<http::dynamic_body> response;
+        http::read(stream, buffer, response);
+        HttpResponse result;
+        result.status = response.result_int();
+        result.contentType = std::string(response[http::field::content_type]);
+        const auto responseText = beast::buffers_to_string(response.body().data());
+        result.body = Bytes(responseText);
+        boost::system::error_code ignored;
+        stream.shutdown(ignored);
+        return result;
+    } catch (const SyncError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (tls.fingerprintMismatch()) {
+            throw SyncError(std::string(kFingerprintMismatchError),
+                            "Server certificate fingerprint does not match the pinned identity.");
+        }
+        ThrowTransport(error.what());
+    }
+}
+
+void SyncHttpClient::CheckStatus(const HttpResponse& response) { CheckJsonStatus(response); }
+
+PairResponse SyncHttpClient::Pair(const PairingTarget& target, const std::string& /*pin*/,
+                                  const PairRequest& request, TlsContext& tls) {
+    const auto response = Perform(target, tls, "POST", "/api/v1/pair", "", "application/json",
+                                  Bytes(ToJson(request).dump()));
+    CheckStatus(response);
+    auto parsed = PairResponseFromJson(nlohmann::json::parse(Text(response.body)));
+    if (!tls.pinnedFingerprint() || parsed.cert_sha256 != *tls.pinnedFingerprint()) {
+        throw SyncError(std::string(kFingerprintMismatchError),
+                        "Pairing response certificate identity does not match the TLS peer.");
+    }
+    return parsed;
+}
+
+void SyncHttpClient::Unpair(const SyncCredentials& credentials) {
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const auto response = Perform(credentials.Target(), tls, "DELETE", "/api/v1/pair",
+                                  credentials.token, "", {});
+    CheckStatus(response);
+}
+
+ServerStatusResponse SyncHttpClient::Status(const SyncCredentials& credentials) {
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const auto response = Perform(credentials.Target(), tls, "GET", "/api/v1/status",
+                                  credentials.token, "", {});
+    CheckStatus(response);
+    return ServerStatusResponseFromJson(nlohmann::json::parse(Text(response.body)));
+}
+
+BlobUploadResponse SyncHttpClient::UploadBlob(const SyncCredentials& credentials,
+                                              const std::vector<std::byte>& bytes,
+                                              const std::string& mime,
+                                              const std::string& sha256) {
+    if (bytes.empty() || bytes.size() > kMaxImageBytes) {
+        throw SyncError("CLIPBOARD_PAYLOAD_TOO_LARGE", "Clipboard image exceeds 10 MiB or is empty.");
+    }
+    if ((mime != "image/png" && mime != "image/jpeg") ||
+        Sha256::Hex(std::span(bytes.data(), bytes.size())) != sha256) {
+        throw SyncError("CLIPBOARD_HASH_MISMATCH", "Clipboard image digest or MIME is invalid.");
+    }
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const auto response = Perform(credentials.Target(), tls, "POST", "/api/v1/blobs",
+                                  credentials.token, mime, bytes, {{"X-Content-SHA256", sha256}});
+    CheckStatus(response);
+    return BlobUploadResponseFromJson(nlohmann::json::parse(Text(response.body)));
+}
+
+std::vector<std::byte> SyncHttpClient::DownloadBlob(const SyncCredentials& credentials,
+                                                    const std::string& fileUrl,
+                                                    const std::string& expectedSha256,
+                                                    const std::string& expectedMime) {
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const auto response = Perform(credentials.Target(), tls, "GET", fileUrl,
+                                  credentials.token, "", {});
+    CheckStatus(response);
+    if (response.body.empty() || response.body.size() > kMaxImageBytes) {
+        throw SyncError("CLIPBOARD_PAYLOAD_TOO_LARGE", "Downloaded image exceeds 10 MiB or is empty.");
+    }
+    if (response.contentType != expectedMime ||
+        Sha256::Hex(std::span(response.body.data(), response.body.size())) != expectedSha256) {
+        throw SyncError("CLIPBOARD_HASH_MISMATCH", "Downloaded image failed MIME or SHA-256 validation.");
+    }
+    return response.body;
+}
+
+FileUploadResponse SyncHttpClient::UploadFile(const SyncCredentials& credentials,
+                                              const std::filesystem::path& file,
+                                              const Progress& progress) {
+    std::error_code ec;
+    const auto fileSize = std::filesystem::file_size(file, ec);
+    if (ec || !std::filesystem::is_regular_file(file)) {
+        throw SyncError("FILE_IO_ERROR", "Upload source is not a readable regular file.", 0, true);
+    }
+    if (fileSize > kMaxFileBytes) {
+        throw SyncError("FILE_TOO_LARGE", "Upload file exceeds the 4 GiB protocol limit.");
+    }
+    std::ifstream input(file, std::ios::binary);
+    if (!input) throw SyncError("FILE_IO_ERROR", "Unable to open upload source.", 0, true);
+    Sha256 hash;
+    std::array<char, 64 * 1024> buffer{};
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        const auto count = input.gcount();
+        if (count > 0) {
+            hash.Update(std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(count))));
+        }
+    }
+    if (!input.eof()) throw SyncError("FILE_IO_ERROR", "Failed while hashing upload source.", 0, true);
+    const auto digest = hash.FinalHex();
+    input.clear();
+    input.seekg(0);
+    if (!input) throw SyncError("FILE_IO_ERROR", "Unable to rewind upload source.", 0, true);
+
+    MultipartBuilder multipart(FilenameUtf8(file), fileSize);
+    MultipartStream multipartStream(multipart, input);
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    try {
+        io_.restart();
+        tcp::resolver resolver(io_);
+        const auto endpoints = resolver.resolve(credentials.host, credentials.Target().PortString());
+        sslStream stream(io_, tls.nativeContext());
+        tls.Configure(stream, credentials.host);
+        asio::connect(stream.next_layer(), endpoints);
+        stream.handshake(asio::ssl::stream_base::client);
+
+        http::request<http::buffer_body> request;
+        request.version(11);
+        request.method(http::verb::post);
+        request.target("/api/v1/files/upload");
+        request.set(http::field::host, credentials.Target().HostHeader());
+        request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
+        request.set(http::field::authorization, "Bearer " + credentials.token);
+        request.set(http::field::content_type, multipart.contentType());
+        request.set("X-File-Name", MultipartBuilder::PercentEncodeFilename(FilenameUtf8(file)));
+        request.set("X-File-SHA256", digest);
+        request.set("X-File-Size", std::to_string(fileSize));
+        request.content_length(multipart.contentLength());
+        request.body().data = nullptr;
+        request.body().size = 0;
+        request.body().more = true;
+
+        http::request_serializer<http::buffer_body> serializer{request};
+        http::write_header(stream, serializer);
+        std::uint64_t sent = 0;
+        while (!serializer.is_done()) {
+            const auto count = multipartStream.ReadSome(buffer);
+            request.body().data = buffer.data();
+            request.body().size = count;
+            request.body().more = !multipartStream.done();
+            boost::system::error_code writeError;
+            http::write(stream, serializer, writeError);
+            if (writeError && writeError != http::error::need_buffer) {
+                throw boost::system::system_error(writeError);
+            }
+            sent += count;
+            if (progress) {
+                const auto fileSent = sent <= multipart.header().size() ? 0ULL :
+                    std::min<std::uint64_t>(fileSize, sent - multipart.header().size());
+                progress(fileSent, fileSize);
+            }
+        }
+
+        beast::flat_buffer readBuffer;
+        http::response<http::dynamic_body> response;
+        http::read(stream, readBuffer, response);
+        HttpResponse result;
+        result.status = response.result_int();
+        result.contentType = std::string(response[http::field::content_type]);
+        result.body = Bytes(beast::buffers_to_string(response.body().data()));
+        CheckStatus(result);
+        auto parsed = FileUploadResponseFromJson(nlohmann::json::parse(Text(result.body)));
+        if (parsed.sha256 != digest || parsed.size_bytes != fileSize) {
+            throw SyncError("FILE_HASH_MISMATCH", "Server upload confirmation does not match the local file.");
+        }
+        return parsed;
+    } catch (const SyncError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (tls.fingerprintMismatch()) {
+            throw SyncError(std::string(kFingerprintMismatchError),
+                            "Server certificate fingerprint changed during upload.");
+        }
+        ThrowTransport(error.what());
+    }
+}
+
+}  // namespace sundeck::sync

@@ -70,3 +70,19 @@ TEST_CASE("clean text passes through unchanged") {
 TEST_CASE("empty input is safe") {
     REQUIRE(red::Redact("").empty());
 }
+
+
+TEST_CASE("JSON tokens and clipboard payloads are redacted") {
+    const auto out = red::Redact(R"({"token":"0f8fad5bd9cb469fa16570867728950e","payload_utf8":"秘密\npassword"})");
+    REQUIRE(out.find("0f8fad5b") == std::string::npos);
+    REQUIRE(out.find("秘密") == std::string::npos);
+    REQUIRE(out.find(R"("token":"[REDACTED]")") != std::string::npos);
+    REQUIRE(out.find(R"("payload_utf8":"[REDACTED]")") != std::string::npos);
+}
+
+TEST_CASE("pairing URI certificate fingerprint is redacted") {
+    const auto out = red::Redact("sundeck://pair?host=::1&pin=123456&fp=" + std::string(64, 'a'));
+    REQUIRE(out.find(std::string(64, 'a')) == std::string::npos);
+    REQUIRE(out.find("fp=[REDACTED]") != std::string::npos);
+    REQUIRE(out.find("123456") == std::string::npos);
+}
