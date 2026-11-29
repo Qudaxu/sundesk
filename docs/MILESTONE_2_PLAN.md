@@ -1,9 +1,9 @@
-# SunDeck Milestone 2 实现计划：Windows 端键位映射引擎 (`apps/win-companion`)
+# SunDeck Milestone 2 实现计划：Windows 端基础底座与 Mac 端 B2 输入引擎
 
-> **状态**：⚠️ 已实现并通过单元测试；真机输入集成验收阻断，详见 §4.2
-> **目标里程碑**：Milestone 2（高频痛点闭环：`apps/win-companion`）  
-> **技术栈**：`C++20 + CMake + vcpkg + MSVC + 原生 Win32 API + Edge WebView2`（前端 UI：`React 19 + TypeScript + Tailwind CSS v4`）  
-> **关联规范**：[AGENTS.md](../AGENTS.md)、[SunDeck_PRD.md](./SunDeck_PRD.md)（§6.2 & §7 Milestone 2）、[keymap.schema.json](../packages/protocol-schemas/keymap.schema.json)
+> **状态**：✅ 方案 B2 已在 `apps/mac-companion` 正式落地，自动化测试（`SunDeckCoreTests` 38/38、`SunDeckCLITests` 3/3 + Win `Catch2` 59/59 基线）与真机 DoD #1–#5 已于 2026-11-29 全部通过（见 §6 & `MILESTONE_2_INPUT_RESEARCH.md`）
+> **目标里程碑**：Milestone 2（高频痛点闭环：B2 Mac 原生键位引擎 + 远程光标防消失守护 + Win 伴侣底座）
+> **技术栈**：`Swift 5.10+ / CoreGraphics CGEventTap / AppKit`（`apps/mac-companion`）+ `C++20 + CMake + vcpkg + MSVC + 原生 Win32 API + Edge WebView2`（`apps/win-companion`）
+> **关联规范**：[AGENTS.md](../AGENTS.md)、[SunDeck_PRD.md](./SunDeck_PRD.md)（§6.2 & §7 Milestone 2）、[keymap.schema.json](../packages/protocol-schemas/keymap.schema.json)、[MILESTONE_2_INPUT_RESEARCH.md](./MILESTONE_2_INPUT_RESEARCH.md)
 
 ---
 
@@ -258,3 +258,44 @@ ctest --test-dir apps/win-companion/build --output-on-failure
 1. **单元测试框架（已确认）**：统一采用 **Catch2 v3**（`BSL-1.0`），与 `SunDeck_PRD.md` §5.2 和 `AGENTS.md` 保持一致，并通过 `catch_discover_tests` 接入 CTest。
 2. **M2 `vcpkg.json` 最小白名单范围（已确认）**：Milestone 2 将 `apps/win-companion/vcpkg.json` 精简为本阶段实际使用的 5 个商业友好依赖（`nlohmann-json`、`spdlog`、`catch2`，以及 Windows 专属 `"platform": "windows"` 的 `webview2`、`wil`）；暂不引入 M3/M4 才使用的 `boost-beast`、`openssl`、`libsodium`，以控制编译体积并严格遵守里程碑隔离原则。
 3. **`LCtrl + Shift + {C,V,X,Z,A,S,F,W,T,R,N,P}` 办公组合键扩展（已确认）**：在 `uu_office` 模式下保留该增强行为——同时按住 `Shift` 时透传 `Shift`，将 `LCtrl + Shift + 目标键`（如 `Ctrl+Shift+P/F/Z/T/N/V`）自然映射为 `Cmd + Shift + 目标键`（`LWin + Shift + 目标键`），松键与失焦均须完整清理无残留。
+
+---
+
+## 6. 架构演进：方案 B2（Mac 端原生输入引擎与光标防消失守护）
+
+> [!IMPORTANT]
+> 经 `MILESTONE_2_INPUT_RESEARCH.md` 公开能力边界调研与 2026-11-28 本机真机探针实测，Milestone 2 输入集成正式定型为 **方案 B2**。
+
+### 6.1 两端职责分工（零冲突、保留 Moonlight 原生体验）
+- **Windows 端（Moonlight + `apps/win-companion`）**：
+  - 用户在 Moonlight PC 客户端开启原生 **“捕获系统快捷键（Capture system keyboard shortcuts）”**，直传 `LWin` / `LAlt` / `LCtrl` / `RCtrl` 等原生键码，不再由 `SunDeckWinCompanion` 在 Windows 侧与 Moonlight 争抢 `WH_KEYBOARD_LL` 钩子链。
+  - `apps/win-companion` 既有 C++20 底座、WebView2 设置页及 59/59 Catch2 测试基线完整保留，留作 M3（剪贴板/文件直传）与 M4（Onboarding/离线授权）以及未来本地模式使用。
+- **Mac 端（`apps/mac-companion`）**：
+  - 承接 **方案 B2 原生 `CGEventTap` 键位引擎**：仅拦截 `eventSourceUnixProcessID` 属于 `Sunshine` 进程的键盘事件（Mac 本机物理键盘 `pid == 0` 零干扰），并完整保留 `LCtrl(0x3B)` vs `RCtrl(0x3E)` 区分。
+  - 承接 **远程光标防消失守护（Cursor Visibility Guard）**：针对 macOS AppKit 打字/输入法选词（1–9）/`Delete` 调用 `setHiddenUntilMouseMoves` 导致的远程光标滞留隐藏痛点，在非拖拽状态下检测到 `CGCursorIsVisible() == false` 且收到 Sunshine 鼠标移动时，异步派发 **E2 动态 Dock 瞬触归位**（约 15ms），若全屏等极端场景 E2 后仍不可见则自动启用 **E3 点击穿透光标浮层** 兜底。
+
+### 6.2 Mac 端新增模块清单（`apps/mac-companion`）
+- `[MODIFY]` `apps/mac-companion/Package.swift`：为 `SunDeckCore` 补充链接 `AppKit`、`ApplicationServices`、`Carbon` 系统框架（零第三方依赖）。
+- `[NEW]` `apps/mac-companion/Core/Input/MacKeymapEngine.swift`：纯 Swift 确定性键位状态机（`uu_office` / `mac_physical` / `bypass`、左右修饰键位、终端应用自动直通、乱序松键与连发去重、`releaseAllSyntheticKeys()`）与 `~/Library/Application Support/SunDeck/mac_input_config.json` 原子持久化。
+- `[NEW]` `apps/mac-companion/Core/Input/SunshineProcessTracker.swift`：基于 `proc_name` 的进程 PID 缓存识别（仅匹配 `Sunshine`）与辅助功能权限检测辅助。
+- `[NEW]` `apps/mac-companion/Core/Input/CursorVisibilityGuard.swift`：E2 动态 Dock 方位适配（`bottom`/`left`/`right`）+ 非阻塞异步瞬触归位 + E3 无焦点光标浮层自动兜底。
+- `[NEW]` `apps/mac-companion/Core/Input/MacInputInterceptor.swift`：独立高优先级 `Thread` + `CFRunLoop` + `CGEvent.tapCreate(.cgSessionEventTap, .headInsertEventTap, .defaultTap)`、`0x53554E44` 防递归、前台应用 Bundle ID 监听、会话结束与超时禁用防卡键清理。
+- `[MODIFY]` `apps/mac-companion/UI/SunDeckApp.swift`：接入 `MacInputInterceptor`，在菜单栏增加输入引擎状态、辅助功能权限引导、三模式切换、一键暂停、终端自动直通及远程光标守护开关。
+- `[NEW]` `apps/mac-companion/Tests/SunDeckCoreTests/MacKeymapEngineTests.swift` & `CursorVisibilityGuardTests.swift`：XCTest 自动化单测覆盖。
+
+### 6.3 方案 B2 真机 DoD 验收步骤（替代原 §4.2 阻断状态）
+1. **权限与启动检查**：
+   - 构建并运行 `SunDeckMacCompanion`，在 macOS **系统设置 → 隐私与安全性 → 辅助功能** 授予权限；菜单栏显示 `Input Engine: UU 办公习惯模式`、`Terminal Auto-Bypass` 与 `Remote Cursor Guard` 已开启。
+2. **DoD #1 — Windows 本地零干扰 & Mac 物理键盘零干扰**：
+   - Windows 侧确保 Moonlight 开启“捕获系统快捷键”，暂时退出旧版 Windows 钩子；Windows 切到记事本时 `Win`、`Ctrl+C/V` 100% 原生；在 Mac 本机物理键盘上按 `LCtrl+A/C` 保持原生 `Control` 行为不被 B2 改写。
+3. **DoD #2 — Moonlight 聚焦时 `LWin` 防穿透与 `Command` 生效**：
+   - 聚焦 Windows `Moonlight.exe`：单点 `LWin` 不弹 Windows 开始菜单；`LWin+Space` 呼出 Mac Spotlight。
+4. **DoD #3 — UU 办公模式完整快捷键、终端自动直通与保留键**：
+   - 在 Mac 备忘录 / VS Code / 浏览器中按 `LCtrl+A/C/V/X/Z/S/F/W/T/R/N/P`（含 `LCtrl+Shift+*`）与 `LCtrl+Y`，Mac 端准确执行对应 `Cmd` 操作（含乱序先松 `LCtrl` 不卡键）。
+   - `LCtrl+Tab` 保持切标签页；按住 `LAlt` 连按 `Tab` 连续切换 Mac 应用、松开 `LAlt` 确认。
+   - 切至 Mac 终端（`Terminal` / `iTerm2` 等）执行 `sleep 5` 后按 `LCtrl+C` 或 `RCtrl+C`，均直接发送 `SIGINT` 中断，不被改写为复制。
+5. **DoD #4 — 热切换、暂停、切出与断连防卡键**：
+   - `Ctrl+Alt+K`（或全尺寸键盘 `RCtrl+RShift+M`）循环切换三种模式（验证 `Mac 物理键位对齐` 下 `LAlt+C` 复制、`LCtrl+C` 不重写）；`Ctrl+Alt+P`（或 `RCtrl+RShift+P`）一键暂停/恢复。
+   - 持续按住 `LCtrl` 时按 `Ctrl+Alt+Shift+Z` 切出 Moonlight 或断开串流（触发 `session_stop`），Mac 端无卡键残留。
+6. **DoD #5 — 中文输入法 / 数字选词 / Delete 远程光标防消失**：
+   - 在 Mac 空白备忘录/TextEdit 中切换中文输入法打字、按 `1/2/3/4` 选词或按 `Delete` 确认光标隐藏后，在 Moonlight 窗口内轻移鼠标（不滑到 Dock 栏），光标在 ~16ms 内自动恢复可见，且拖选文字流畅不中断。

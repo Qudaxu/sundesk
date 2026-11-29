@@ -1,9 +1,12 @@
 # SunDeck Milestone 2 阶段交接：真机输入集成阻断
 
+> [!NOTE]
+> **后续进展更新（2026-11-28）**：经 `docs/MILESTONE_2_INPUT_RESEARCH.md` 调研与本机真机探针实测，M2 输入集成架构已正式定型为 **方案 B2**（Mac 端 `apps/mac-companion` 原生 `CGEventTap` 键位引擎 + 远程光标防消失守护），具体分工与新验收步骤见 `docs/MILESTONE_2_PLAN.md` §6。以下内容保留作为此前 Windows 侧阻断排查的历史记录。
+
 > 生成时间：2026-11-28 10:47（Asia/Hong_Kong）
 > 仓库基线：`main` / `6b9ed85`
 > 读者：在**另一台机器**上接续工作的新 Agent
-> 当前结论：**代码实现与自动化测试已完成，但 M2 真机 DoD 未通过，不能按已完成里程碑交付。**
+> 当前结论（历史快照）：**代码实现与自动化测试已完成，但原 Windows 侧输入方案未通过 M2 真机 DoD，已转向方案 B2。**
 
 ## 1. 当前状态摘要
 

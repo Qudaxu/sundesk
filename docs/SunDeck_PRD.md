@@ -13,8 +13,8 @@
 
 | 目标端 | 视频串流与基础交互（复用生态） | 本产品提供的商业化增强能力 |
 | :--- | :--- | :--- |
-| **macOS（被控端：Mac mini）** | 官方原版 Sunshine | **SunDeck Mac Companion**：动态 HiDPI 虚拟屏引擎、Sunshine 联动桥接、防休眠/防黑屏守护、剪贴板/文件同步服务端、一键配置向导 |
-| **Windows（主控端）** | 官方原版 Moonlight | **SunDeck Win Companion**：焦点感知全局键盘钩子（Win-to-Mac 键位映射 + 办公模式）、双向剪贴板同步、快捷键/拖拽传文件、设备发现与快捷启动 |
+| **macOS（被控端：Mac mini）** | 官方原版 Sunshine | **SunDeck Mac Companion**：动态 HiDPI 虚拟屏引擎、Sunshine 联动桥接、**B2 原生 `CGEventTap` 键位映射引擎 + 远程光标防消失守护**、防休眠/防黑屏守护、剪贴板/文件同步服务端、一键配置向导 |
+| **Windows（主控端）** | 官方原版 Moonlight（开启“捕获系统快捷键”） | **SunDeck Win Companion**：原生 Win32 + WebView2 伴侣、本地键位状态/配置界面（可保留作为本地直连备选，B2 模式下由 Moonlight 原生捕获并由 Mac 端精准改写）、双向剪贴板同步、快捷键/拖拽传文件、设备发现与快捷启动 |
 | **iOS / iPadOS（移动控端）** | 官方原版 Moonlight | 无需安装额外 App 即可享受 **Mac 端自动按设备物理分辨率创建无黑边 HiDPI 虚拟屏**；后续版本通过浏览器 PWA 或轻量端补齐剪贴板/快捷指令 |
 | **HarmonyOS NEXT（鸿蒙控端）** | 社区版 Moonlight OHOS | 同 iOS，连接时由 Sunshine 上报客户端分辨率触发 Mac 端无黑边动态虚拟屏；后续通过 ArkWeb 轻壳/PWA 补齐剪贴板与文件互传 |
 
@@ -79,19 +79,19 @@ Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保�
 |                                                  |           |                                                      |
 |  +--------------------+   +-------------------+  |  UDP视频流 |  +--------------------+    +----------------------+  |
 |  |  Moonlight (官方)   | <=======================|===========>|  |  Sunshine (官方)    |    |  SunDeck Mac App     |  |
-|  |  (渲染/键鼠直发)     |   | SunDeck Win App   |  |  (已有生态)|  |  (采屏/硬编/注入)   |    |  (Swift 原生常驻进程)  |  |
-|  +--------------------+   | (C++20 + Win32    |  |           |  +---------+----------+    +----------+-----------+  |
-|            ^              |  + WebView2)      |  |           |            | Prep Commands            ^              |
-|            | 焦点检测 &    | - WH_KEYBOARD_LL  |  |           |            | (env: W/H/FPS)           | Unix Socket  |
-|            | 按键改写注入  | - 剪贴板监听       |  |           |            v                          | (IPC)        |
+|  | (开启原生快捷键捕获  |   | SunDeck Win App   |  |  (已有生态)|  |  (采屏/硬编/注入)   |    |  (Swift 原生常驻进程)  |  |
+|  |  渲染/键鼠直发)      |   | (C++20 + Win32    |  |           |  +---------+----------+    +----------+-----------+  |
+|  +--------------------+   |  + WebView2)      |  |           |            | Prep Commands            ^              |
+|            ^              | - 状态/设置面板    |  |           |            | (env: W/H/FPS)           | Unix Socket  |
+|            |              | - 剪贴板监听       |  |           |            v                          | (IPC)        |
 |            +--------------+ - 文件拖放上传     |  |           |  +--------------------+              |              |
 |                           +---------+---------+  |           |  | sundeck-cli (轻量)  +--------------+              |
 |                                     |            |           |  +--------------------+                              |
 +-------------------------------------|------------+           |                         | 内部核心引擎:               |
                                       |                        |                         | - CGVirtualDisplay (常驻句柄)|
-                    WSS / HTTPS (TLS + Token)                  |                         | - IOKit 防休眠断言          |
-                    走 Tailscale / IPv6 / LAN                  |                         | - NSPasteboard 同步服务     |
-                                      +========================|========================>+ - 内置 HTTP 文件/PWA 服务    |
+                    WSS / HTTPS (TLS + Token)                  |                         | - CGEventTap (B2 键位改写 + |
+                    走 Tailscale / IPv6 / LAN                  |                         |   Cursor Visibility Guard)  |
+                                      +========================|========================>+ - IOKit 防休眠 & 同步服务  |
                                                                +------------------------------------------------------+
 ```
 
@@ -170,65 +170,31 @@ SunDeck 一键配置向导自动向 Sunshine 配置写入全局前置/后置命�
 
 ---
 
-### 6.2 模块 B：Windows 端焦点感知全局键盘钩子（C++20 / Win32 键位引擎）
+### 6.2 模块 B：键位映射与远程光标防消失守护（方案 B2：Mac 端原生 `CGEventTap` 引擎）
 
-#### 1. 核心架构与线程要求（C++20 / Win32 实现约束）
-* **专用高优先级钩子线程**：在独立 `std::thread` 中调用 `SetWindowsHookExW(WH_KEYBOARD_LL, ...)` 并运行标准 Win32 消息循环（`GetMessageW` / `DispatchMessageW`），退出时通过 `PostThreadMessageW(threadId, WM_QUIT, 0, 0)` 优雅卸载 `UnhookWindowsHookEx`。回调函数必须极快返回（微秒级），严禁在回调内做任何 I/O 或日志落盘（日志走异步队列），防止触发 Windows 300ms 超时卸载机制。
-* **防无限递归标记**：所有由本程序通过 `SendInput` 合成注入的键盘事件，必须在 `INPUT.ki.dwExtraInfo` 中写入固定魔数（`constexpr ULONG_PTR kSunDeckExtraInfo = 0x53554E44;`）。钩子回调入口处检测到 `pKb->dwExtraInfo == kSunDeckExtraInfo` 时，立刻 `return CallNextHookEx(nullptr, nCode, wParam, lParam);` 放行。
-* **焦点检测优化**：使用 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, ...)` 监听系统前台窗口切换，结合 `GetWindowThreadProcessId` + `QueryFullProcessImageNameW` 判断前台进程是否为 `Moonlight.exe`，将结果写入 `std::atomic<bool> isMoonlightFocused`（`memory_order_relaxed`）。
-* **Moonlight 输入捕获兼容性（当前真机阻断）**：捕获开启时，SunDeck 的低级钩子与 Raw Input 均无法取得物理 Ctrl 按下；捕获关闭时虽能检测，但输出的 Win 组合键会被本地 Shell 抢占。窗口消息混合投递也未能形成可靠的远端 Command 组合。当前实现尚未通过 M2 真机 DoD，需要重新评估输入集成方案，详见 `docs/MILESTONE_2_PLAN.md` §4.2。
-* **防卡键兜底（Critical）**：当 `isMoonlightFocused` 从 `true` 变为 `false`（切出窗口、Alt+Tab、锁屏）时，立即遍历本地维护的 `std::array<bool, 256> injectedKeys` 状态表，对所有仍处于按下状态的虚拟键批量构造释放事件，通过 `KeyInjector` 投递（普通键 `SendInput(KEYEVENTF_KEYUP)`，修饰键 `PostMessage(WM_KEYUP)`），杜绝修饰键卡死。
+> **架构定型说明**：Windows 端真机实测表明（详见 `docs/MILESTONE_2_PLAN.md` §4.2 及 `docs/MILESTONE_2_INPUT_RESEARCH.md`），Moonlight 开启“捕获系统快捷键”时会在 `WH_KEYBOARD_LL` 链头消费修饰键，关闭捕获时则被本地 Windows Shell 抢占。为保留 Moonlight 原生键盘体验与商业化稳定性，Milestone 2 正式定型为 **方案 B2**：Windows 侧直接开启 Moonlight 原生“捕获系统快捷键”直传原始按键；`SunDeck Mac Companion` 在 macOS 事件层通过 `CGEventTap` 精确识别并重写来自 Sunshine 的输入事件，并同步治理 Sunshine 控 macOS 的原生光标消失痛点。
+
+#### 1. Mac 端核心架构与安全边界（Swift / CoreGraphics / AppKit）
+* **独立高优先级事件线程**：`MacInputInterceptor` 在专用 `.userInteractive` 线程运行 `CFRunLoop`，挂载 `CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, ...)`（需要 macOS“辅助功能”权限）。
+* **严格事件来源隔离（零本机键盘干扰）**：通过 `CGEventField.eventSourceUnixProcessID` + `proc_name()` 识别事件来源，**仅拦截由 `Sunshine` 进程注入的键鼠事件**；Mac 本机物理键盘（`pid == 0`）与非 Sunshine 进程事件 100% 原样放行。
+* **防无限递归标记**：所有由 SunDeck 合成发出的 `CGEvent` 均在 `eventSourceUserData` 写入固定魔数 `0x53554E44`（ASCII `"SUND"`），回调入口首行检测到该标记即直接放行。
+* **左右修饰键保留与严格集合匹配**：实测确认 Sunshine 注入事件完整保留 `LCtrl(0x3B)` / `RCtrl(0x3E)` 与 `devLCtrl` / `devRCtrl` 标志位。状态机仅在活跃修饰键严格为 `{LCtrl}` 或 `{LCtrl, Shift}` 时触发办公重写；一旦叠加 `Command` 或 `Option`（如 `Ctrl+Cmd+F`、`Ctrl+Option+*`）或按下 `RCtrl`，立刻原样放行，杜绝误伤 macOS 系统及第三方快捷键。
+* **前台应用感知（终端类 App 自动直通）**：缓存 `NSWorkspace.didActivateApplicationNotification` 前台应用 `bundleIdentifier`，在 `Terminal`、`iTerm2`、`Warp`、`Ghostty`、`Alacritty`、`WezTerm`、`Kitty`、`Hyper` 等终端中默认自动直通 `LCtrl+*`（保留 `SIGINT` 等原生控制键），同时仍允许 `LAlt+Tab` 切应用与全局热切换。
+* **断连/停用/超时防卡键兜底**：在切换模式、一键暂停、`CGEventTap` 超时禁用（`tapDisabledByTimeout`）或虚拟屏会话结束（`sessionStop`）时，立即调用 `releaseAllSyntheticKeys()` 批量释放全部合成修饰键与目标键。
+* **远程光标防消失守护（Cursor Visibility Guard）**：针对 macOS AppKit 在中文输入法选词（1–9）与 `Delete`/`Backspace` 时调用 `setHiddenUntilMouseMoves` 导致 Sunshine 移动鼠标无法恢复光标的系统痛点，在非按键按下态检测到 `CGCursorIsVisible() == false` 且收到 Sunshine `mouseMoved` 时，异步派发 **E2 主策略**（动态读取 `com.apple.dock` 方位，瞬触 Dock 边缘约 15ms 后归位至最新指针位置，唤醒原生满帧光标）；若 E2 后仍不可见（如全屏场景），自动切换 **E3 无焦点点击穿透浮层** 兜底并在打字或系统恢复时立刻隐藏。
 
 #### 2. 键位映射规则与模式设计
-支持热切换以下三种映射模式（快捷键如 `Right Ctrl + Right Shift + M` 切换并弹出轻提示）：
+支持通过菜单栏或快捷键（`Ctrl + Alt + K` 循环切换、`Ctrl + Alt + P` 一键暂停/恢复——避开 Moonlight 保留的 `Ctrl + Alt + Shift` 前缀；同时保留全尺寸键盘 `RCtrl + RShift + M / P` 兼容别名）热切换以下三种映射模式：
 
 | 模式名称 | 映射逻辑 | 适用场景 |
 | :--- | :--- | :--- |
-| **模式 1：UU 办公模式（默认推荐，对齐 UU 远程默认设置）** | 1) 拦截 `LWin` 不触发开始菜单，透传给 Moonlight 作为 macOS `⌘ Command`；2) 拦截 `LAlt` 作为 `⌥ Option`，`LCtrl` 作为 `⌃ Control`；3) **组合键重写**：当按下 `LCtrl` + `{C, V, X, Z, A, S, F, W, T, R, N, P}` 时，动态临时抬起远程 `LCtrl`，注入 `LWin + 目标键`；`LCtrl + Y`（Windows 重做）重写为 `LWin + LShift + Z`；开启系统键拦截时 `LAlt + Tab` 重写为 `LWin + Tab`（Mac 切换应用），而 `LCtrl + Tab` 保留原生 `⌃ Control + Tab`（用于浏览器/IDE 切标签页）；4) `VK_DELETE` 与 `VK_BACK` 保持各自标准透传，终端按 `Ctrl+C` 场景提供一键暂停办公模式或通过 `RCtrl+C` 保留原生 `Control+C` | 日常文档、浏览器、IDE 办公 |
-| **模式 2：Mac 物理键位对齐模式** | 交换 `LAlt` 与 `LWin`：`LAlt` → `⌘ Command`（紧邻空格键），`LWin` → `⌥ Option`；不重写 `Ctrl` 组合键 | 熟悉 Mac 键盘物理手感的重度 Mac/终端开发者 |
-| **模式 3：直通模式（Bypass）** | 关闭一切拦截与改写，完全交给 Moonlight 原生处理 | 玩游戏或排查按键冲突 |
+| **模式 1：UU 办公习惯模式（默认推荐，对齐 UU 远程默认设置）** | 1) Moonlight 开启捕获直传 `LWin` 作为 `⌘ Command`、`LAlt` 作为 `⌥ Option`、`LCtrl` 作为 `⌃ Control`；2) **12 组办公快捷键重写**：`LCtrl` + `{C, V, X, Z, A, S, F, W, T, R, N, P}`（支持同时按住 `Shift` 透传）动态临时抬起 `LCtrl` 并注入 `LCmd + 目标键`（支持乱序松键与连发去重）；3) `LCtrl + Y`（Windows 重做）重写为 `LCmd + LShift + Z`；4) `LAlt + Tab` 锁存重写为 `LCmd + Tab` 连续切换应用（去重 Windows `LAlt` 重复 `flagsChanged`），而 `LCtrl + Tab` 保留原生 `⌃ Control + Tab`；5) 终端类 App 默认自动直通，`RCtrl + C` 保留原生 `Control + C` | 日常文档、浏览器、IDE 办公 |
+| **模式 2：Mac 物理键位对齐模式** | 交换 `LAlt` (`0x3A`) 与 `LCmd` (`0x37`)：`LAlt` → `⌘ Command`（紧邻空格键），`LWin` → `⌥ Option`；不重写 `LCtrl` 组合键 | 熟悉 Mac 键盘物理手感的重度 Mac/终端开发者 |
+| **模式 3：直通模式（Bypass）** | 关闭全部映射，完全保留 Moonlight 原生键位直达 macOS（仅保留热切换与暂停快捷键） | 玩游戏或排查按键冲突 |
 
-#### 3. 规则配置 Schema（`keymap_profiles.json`）
-
-```json
-{
-  "active_profile": "uu_office",
-  "profiles": [
-    {
-      "id": "uu_office",
-      "mode": "uu_office",
-      "name": "UU 办公习惯模式",
-      "intercept_system_keys": true,
-      "single_key_map": {
-        "VK_LWIN": "VK_LWIN",
-        "VK_LMENU": "VK_LMENU",
-        "VK_LCONTROL": "VK_LCONTROL",
-        "VK_DELETE": "VK_DELETE",
-        "VK_BACK": "VK_BACK"
-      },
-      "combo_rewrites": [
-        {
-          "trigger_modifiers": ["VK_LCONTROL"],
-          "trigger_keys": ["C", "V", "X", "Z", "A", "S", "F", "W", "T", "R", "N", "P"],
-          "output_modifiers": ["VK_LWIN"]
-        },
-        {
-          "trigger_modifiers": ["VK_LCONTROL"],
-          "trigger_keys": ["Y"],
-          "output_modifiers": ["VK_LWIN", "VK_LSHIFT"],
-          "output_key": "Z"
-        },
-        {
-          "trigger_modifiers": ["VK_LMENU"],
-          "trigger_keys": ["Tab"],
-          "output_modifiers": ["VK_LWIN"],
-          "output_key": "Tab"
-        }
-      ]
-    }
-  ]
-}
-```
+#### 3. Windows 端规则配置 Schema（`keymap_profiles.json`）与 Mac 端配置（`mac_input_config.json`）
+* Windows 端 `apps/win-companion` 保留 `packages/protocol-schemas/keymap.schema.json` 校验与 Catch2 状态机实现，供未来本地模式/直连备选；
+* Mac 端 `apps/mac-companion` 通过 `~/Library/Application Support/SunDeck/mac_input_config.json` 原子持久化 `activeMode`、`interceptAltTab`、`terminalBypassEnabled`、`cursorGuardEnabled` 与 `terminalBundleIDs`。
 
 ---
 
@@ -317,13 +283,14 @@ Mac 端与 Windows 端启动后均提供**四步式 Onboarding 检查清单**，
   3. 强制 `kill -9` 杀掉 Mac Companion 进程，虚拟屏自动消失，物理显示器（若有）无黑屏异常。
   4. 挂入真机 Sunshine `Prep Commands` 后，使用 Windows / iOS / 鸿蒙任一设备连接 Moonlight，均可全屏无黑边显示。
 
-### Milestone 2：Windows 端键位映射引擎（高频痛点闭环）
-* **交付物**：`apps/win-companion`（C++20 系统托盘 + WebView2 设置页 + 键盘钩子核心）。
+### Milestone 2：Win-to-Mac 键位映射引擎与远程光标防消失守护（方案 B2）
+* **交付物**：`apps/mac-companion`（B2 原生 `CGEventTap` 键位引擎 + 远程光标防消失守护 + 菜单栏热切换 UI + XCTest）+ `apps/win-companion`（C++20 伴侣底座与 Catch2 测试基线）。
 * **验收标准（DoD）**：
-  1. 当焦点在记事本/桌面时，按 `Win` 键正常弹出开始菜单，`Ctrl+C/V` 正常工作，钩子零干扰。
-  2. 切换焦点至 `Moonlight.exe` 后，按 `LWin` 不弹出 Windows 开始菜单，Mac 端正常触发 `Command`（如 `Win+Space` 呼出 Mac 聚焦搜索）。
-  3. 开启“UU 办公模式”后，在 Moonlight 窗口内按 `Ctrl+C` / `Ctrl+V` / `Ctrl+Z`，Mac 端准确执行复制、粘贴、撤销。
-  4. 持续按住 `Ctrl` 同时用鼠标点击任务栏切出 Moonlight，无卡键现象。
+  1. 当 Windows 焦点在记事本/桌面时，按 `Win` 键正常弹出开始菜单，`Ctrl+C/V` 正常工作；Mac 本机物理键盘不受 B2 引擎任何干扰。
+  2. Windows 侧开启 Moonlight 原生“捕获系统快捷键”并聚焦 `Moonlight.exe` 后，按 `LWin` 不弹出 Windows 开始菜单，Mac 端正常触发 `Command`（如 `LWin+Space` 呼出 Spotlight）。
+  3. 开启 `UU 办公习惯模式` 后，在 Moonlight 窗口内按 `LCtrl+A/C/V/X/Z/S/F/W/T/R/N/P`（含 `LCtrl+Shift+*`）与 `LCtrl+Y`（重做），Mac 端准确执行对应 `Cmd` 快捷键；`LCtrl+Tab` 保持原生切标签页，`LAlt+Tab` 连续切换 Mac 应用；终端类 App（`Terminal` / `iTerm2` 等）自动直通不误伤，`RCtrl+C` 保留原生 `SIGINT`。
+  4. 持续按住 `LCtrl` 切出 Moonlight（`Ctrl+Alt+Shift+Z` 或切本地窗口）、断连或切换模式时，无卡键现象。
+  5. 开启“Remote Cursor Guard”后，在 Mac 端切换中文输入法打字、按 `1/2/3/4` 选词或按 `Delete` 隐藏光标后，轻移鼠标即刻恢复可见，无需手动移至 Dock 栏。
 
 ### Milestone 3：双向剪贴板 + 文件直传 + 安全配对
 * **交付物**：Mac 同步服务端 + Win 同步客户端 + TLS/Token 配对流程。

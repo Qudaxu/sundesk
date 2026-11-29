@@ -1,0 +1,558 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+public struct MacInputStateSnapshot: Equatable, Sendable {
+    public let accessibilityTrusted: Bool
+    public let tapRunning: Bool
+    public let activeMode: MacKeymapMode
+    public let isPaused: Bool
+    public let interceptAltTab: Bool
+    public let terminalBypassEnabled: Bool
+    public let cursorGuardEnabled: Bool
+    public let lastError: String?
+
+    public init(
+        accessibilityTrusted: Bool = false,
+        tapRunning: Bool = false,
+        activeMode: MacKeymapMode = .uuOffice,
+        isPaused: Bool = false,
+        interceptAltTab: Bool = true,
+        terminalBypassEnabled: Bool = true,
+        cursorGuardEnabled: Bool = true,
+        lastError: String? = nil
+    ) {
+        self.accessibilityTrusted = accessibilityTrusted
+        self.tapRunning = tapRunning
+        self.activeMode = activeMode
+        self.isPaused = isPaused
+        self.interceptAltTab = interceptAltTab
+        self.terminalBypassEnabled = terminalBypassEnabled
+        self.cursorGuardEnabled = cursorGuardEnabled
+        self.lastError = lastError
+    }
+}
+
+/// Hosts the B2 CGEventTap on a dedicated high-priority RunLoop thread,
+/// isolating Sunshine-injected input from physical keyboards and coordinating
+/// CursorVisibilityGuard.
+public final class MacInputInterceptor: @unchecked Sendable {
+    public static let sunDeckEventMagic: Int64 = 0x53554E44  // "SUND"
+
+    private let logger: StructuredLogger
+    private let store: MacInputPreferencesStore
+    private let processTracker: SunshineProcessTracker
+    private let cursorGuard: CursorVisibilityGuard
+
+    private let stateLock = NSLock()
+    private var engine: MacKeymapEngine
+    private var frontmostBundleID: String?
+    private var tapRunning = false
+    private var accessibilityTrusted = false
+    private var lastError: String?
+
+    private let lifecycleLock = NSLock()
+    private var tapThread: Thread?
+    private var tapRunLoop: CFRunLoop?
+    private var eventTap: CFMachPort?
+    private var workspaceObserver: NSObjectProtocol?
+    private var stopSemaphore: DispatchSemaphore?
+
+    private let syntheticEventSource: CGEventSource? = {
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.userData = sunDeckEventMagic
+        return source
+    }()
+
+    public var onStateChange: (@Sendable (MacInputStateSnapshot) -> Void)?
+
+    public init(
+        logger: StructuredLogger,
+        store: MacInputPreferencesStore = MacInputPreferencesStore(),
+        processTracker: SunshineProcessTracker = SunshineProcessTracker(),
+        cursorGuard: CursorVisibilityGuard? = nil
+    ) {
+        let loaded = store.load()
+        self.logger = logger
+        self.store = store
+        self.processTracker = processTracker
+        self.engine = MacKeymapEngine(config: loaded)
+        self.cursorGuard = cursorGuard ?? CursorVisibilityGuard(
+            enabled: loaded.cursorGuardEnabled,
+            dockBouncePerformer: LiveDockBouncePerformer(eventMagic: Self.sunDeckEventMagic)
+        )
+    }
+
+    public func currentSnapshot() -> MacInputStateSnapshot {
+        stateLock.lock()
+        let snap = makeSnapshotLocked()
+        stateLock.unlock()
+        return snap
+    }
+
+    @discardableResult
+    public func start() -> Bool {
+        lifecycleLock.lock()
+        if tapThread != nil {
+            lifecycleLock.unlock()
+            return currentSnapshot().tapRunning
+        }
+
+        let trusted = SunshineProcessTracker.isAccessibilityTrusted()
+        stateLock.lock()
+        accessibilityTrusted = trusted
+        if !trusted {
+            tapRunning = false
+            lastError = "Accessibility permission required"
+        }
+        stateLock.unlock()
+
+        installFrontmostAppObserverLocked()
+
+        guard trusted else {
+            lifecycleLock.unlock()
+            logger.warn(
+                "input.accessibility_missing",
+                "Accessibility permission not granted; B2 CGEventTap is waiting for authorization."
+            )
+            notifyStateChange()
+            return false
+        }
+
+        let startSem = DispatchSemaphore(value: 0)
+        let doneSem = DispatchSemaphore(value: 0)
+        var startedOK = false
+        stopSemaphore = doneSem
+
+        let thread = Thread { [weak self] in
+            guard let self else {
+                startSem.signal()
+                doneSem.signal()
+                return
+            }
+            startedOK = self.runEventTapLoop(startSignal: startSem)
+            doneSem.signal()
+        }
+        thread.name = "com.sundeck.input.event-tap"
+        thread.qualityOfService = .userInteractive
+        tapThread = thread
+        thread.start()
+        lifecycleLock.unlock()
+
+        _ = startSem.wait(timeout: .now() + 2.0)
+        if !startedOK {
+            lifecycleLock.lock()
+            tapThread = nil
+            stopSemaphore = nil
+            lifecycleLock.unlock()
+        }
+        notifyStateChange()
+        return startedOK
+    }
+
+    @discardableResult
+    public func retryStart() -> Bool {
+        stop()
+        return start()
+    }
+
+    public func stop() {
+        flushSyntheticKeys(reason: "stop")
+
+        lifecycleLock.lock()
+        if let observer = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            workspaceObserver = nil
+        }
+        let rl = tapRunLoop
+        let doneSem = stopSemaphore
+        lifecycleLock.unlock()
+
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+        if let doneSem {
+            _ = doneSem.wait(timeout: .now() + 2.0)
+        }
+
+        lifecycleLock.lock()
+        tapThread = nil
+        tapRunLoop = nil
+        eventTap = nil
+        stopSemaphore = nil
+        lifecycleLock.unlock()
+
+        cursorGuard.shutdown()
+
+        stateLock.lock()
+        tapRunning = false
+        stateLock.unlock()
+        notifyStateChange()
+    }
+
+    public func setMode(_ mode: MacKeymapMode) {
+        var released: [SyntheticMacKeyEvent] = []
+        var updatedConfig: MacKeymapConfig?
+
+        stateLock.lock()
+        released = engine.setMode(mode)
+        updatedConfig = engine.config
+        stateLock.unlock()
+
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+        }
+        if let updatedConfig {
+            persistConfigAsync(updatedConfig)
+        }
+        logger.info("input.mode_changed", "Keymap mode switched.", fields: [
+            "mode": .string(mode.rawValue),
+            "released_keys": .int(released.count)
+        ])
+        notifyStateChange()
+    }
+
+    public func setPaused(_ paused: Bool) {
+        stateLock.lock()
+        let released = engine.setPaused(paused)
+        stateLock.unlock()
+
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+        }
+        logger.info("input.pause_changed", paused ? "Keymap engine paused." : "Keymap engine resumed.", fields: [
+            "paused": .bool(paused),
+            "released_keys": .int(released.count)
+        ])
+        notifyStateChange()
+    }
+
+    public func setTerminalBypass(_ enabled: Bool) {
+        stateLock.lock()
+        var cfg = engine.config
+        cfg.terminalBypassEnabled = enabled
+        let released = engine.updateConfig(cfg)
+        stateLock.unlock()
+
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+        }
+        persistConfigAsync(cfg)
+        logger.info("input.terminal_bypass_changed", "Terminal auto-bypass updated.", fields: [
+            "enabled": .bool(enabled)
+        ])
+        notifyStateChange()
+    }
+
+    public func setCursorGuard(_ enabled: Bool) {
+        stateLock.lock()
+        var cfg = engine.config
+        cfg.cursorGuardEnabled = enabled
+        _ = engine.updateConfig(cfg)
+        stateLock.unlock()
+
+        cursorGuard.setEnabled(enabled)
+        persistConfigAsync(cfg)
+        logger.info("input.cursor_guard_changed", "Remote cursor visibility guard updated.", fields: [
+            "enabled": .bool(enabled)
+        ])
+        notifyStateChange()
+    }
+
+    public func setInterceptAltTab(_ enabled: Bool) {
+        stateLock.lock()
+        var cfg = engine.config
+        cfg.interceptAltTab = enabled
+        let released = engine.updateConfig(cfg)
+        stateLock.unlock()
+
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+        }
+        persistConfigAsync(cfg)
+        notifyStateChange()
+    }
+
+    public func flushSyntheticKeys(reason: String) {
+        stateLock.lock()
+        let released = engine.releaseAllSyntheticKeys()
+        stateLock.unlock()
+
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+            logger.info("input.synthetic_keys_flushed", "Released held synthetic keys.", fields: [
+                "reason": .string(reason),
+                "released_keys": .int(released.count)
+            ])
+        }
+    }
+
+    // MARK: - EventTap Thread & Callback
+
+    private func runEventTapLoop(startSignal: DispatchSemaphore) -> Bool {
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue) |
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.leftMouseUp.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseUp.rawValue) |
+            (1 << CGEventType.leftMouseDragged.rawValue)
+
+        let callback: CGEventTapCallBack = { proxy, type, event, userInfo in
+            guard let userInfo else {
+                return Unmanaged.passUnretained(event)
+            }
+            let interceptor = Unmanaged<MacInputInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
+            return interceptor.handleCGEvent(proxy: proxy, type: type, event: event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            stateLock.lock()
+            tapRunning = false
+            lastError = "Failed to create CGEventTap (.cgSessionEventTap)"
+            stateLock.unlock()
+            logger.error("input.tap_create_failed", "Failed to create CGEventTap; check Accessibility/Input Monitoring permissions.")
+            startSignal.signal()
+            return false
+        }
+
+        let currentRL = CFRunLoopGetCurrent()
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(currentRL, source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        lifecycleLock.lock()
+        eventTap = tap
+        tapRunLoop = currentRL
+        lifecycleLock.unlock()
+
+        stateLock.lock()
+        tapRunning = true
+        lastError = nil
+        cursorGuard.setEnabled(engine.config.cursorGuardEnabled)
+        stateLock.unlock()
+
+        logger.info("input.tap_started", "B2 CGEventTap started on session event stream.", fields: [
+            "mode": .string(currentSnapshot().activeMode.rawValue),
+            "cursor_guard": .bool(currentSnapshot().cursorGuardEnabled)
+        ])
+
+        startSignal.signal()
+        CFRunLoopRun()
+
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
+
+        logger.info("input.tap_stopped", "B2 CGEventTap stopped cleanly.")
+        return true
+    }
+
+    private func handleCGEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            flushSyntheticKeys(reason: "tap_disabled_\(type.rawValue)")
+            lifecycleLock.lock()
+            let tap = eventTap
+            lifecycleLock.unlock()
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            logger.warn("input.tap_reenabled", "CGEventTap was disabled by system and re-enabled.", fields: [
+                "reason_code": .int(Int(type.rawValue))
+            ])
+            return Unmanaged.passUnretained(event)
+        }
+
+        // First-line anti-recursion guard for our own synthetic events
+        if event.getIntegerValueField(.eventSourceUserData) == Self.sunDeckEventMagic {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Strict isolation: only intercept events injected by Sunshine
+        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
+        guard processTracker.isSunshine(pid: pid) else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        switch type {
+        case .leftMouseDown:
+            cursorGuard.handleMouseButton(button: 0, down: true)
+            return Unmanaged.passUnretained(event)
+        case .leftMouseUp:
+            cursorGuard.handleMouseButton(button: 0, down: false)
+            return Unmanaged.passUnretained(event)
+        case .rightMouseDown:
+            cursorGuard.handleMouseButton(button: 1, down: true)
+            return Unmanaged.passUnretained(event)
+        case .rightMouseUp:
+            cursorGuard.handleMouseButton(button: 1, down: false)
+            return Unmanaged.passUnretained(event)
+        case .mouseMoved, .leftMouseDragged:
+            cursorGuard.handleMouseMove(location: event.location)
+            return Unmanaged.passUnretained(event)
+        case .keyDown, .keyUp, .flagsChanged:
+            break
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown {
+            cursorGuard.handleKeyDown()
+        }
+
+        let kind: MacKeyEventKind
+        switch type {
+        case .keyDown: kind = .keyDown
+        case .keyUp: kind = .keyUp
+        case .flagsChanged: kind = .flagsChanged
+        default: return Unmanaged.passUnretained(event)
+        }
+
+        let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let rawFlags = event.flags.rawValue
+        let flags = MacModifierFlags.fromCGEventFlags(rawFlags)
+        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        stateLock.lock()
+        let bundleID = frontmostBundleID
+        let macEvent = MacKeyEvent(
+            kind: kind,
+            keyCode: keyCode,
+            flags: flags,
+            isAutoRepeat: isAutoRepeat,
+            frontmostBundleID: bundleID
+        )
+        let decision = engine.process(macEvent)
+        let updatedConfig = engine.config
+        stateLock.unlock()
+
+        switch decision.hotkey {
+        case .none:
+            break
+        case .modeSwitched(let mode):
+            persistConfigAsync(updatedConfig)
+            logger.info("input.hotkey_mode_switched", "Switched mode via hotkey.", fields: [
+                "mode": .string(mode.rawValue)
+            ])
+            notifyStateChange()
+        case .pauseToggled(let paused):
+            logger.info("input.hotkey_pause_toggled", "Toggled pause via hotkey.", fields: [
+                "paused": .bool(paused)
+            ])
+            notifyStateChange()
+        }
+
+        switch decision.action {
+        case .passThrough:
+            return Unmanaged.passUnretained(event)
+        case .swallow:
+            return nil
+        case .replace(let syntheticEvents):
+            postSyntheticEvents(syntheticEvents, preservingNonModifierBitsFrom: rawFlags)
+            return nil
+        }
+    }
+
+    private func postSyntheticEvents(
+        _ events: [SyntheticMacKeyEvent],
+        preservingNonModifierBitsFrom rawFlags: UInt64
+    ) {
+        for ev in events {
+            let cgEvent: CGEvent?
+            switch ev.kind {
+            case .keyDown:
+                cgEvent = CGEvent(
+                    keyboardEventSource: syntheticEventSource,
+                    virtualKey: CGKeyCode(ev.keyCode),
+                    keyDown: true
+                )
+            case .keyUp:
+                cgEvent = CGEvent(
+                    keyboardEventSource: syntheticEventSource,
+                    virtualKey: CGKeyCode(ev.keyCode),
+                    keyDown: false
+                )
+            case .flagsChanged:
+                let created = CGEvent(
+                    keyboardEventSource: syntheticEventSource,
+                    virtualKey: CGKeyCode(ev.keyCode),
+                    keyDown: true
+                )
+                created?.type = .flagsChanged
+                cgEvent = created
+            }
+
+            guard let cgEvent else { continue }
+            cgEvent.flags = ev.flags.toCGEventFlags(preservingNonModifierBitsFrom: rawFlags)
+            if ev.isAutoRepeat && ev.kind == .keyDown {
+                cgEvent.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+            }
+            cgEvent.setIntegerValueField(.eventSourceUserData, value: Self.sunDeckEventMagic)
+            cgEvent.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    private func installFrontmostAppObserverLocked() {
+        if workspaceObserver != nil {
+            return
+        }
+        let currentBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        stateLock.lock()
+        frontmostBundleID = currentBundle
+        stateLock.unlock()
+
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundle = app?.bundleIdentifier
+            self.stateLock.lock()
+            self.frontmostBundleID = bundle
+            self.stateLock.unlock()
+        }
+    }
+
+    private func persistConfigAsync(_ config: MacKeymapConfig) {
+        let store = self.store
+        DispatchQueue.global(qos: .utility).async {
+            _ = store.save(config)
+        }
+    }
+
+    private func makeSnapshotLocked() -> MacInputStateSnapshot {
+        MacInputStateSnapshot(
+            accessibilityTrusted: accessibilityTrusted,
+            tapRunning: tapRunning,
+            activeMode: engine.activeMode,
+            isPaused: engine.isPaused,
+            interceptAltTab: engine.config.interceptAltTab,
+            terminalBypassEnabled: engine.config.terminalBypassEnabled,
+            cursorGuardEnabled: engine.config.cursorGuardEnabled,
+            lastError: lastError
+        )
+    }
+
+    private func notifyStateChange() {
+        let snapshot = currentSnapshot()
+        let callback = onStateChange
+        DispatchQueue.main.async {
+            callback?(snapshot)
+        }
+    }
+}

@@ -6,12 +6,17 @@ import SwiftUI
 @MainActor
 final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var displayState: VirtualDisplayStateSnapshot = .inactive
+    @Published private(set) var inputState: MacInputStateSnapshot = MacInputStateSnapshot()
     @Published private(set) var ipcServerRunning = false
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
 
     fileprivate func updateDisplayState(_ state: VirtualDisplayStateSnapshot) {
         displayState = state
+    }
+
+    fileprivate func updateInputState(_ state: MacInputStateSnapshot) {
+        inputState = state
     }
 
     fileprivate func updateServerStatus(running: Bool, socketPath: String, error: String? = nil) {
@@ -27,8 +32,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     private var logger: StructuredLogger?
     private var displayManager: VirtualDisplayManager?
+    private var inputInterceptor: MacInputInterceptor?
     private var ipcServer: IPCServer?
     private var signalSources: [DispatchSourceSignal] = []
+    private var wasStreamingSession = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -36,11 +43,24 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         let logURL = StructuredLogger.defaultLogFileURL(fileName: "companion.log")
         let logger = StructuredLogger(logFileURL: logURL, component: "mac-companion")
         let manager = VirtualDisplayManager(logger: logger)
+        let interceptor = MacInputInterceptor(logger: logger)
         let socketPath = IPCServer.defaultSocketPath()
+
+        interceptor.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.model.updateInputState(state)
+            }
+        }
 
         manager.onStateChange = { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                self?.model.updateDisplayState(snapshot)
+                guard let self else { return }
+                let isStreamingNow = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
+                if self.wasStreamingSession && !isStreamingNow {
+                    self.inputInterceptor?.flushSyntheticKeys(reason: "session_ended")
+                }
+                self.wasStreamingSession = isStreamingNow
+                self.model.updateDisplayState(snapshot)
             }
         }
 
@@ -50,7 +70,11 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
         self.logger = logger
         self.displayManager = manager
+        self.inputInterceptor = interceptor
         self.ipcServer = server
+
+        _ = interceptor.start()
+        model.updateInputState(interceptor.currentSnapshot())
 
         do {
             try server.start()
@@ -80,8 +104,36 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         logger?.info("app.terminating", "SunDeck Mac Companion shutting down gracefully.")
+        inputInterceptor?.stop()
         ipcServer?.stop()
         displayManager?.shutdown()
+    }
+
+    func setKeymapMode(_ mode: MacKeymapMode) {
+        inputInterceptor?.setMode(mode)
+    }
+
+    func togglePauseInput() {
+        let current = model.inputState.isPaused
+        inputInterceptor?.setPaused(!current)
+    }
+
+    func toggleTerminalBypass() {
+        let current = model.inputState.terminalBypassEnabled
+        inputInterceptor?.setTerminalBypass(!current)
+    }
+
+    func toggleCursorGuard() {
+        let current = model.inputState.cursorGuardEnabled
+        inputInterceptor?.setCursorGuard(!current)
+    }
+
+    func openAccessibilitySettings() {
+        SunshineProcessTracker.openAccessibilitySettings()
+    }
+
+    func retryInputInterceptor() {
+        _ = inputInterceptor?.retryStart()
     }
 
     func ensureStandbyDisplay() {
@@ -216,6 +268,47 @@ private struct SunDeckMenuContent: View {
             delegate.destroyVirtualDisplay()
         }
         .disabled(model.displayState.activeDisplayId == nil)
+
+        Divider()
+
+        if !model.inputState.accessibilityTrusted {
+            Text("⚠️ Input Engine: Needs Accessibility Permission")
+            Button("Open Accessibility Settings...") {
+                delegate.openAccessibilitySettings()
+            }
+            Button("Retry Input Engine") {
+                delegate.retryInputInterceptor()
+            }
+        } else if !model.inputState.tapRunning {
+            Text("⚠️ Input Engine: Stopped")
+            Button("Retry Input Engine") {
+                delegate.retryInputInterceptor()
+            }
+        } else if model.inputState.isPaused {
+            Text("Input Engine: Paused (\(model.inputState.activeMode.displayName))")
+        } else {
+            Text("Input Engine: \(model.inputState.activeMode.displayName)")
+        }
+
+        ForEach(MacKeymapMode.allCases, id: \.rawValue) { mode in
+            Button((model.inputState.activeMode == mode ? "✓ " : "   ") + mode.displayName) {
+                delegate.setKeymapMode(mode)
+            }
+        }
+
+        Text("   Switch Mode: Ctrl+Alt+K")
+
+        Button((model.inputState.isPaused ? "✓ " : "   ") + "Pause Keymap (Ctrl+Alt+P)") {
+            delegate.togglePauseInput()
+        }
+
+        Button((model.inputState.terminalBypassEnabled ? "✓ " : "   ") + "Terminal Auto-Bypass") {
+            delegate.toggleTerminalBypass()
+        }
+
+        Button((model.inputState.cursorGuardEnabled ? "✓ " : "   ") + "Remote Cursor Guard") {
+            delegate.toggleCursorGuard()
+        }
 
         Divider()
 

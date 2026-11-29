@@ -38,6 +38,9 @@ let package = Package(
                 "License"
             ],
             linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ColorSync"),
                 .linkedFramework("Foundation"),
