@@ -1,6 +1,6 @@
 # SunDeck Milestone 4 实现计划：配置向导、IOKit 防休眠与 Ed25519 离线授权商业化底座
 
-> **状态**：✅ 方案已确认（等待显式指令后启动 Phase 1 编码；当前不编写业务代码）  
+> **状态**：✅ 已完成并完成双端真机 DoD 验收（2026-11-30，详见 [`MILESTONE_4_HANDOFF.md`](./MILESTONE_4_HANDOFF.md)）  
 > **目标里程碑**：Milestone 4（Mac/Win 四步式 Onboarding 体检向导、IOKit 会话级与空闲防休眠断言、双端统一 Ed25519 离线授权底座与跨端下发）  
 > **商业模式**：Free 基础版 + Pro 一次性买断（Ed25519 离线永久 Key，`expires_at: null`）  
 > **技术栈**：`Swift 5.10+ / IOKit / CryptoKit / CoreGraphics / ApplicationServices / SwiftUI`（`apps/mac-companion`）+ `C++20 + CMake + vcpkg (libsodium) + Win32 DPAPI + WebView2 / React 19 / Tailwind CSS v4`（`apps/win-companion`）  

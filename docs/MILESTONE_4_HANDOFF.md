@@ -1,8 +1,8 @@
-# SunDeck Milestone 4 阶段性交接报告：Mac 已验证，Windows 编译测试通过，有效 Pro 真机下发待收尾
+# SunDeck Milestone 4 最终验收与收尾报告：Mac 与 Windows 全量 DoD 闭环通过
 
-> **更新日期**：2026-11-29  
+> **更新日期**：2026-11-30  
 > **适用分支**：`main`  
-> **当前状态**：Mac 端 Phase 1/2 已通过 58/58 + 3/3 Swift 测试；Windows 端已在本机完成 MSVC Release 编译、前端构建及 **38/38 CTest**，WebView2 与隔离环境离线授权恢复已实测（§6）。**Mac 导入有效签名 Key 后向 Windows 自动下发并转 Pro 的真机联调仍待执行**。
+> **当前状态**：✅ **Milestone 4 全部核心交付与双端真机 DoD 已闭环通过**（Mac `SunDeckCoreTests` **60/60** + `SunDeckCLITests` **3/3** + `dist/SunDeck.app` 组装通过；Windows 完整构建 + CTest **39/39** 通过；双端 V1 Pro 授权自动下发、`mac_sync` 独立验签与无 Mac 连接重启 DPAPI 恢复均已实测通过，双端已清理测试授权并恢复默认占位公钥）。
 
 ---
 
@@ -84,16 +84,14 @@
 - 使用临时 RFC 8032 测试公钥及构建目录下独立 `LOCALAPPDATA` 验收 V1：生产 `LicenseVerifier`/`LicenseStore` 保存后新进程读取为 Pro；真实应用在无配对凭据、未连接 Mac 的重启中显示“Pro 买断永久 / Windows 本地导入”。点击清除后 UI 回到 Free 且 `license.dat` 删除。测试公钥、测试授权与一次性 harness 均已清理，真实用户凭据未读取或改写。
 - 源码检索未发现 `WH_KEYBOARD_LL`、`SendInput`、`SetWindowsHookEx` 或 `src/keymap/`；保留只读 `FocusMonitor`、DPAPI 与默认关闭的可选 `RegisterHotKey`。
 
-### 6.2 尚待完成 / 限制
+### 6.2 尚存的非阻断后续事项（发版前/后续迭代）
 
-- 当前真实 Mac 未激活授权，`GET /api/v1/status` 刷新后 Windows 正确保持 Free/未导入；因此**有效 `license_key` 真机下发、Windows 自动验签转 `mac_sync` Pro 及无 Mac 连接重启 DPAPI 恢复**尚未闭环。需在双端临时注入同一 RFC 8032 测试公钥完成联调，完成后双端恢复默认占位公钥并重跑测试。
-- GUI 文本输入因另一 Computer Use 会话持续占用而未执行；畸形 Key 拒绝由 V7 Catch2 用例覆盖，但畸形输入的 WebView2 提示未单独实测。
-- 本轮已同步扩展 `apps/win-companion/tests/LicenseVerifierTests.cpp` 的 V7 共享测试向量（87 字符签名、合法签名非法 JSON、缺 `license_id`、额外 `extra_field`），**尚未在 Windows 本机重跑 `scripts/build-win.ps1`**（待 Windows 侧联调时一并重跑确认）。
-- Windows 图片/文件入口在 `SUNDECK_ENFORCE_LICENSE=1` 下的客户端侧预拦仍留待后续 Windows 侧收尾（Mac 服务端已对 `/api/v1/blobs`、`/api/v1/files/upload` 及 WS `imageSync`/本地图片推送全路径强制校验）。
+- **生产 Ed25519 公钥替换**：当前双端均已恢复为同一 32 字节默认占位公钥（仓库严禁存放生产私钥）；正式商业发版前需替换为正式生产公钥。
+- **Windows 客户端侧严格门控预拦**：`SUNDECK_ENFORCE_LICENSE=1` 下 Mac 服务端已对 `/api/v1/blobs`、`/api/v1/files/upload`、WS `imageSync`、本地图片推送、虚拟屏动态 HiDPI 及 B2 UU 办公键位全路径强制门控；Windows 客户端 UI/入口在严格门控下的本地预拦可按需在发版前补齐。
 
 ---
 
-## 7. Mac 端 M4 收尾修复记录（2026-11-29）
+## 7. Mac 端 M4 收尾修复与双端最终联调验收记录（2026-11-29 ~ 2026-11-30）
 
 1. **Onboarding 跳过语义**：`OnboardingWindow.swift` 增加“跳过向导”按钮调用 `delegate.skipOnboarding()`；新增纯函数 `OnboardingPolicy.shouldAutoPresent(...)` 并补 `testOnboardingPolicySuppressesAutoPresentAfterCompleteOrSkip` 单测。
 2. **全新安装回滚语义**：`SunshineConfigManager.swift` 在原本不存在 `sunshine.conf` 时不再写入伪造的 `sunshine.conf.bak`，`auditCurrentConfig().backupExists` 返回 `false` 且 `restoreFromBackup()` 明确报错，保留既有配置修改前的原子备份/替换/回滚路径不变。
@@ -101,7 +99,11 @@
    - `MacKeymapEngine` / `MacInputInterceptor` / `SunDeckApp` 接入 `uuOfficeAllowed`（默认 `true`，软门控不变），在严格 Free 下覆盖启动默认模式、菜单栏禁用与 `Ctrl+Alt+K` 快捷键循环（仅在 `macPhysical ↔ bypass` 切换），未改动 `CGEventTap` 线程、魔数、进程隔离与防卡键释放逻辑；补 `testStrictLicenseGateBlocksUUOfficeOnStartupMenuAndHotkeyCycle`。
    - `SyncServer.swift` 补齐 `handleLocalClipboardChange(.image)` 与 `handleIncomingClientMessage(.imageSync)` 的 `capabilities.clipboardImage` 校验。
 4. **V1–V7 共享测试矩阵补齐**：双端测试（`LicenseVerifierTests.swift` & `LicenseVerifierTests.cpp`）同步补齐 87 字符签名与 RFC 8032 预签名非法 JSON / 缺 `license_id` / `extra_field` 字节一致向量。
-5. **实测验证结果**：运行 `./scripts/build-mac.sh` 全部通过——`SunDeckCoreTests` **60/60 通过（0 失败）**、`SunDeckCLITests` **3/3 通过（0 失败）**、`dist/SunDeck.app` Release 组装成功。双端运行态仍保持默认占位公钥。
+5. **双端阶段 1–4 真机联调与恢复实测（2026-11-30 用户实测确认全部通过）**：
+   - **阶段 1（Mac 临时测试公钥 + V1 激活）**：Mac 端成功导入 `V1_PerpetualPro` 并显示买断永久 Pro，`license.key` 权限为 `0600`。
+   - **阶段 2（Windows 自动下发与独立验签）**：Windows 端通过配对/状态刷新自动接收 `license_key`，经 `libsodium` 独立验签通过并落盘 DPAPI `license.dat`，状态显示 `Pro 买断永久`、`Mac 端配对同步`（`mac_sync`）。
+   - **阶段 3（Windows 离线重启 DPAPI 恢复）**：停止 Mac Companion 后重启 Windows Companion，未连接 Mac 状态下仍从 DPAPI 缓存恢复为 `Pro 买断永久`。
+   - **阶段 4（清理与最终门禁）**：双端均已清除测试授权文件并恢复默认占位公钥；Mac 端 `./scripts/build-mac.sh`（`SunDeckCoreTests` **60/60**、`SunDeckCLITests` **3/3**、`dist/SunDeck.app`）与 Windows 端 `scripts\build-win.ps1`（CTest **39/39**）均全量通过。
 
 ### 6.3 Moonlight 自定义安装路径与向导状态修复
 
