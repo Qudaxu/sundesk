@@ -16,6 +16,14 @@ final class LicenseVerifierTests: XCTestCase {
     private static let v4ValidFree =
         "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJpc3N1ZWRfYXQiOjE3MzI1MDAwMDAsImxpY2Vuc2VfaWQiOiI0NDQ0NDQ0NC00NDQ0LTQ0NDQtODQ0NC00NDQ0NDQ0NDQ0NDQiLCJtYXhfY29udHJvbGxlcnMiOjEsIm1heF9tYWNfaG9zdHMiOjEsInRpZXIiOiJmcmVlIn0.5nzvw94p6HlKUyfPCST7eZCCKwePERshlckMELDBKPWtx8DEfBZPgxqqkM3z5_YRaCFpFhThJvA9OI3Q3q76Dw"
 
+    // Shared V7 pre-signed schema-violation vectors (valid Ed25519 signature over invalid payload).
+    private static let v7SignedInvalidJSON =
+        "SUNDECK1.e25vdC12YWxpZC1qc29u.aZ8dFJVTMRThggfrUuape7-bEoAbJUbms1E7s8N8QFl3eKFFVjFlZ0md7nYXM1yHcsSzFtfDL3lCHRgFtYYlBQ"
+    private static let v7SignedMissingLicenseId =
+        "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJpc3N1ZWRfYXQiOjE3MzI1MDAwMDAsIm1heF9jb250cm9sbGVycyI6bnVsbCwibWF4X21hY19ob3N0cyI6MSwidGllciI6InBybyJ9.RRqtf9cZ3DoB7Hf2lw5rOpgqJc1uj5BD3KNpEeFyKm-w8vngo20BMqrhWOYPSpA47lvfc6ztwthRpxpdZfNzBQ"
+    private static let v7SignedExtraField =
+        "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJleHRyYV9maWVsZCI6MSwiaXNzdWVkX2F0IjoxNzMyNTAwMDAwLCJsaWNlbnNlX2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwibWF4X2NvbnRyb2xsZXJzIjpudWxsLCJtYXhfbWFjX2hvc3RzIjoxLCJ0aWVyIjoicHJvIn0.vJL4RhjwV1BL0NFj_HvS8jp1NSzDoqQ-iAtsrKMHyXZAmcMn8aBcG5_e2Ecuw4klISEozZouQkYQc757v_MtDA"
+
     private func makeVerifier(epochNow: Int64 = 1_750_000_000) throws -> Ed25519LicenseVerifier {
         let pk = try XCTUnwrap(Ed25519LicenseVerifier.dataFromHex(Self.testPublicKeyHex))
         return try Ed25519LicenseVerifier(
@@ -80,13 +88,19 @@ final class LicenseVerifierTests: XCTestCase {
         sigTampered[lastIdx] = (sigTampered[lastIdx] == "A") ? "B" : "A"
         XCTAssertEqual(verifier.verify(String(sigTampered)), .invalidSignature)
 
-        // V7: Malformed cases
+        // V7: Malformed cases (syntax, 85/87-char sig, padding, non-URL base64, invalid JSON, missing required field, extra field)
+        let goodPayloadB64 = Self.v1PerpetualPro.split(separator: ".")[1]
         let malformedKeys = [
             "SUNDECK2.abc." + String(repeating: "A", count: 86),
-            "SUNDECK1." + Self.v1PerpetualPro.split(separator: ".")[1] + "." + String(repeating: "A", count: 85),
+            "SUNDECK1.\(goodPayloadB64)." + String(repeating: "A", count: 85),
+            "SUNDECK1.\(goodPayloadB64)." + String(repeating: "A", count: 87),
             "SUNDECK1.eyJhIjoxfQ==." + String(repeating: "A", count: 86),
             "SUNDECK1.ab+c." + String(repeating: "A", count: 86),
-            "not-a-license-key"
+            "SUNDECK1.ab/c." + String(repeating: "A", count: 86),
+            "not-a-license-key",
+            Self.v7SignedInvalidJSON,
+            Self.v7SignedMissingLicenseId,
+            Self.v7SignedExtraField
         ]
         for key in malformedKeys {
             if case .malformed = verifier.verify(key) {
@@ -98,21 +112,24 @@ final class LicenseVerifierTests: XCTestCase {
     }
 
     func testSchemaRejectsAdditionalPropertiesAndMissingFields() throws {
-        // Sign an illegal payload (extra unknown field) with the test vector seed to ensure schema guard catches it even with a valid signature.
-        let seedHex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-        let seed = try XCTUnwrap(Ed25519LicenseVerifier.dataFromHex(seedHex))
-        let priv = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
-
-        let badJSON = #"{"expires_at":null,"extra_field":1,"issued_at":1732500000,"license_id":"11111111-1111-4111-8111-111111111111","max_controllers":null,"max_mac_hosts":1,"tier":"pro"}"#
-        let payloadB64 = Base64URLCodec.encodeUnpadded(Data(badJSON.utf8))
-        let sig = try priv.signature(for: Data("SUNDECK1.\(payloadB64)".utf8))
-        let badKey = "SUNDECK1.\(payloadB64).\(Base64URLCodec.encodeUnpadded(sig))"
-
         let verifier = try makeVerifier()
-        if case .malformed(let msg) = verifier.verify(badKey) {
+
+        if case .malformed(let msg) = verifier.verify(Self.v7SignedExtraField) {
             XCTAssertTrue(msg.contains("Unexpected"))
         } else {
             XCTFail("Expected .malformed for extra unknown field")
+        }
+
+        if case .malformed(let msg) = verifier.verify(Self.v7SignedMissingLicenseId) {
+            XCTAssertTrue(msg.contains("Missing"))
+        } else {
+            XCTFail("Expected .malformed for missing license_id")
+        }
+
+        if case .malformed(let msg) = verifier.verify(Self.v7SignedInvalidJSON) {
+            XCTAssertTrue(msg.contains("JSON"))
+        } else {
+            XCTFail("Expected .malformed for invalid JSON")
         }
     }
 

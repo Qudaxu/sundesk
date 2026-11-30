@@ -395,6 +395,7 @@ public final class MacKeymapEngine {
 
     public private(set) var config: MacKeymapConfig
     public private(set) var isPaused: Bool = false
+    public private(set) var uuOfficeAllowed: Bool = true
 
     private var physicalModifiers: MacModifierFlags = []
     private var activeComboRewrites: [UInt16: ActiveComboRewrite] = [:]
@@ -415,26 +416,46 @@ public final class MacKeymapEngine {
     private var heldPhysicalLeftOption: Bool = false
     private var heldPhysicalLeftCommand: Bool = false
 
-    public init(config: MacKeymapConfig = MacKeymapConfig()) {
-        self.config = config
+    public init(config: MacKeymapConfig = MacKeymapConfig(), uuOfficeAllowed: Bool = true) {
+        var resolved = config
+        if !uuOfficeAllowed && resolved.activeMode == .uuOffice {
+            resolved.activeMode = .macPhysical
+        }
+        self.config = resolved
+        self.uuOfficeAllowed = uuOfficeAllowed
     }
 
     public var activeMode: MacKeymapMode {
         config.activeMode
     }
 
+    public func setUUOfficeAllowed(_ allowed: Bool) -> [SyntheticMacKeyEvent] {
+        uuOfficeAllowed = allowed
+        if !allowed && config.activeMode == .uuOffice {
+            let released = releaseAllSyntheticKeys()
+            config.activeMode = .macPhysical
+            return released
+        }
+        return []
+    }
+
     public func updateConfig(_ newConfig: MacKeymapConfig) -> [SyntheticMacKeyEvent] {
         let released = releaseAllSyntheticKeys()
-        config = newConfig
+        var resolved = newConfig
+        if !uuOfficeAllowed && resolved.activeMode == .uuOffice {
+            resolved.activeMode = .macPhysical
+        }
+        config = resolved
         return released
     }
 
     public func setMode(_ mode: MacKeymapMode) -> [SyntheticMacKeyEvent] {
-        guard config.activeMode != mode else {
+        let effectiveMode = (!uuOfficeAllowed && mode == .uuOffice) ? .macPhysical : mode
+        guard config.activeMode != effectiveMode else {
             return []
         }
         let released = releaseAllSyntheticKeys()
-        config.activeMode = mode
+        config.activeMode = effectiveMode
         return released
     }
 
@@ -624,7 +645,10 @@ public final class MacKeymapEngine {
             }
             if isModeSwitchTrigger {
                 let released = releaseAllSyntheticKeys(preservePhysicalHold: true)
-                let nextMode = config.activeMode.next()
+                var nextMode = config.activeMode.next()
+                if !uuOfficeAllowed && nextMode == .uuOffice {
+                    nextMode = nextMode.next()
+                }
                 config.activeMode = nextMode
                 swallowedKeys.insert(event.keyCode)
                 if released.isEmpty {

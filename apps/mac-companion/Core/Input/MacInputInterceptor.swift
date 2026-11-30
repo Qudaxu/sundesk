@@ -70,13 +70,14 @@ public final class MacInputInterceptor: @unchecked Sendable {
         logger: StructuredLogger,
         store: MacInputPreferencesStore = MacInputPreferencesStore(),
         processTracker: SunshineProcessTracker = SunshineProcessTracker(),
-        cursorGuard: CursorVisibilityGuard? = nil
+        cursorGuard: CursorVisibilityGuard? = nil,
+        uuOfficeAllowed: Bool = true
     ) {
         let loaded = store.load()
         self.logger = logger
         self.store = store
         self.processTracker = processTracker
-        self.engine = MacKeymapEngine(config: loaded)
+        self.engine = MacKeymapEngine(config: loaded, uuOfficeAllowed: uuOfficeAllowed)
         self.cursorGuard = cursorGuard ?? CursorVisibilityGuard(
             enabled: loaded.cursorGuardEnabled,
             dockBouncePerformer: LiveDockBouncePerformer(eventMagic: Self.sunDeckEventMagic)
@@ -187,6 +188,22 @@ public final class MacInputInterceptor: @unchecked Sendable {
         stateLock.lock()
         tapRunning = false
         stateLock.unlock()
+        notifyStateChange()
+    }
+
+    public func setUUOfficeAllowed(_ allowed: Bool) {
+        stateLock.lock()
+        let released = engine.setUUOfficeAllowed(allowed)
+        let resultingMode = engine.activeMode
+        stateLock.unlock()
+
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+        }
+        logger.info("input.entitlement_updated", "Updated UU Office keymap entitlement.", fields: [
+            "uu_office_allowed": .bool(allowed),
+            "active_mode": .string(resultingMode.rawValue)
+        ])
         notifyStateChange()
     }
 

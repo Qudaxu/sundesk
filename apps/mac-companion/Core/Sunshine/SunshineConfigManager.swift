@@ -211,18 +211,13 @@ public final class SunshineConfigManager: @unchecked Sendable {
         let (updatedContent, changedKeys) = renderUpdatedConfig(originalContent: originalContent)
         if !originalExists || !changedKeys.isEmpty {
             if originalExists {
-                // Iron Law #2: always atomic-backup before modifying sunshine.conf.
+                // Iron Law #2: always atomic-backup before modifying an existing sunshine.conf.
                 try Self.atomicWrite(data: originalData, to: backupURL, permissions: originalPermissions)
             }
             guard let updatedData = updatedContent.data(using: .utf8) else {
                 throw SunshineConfigError.atomicWriteFailed("UTF-8 encoding failed.")
             }
             try Self.atomicWrite(data: updatedData, to: configURL, permissions: originalPermissions)
-
-            if !originalExists {
-                // Ensure a backup baseline exists even on a fresh install.
-                try Self.atomicWrite(data: updatedData, to: backupURL, permissions: originalPermissions)
-            }
         }
 
         let excludedApps = inspectAppsExcludingGlobalPrep()

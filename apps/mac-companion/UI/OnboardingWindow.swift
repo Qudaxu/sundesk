@@ -529,6 +529,10 @@ private struct OnboardingWindowView: View {
                     }
                 }
             }
+            Button("跳过向导") {
+                delegate.skipOnboarding()
+                onCloseWindow()
+            }
             Spacer()
             if stepState.step != .license {
                 Button("下一步") {

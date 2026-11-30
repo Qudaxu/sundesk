@@ -91,7 +91,7 @@ final class SunshineConfigManagerTests: XCTestCase {
         XCTAssertEqual(restoredText, original)
     }
 
-    func testFreshInstallCreatesConfigAndBackupAtomically() throws {
+    func testFreshInstallCreatesConfigWithoutFakeBackupAndRejectsRollback() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -101,7 +101,42 @@ final class SunshineConfigManagerTests: XCTestCase {
         let result = try manager.applyOfficePreset()
         XCTAssertFalse(result.backupCreated)
         XCTAssertTrue(FileManager.default.fileExists(atPath: confURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: manager.backupURL.path))
-        XCTAssertTrue(manager.auditCurrentConfig().isOfficePresetComplete)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manager.backupURL.path))
+
+        let audit = manager.auditCurrentConfig()
+        XCTAssertTrue(audit.isOfficePresetComplete)
+        XCTAssertFalse(audit.backupExists)
+
+        XCTAssertThrowsError(try manager.restoreFromBackup())
+    }
+
+    func testOnboardingPolicySuppressesAutoPresentAfterCompleteOrSkip() {
+        XCTAssertTrue(OnboardingPolicy.shouldAutoPresent(
+            hasCompletedOrSkipped: false,
+            allPermissionsGranted: false,
+            hasSunDeckPrepCommand: true
+        ))
+        XCTAssertTrue(OnboardingPolicy.shouldAutoPresent(
+            hasCompletedOrSkipped: false,
+            allPermissionsGranted: true,
+            hasSunDeckPrepCommand: false
+        ))
+        XCTAssertFalse(OnboardingPolicy.shouldAutoPresent(
+            hasCompletedOrSkipped: false,
+            allPermissionsGranted: true,
+            hasSunDeckPrepCommand: true
+        ))
+        // Once completed or skipped, never auto-present even if permissions/prep are missing.
+        XCTAssertFalse(OnboardingPolicy.shouldAutoPresent(
+            hasCompletedOrSkipped: true,
+            allPermissionsGranted: false,
+            hasSunDeckPrepCommand: false
+        ))
+        XCTAssertFalse(OnboardingPolicy.shouldAutoPresent(
+            hasCompletedOrSkipped: false,
+            allPermissionsGranted: false,
+            hasSunDeckPrepCommand: false,
+            disableAutoEnv: true
+        ))
     }
 }

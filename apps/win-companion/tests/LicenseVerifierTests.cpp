@@ -33,6 +33,16 @@ constexpr std::string_view kV3ExpiredPro =
 constexpr std::string_view kV4ValidFree =
     "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJpc3N1ZWRfYXQiOjE3MzI1MDAwMDAsImxpY2Vuc2VfaWQiOiI0NDQ0NDQ0NC00NDQ0LTQ0NDQtODQ0NC00NDQ0NDQ0NDQ0NDQiLCJtYXhfY29udHJvbGxlcnMiOjEsIm1heF9tYWNfaG9zdHMiOjEsInRpZXIiOiJmcmVlIn0.5nzvw94p6HlKUyfPCST7eZCCKwePERshlckMELDBKPWtx8DEfBZPgxqqkM3z5_YRaCFpFhThJvA9OI3Q3q76Dw";
 
+// Shared V7 pre-signed schema-violation vectors (byte-identical to Mac Swift XCTest).
+constexpr std::string_view kV7SignedInvalidJson =
+    "SUNDECK1.e25vdC12YWxpZC1qc29u.aZ8dFJVTMRThggfrUuape7-bEoAbJUbms1E7s8N8QFl3eKFFVjFlZ0md7nYXM1yHcsSzFtfDL3lCHRgFtYYlBQ";
+
+constexpr std::string_view kV7SignedMissingLicenseId =
+    "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJpc3N1ZWRfYXQiOjE3MzI1MDAwMDAsIm1heF9jb250cm9sbGVycyI6bnVsbCwibWF4X21hY19ob3N0cyI6MSwidGllciI6InBybyJ9.RRqtf9cZ3DoB7Hf2lw5rOpgqJc1uj5BD3KNpEeFyKm-w8vngo20BMqrhWOYPSpA47lvfc6ztwthRpxpdZfNzBQ";
+
+constexpr std::string_view kV7SignedExtraField =
+    "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJleHRyYV9maWVsZCI6MSwiaXNzdWVkX2F0IjoxNzMyNTAwMDAwLCJsaWNlbnNlX2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwibWF4X2NvbnRyb2xsZXJzIjpudWxsLCJtYXhfbWFjX2hvc3RzIjoxLCJ0aWVyIjoicHJvIn0.vJL4RhjwV1BL0NFj_HvS8jp1NSzDoqQ-iAtsrKMHyXZAmcMn8aBcG5_e2Ecuw4klISEozZouQkYQc757v_MtDA";
+
 LicenseVerifier MakeTestVerifier(std::int64_t epochNow = 1750000000) {
     return LicenseVerifier(
         LicenseVerifier::PublicKeyFromHex(kTestPublicKeyHex),
@@ -103,6 +113,7 @@ TEST_CASE("LicenseVerifier validates cross-platform Ed25519 vectors V1-V7", "[li
     SECTION("V7 malformed inputs rejected cleanly") {
         const std::string badSig85(85, 'A');
         const std::string goodSig86(86, 'A');
+        const std::string badSig87(87, 'A');
         const auto dot1 = kV1PerpetualPro.find('.');
         const auto dot2 = kV1PerpetualPro.find('.', dot1 + 1);
         const auto goodPayloadB64 = std::string(kV1PerpetualPro.substr(dot1 + 1, dot2 - dot1 - 1));
@@ -111,11 +122,18 @@ TEST_CASE("LicenseVerifier validates cross-platform Ed25519 vectors V1-V7", "[li
               LicenseValidationStatus::Malformed);
         CHECK(verifier.Verify("SUNDECK1." + goodPayloadB64 + "." + badSig85).status ==
               LicenseValidationStatus::Malformed);
+        CHECK(verifier.Verify("SUNDECK1." + goodPayloadB64 + "." + badSig87).status ==
+              LicenseValidationStatus::Malformed);
         CHECK(verifier.Verify("SUNDECK1.eyJhIjoxfQ==." + goodSig86).status ==
               LicenseValidationStatus::Malformed);
         CHECK(verifier.Verify("SUNDECK1.ab+c." + goodSig86).status ==
               LicenseValidationStatus::Malformed);
+        CHECK(verifier.Verify("SUNDECK1.ab/c." + goodSig86).status ==
+              LicenseValidationStatus::Malformed);
         CHECK(verifier.Verify("not-a-key").status == LicenseValidationStatus::Malformed);
+        CHECK(verifier.Verify(kV7SignedInvalidJson).status == LicenseValidationStatus::Malformed);
+        CHECK(verifier.Verify(kV7SignedMissingLicenseId).status == LicenseValidationStatus::Malformed);
+        CHECK(verifier.Verify(kV7SignedExtraField).status == LicenseValidationStatus::Malformed);
     }
 }
 

@@ -101,6 +101,22 @@ public struct FullSystemDiagnosticsReport: Equatable, Sendable {
     }
 }
 
+public enum OnboardingPolicy {
+    public static let completedOrSkippedDefaultsKey = "SunDeckOnboardingCompleted"
+
+    public static func shouldAutoPresent(
+        hasCompletedOrSkipped: Bool,
+        allPermissionsGranted: Bool,
+        hasSunDeckPrepCommand: Bool,
+        disableAutoEnv: Bool = false
+    ) -> Bool {
+        guard !disableAutoEnv, !hasCompletedOrSkipped else {
+            return false
+        }
+        return !allPermissionsGranted || !hasSunDeckPrepCommand
+    }
+}
+
 public enum SystemDiagnostics {
     public static let screenRecordingSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"

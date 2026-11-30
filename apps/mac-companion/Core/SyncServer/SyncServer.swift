@@ -326,6 +326,10 @@ public final class SyncServer: @unchecked Sendable {
             ))
 
         case .image(let pngData, let mime, let sha256):
+            guard currentLicenseInfo().capabilities.clipboardImage else {
+                logger?.info("sync.image_clipboard_gated", "Skipped local image clipboard broadcast under strict Free license gate.")
+                return
+            }
             switch blobStore.store(data: pngData, mime: mime, expectedSHA256: sha256) {
             case .success(let blob):
                 message = .imageSync(ClipboardImageRefSync(
@@ -368,6 +372,18 @@ public final class SyncServer: @unchecked Sendable {
             }
 
         case .imageSync(let imgMsg):
+            guard currentLicenseInfo().capabilities.clipboardImage else {
+                session.sendWebSocketMessage(.ack(ClipboardAck(
+                    id: imgMsg.id,
+                    status: .rejected,
+                    error: IPCErrorDetail(
+                        code: .ipcPermissionDenied,
+                        message: "Image clipboard sync requires an active SunDeck Pro license when strict licensing is enforced.",
+                        retryable: false
+                    )
+                )))
+                return
+            }
             let sha = imgMsg.sha256.lowercased()
             switch blobStore.fetch(sha256: sha) {
             case .success(let blob):

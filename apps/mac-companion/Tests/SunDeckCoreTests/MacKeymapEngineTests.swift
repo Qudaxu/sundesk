@@ -684,4 +684,52 @@ final class MacKeymapEngineTests: XCTestCase {
         try Data("{invalid json".utf8).write(to: configURL)
         XCTAssertEqual(store.load(), MacKeymapConfig())
     }
+
+    func testStrictLicenseGateBlocksUUOfficeOnStartupMenuAndHotkeyCycle() {
+        // 1) Startup default .uuOffice is downgraded to .macPhysical when uuOfficeAllowed == false.
+        let engine = MacKeymapEngine(
+            config: MacKeymapConfig(activeMode: .uuOffice),
+            uuOfficeAllowed: false
+        )
+        XCTAssertEqual(engine.activeMode, .macPhysical)
+
+        // 2) Explicit setMode(.uuOffice) is clamped to .macPhysical.
+        _ = engine.setMode(.uuOffice)
+        XCTAssertEqual(engine.activeMode, .macPhysical)
+
+        // 3) Ctrl+Alt+K cycles only .macPhysical <-> .bypass (skips .uuOffice).
+        let cycle1 = engine.process(MacKeyEvent(
+            kind: .keyDown,
+            keyCode: MacVirtualKey.k,
+            flags: [.leftControl, .leftOption]
+        ))
+        XCTAssertEqual(cycle1.hotkey, .modeSwitched(.bypass))
+        XCTAssertEqual(engine.activeMode, .bypass)
+        _ = engine.process(MacKeyEvent(
+            kind: .keyUp,
+            keyCode: MacVirtualKey.k,
+            flags: [.leftControl, .leftOption]
+        ))
+
+        let cycle2 = engine.process(MacKeyEvent(
+            kind: .keyDown,
+            keyCode: MacVirtualKey.k,
+            flags: [.leftControl, .leftOption]
+        ))
+        XCTAssertEqual(cycle2.hotkey, .modeSwitched(.macPhysical))
+        XCTAssertEqual(engine.activeMode, .macPhysical)
+        _ = engine.process(MacKeyEvent(
+            kind: .keyUp,
+            keyCode: MacVirtualKey.k,
+            flags: [.leftControl, .leftOption]
+        ))
+
+        // 4) Unlocking Pro re-enables .uuOffice, and revoking Pro downgrades back to .macPhysical.
+        _ = engine.setUUOfficeAllowed(true)
+        _ = engine.setMode(.uuOffice)
+        XCTAssertEqual(engine.activeMode, .uuOffice)
+
+        _ = engine.setUUOfficeAllowed(false)
+        XCTAssertEqual(engine.activeMode, .macPhysical)
+    }
 }

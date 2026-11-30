@@ -86,9 +86,22 @@
 
 ### 6.2 尚待完成 / 限制
 
-- 当前真实 Mac 未激活授权，`GET /api/v1/status` 刷新后 Windows 正确保持 Free/未导入；因此**有效 `license_key` 真机下发、Windows 自动验签转 `mac_sync` Pro** 尚未闭环。需在 Mac 测试构建中临时注入同一 RFC 8032 公钥并导入 V1，再点击“从 Mac 同步授权”，完成后双端均恢复默认占位公钥。
+- 当前真实 Mac 未激活授权，`GET /api/v1/status` 刷新后 Windows 正确保持 Free/未导入；因此**有效 `license_key` 真机下发、Windows 自动验签转 `mac_sync` Pro 及无 Mac 连接重启 DPAPI 恢复**尚未闭环。需在双端临时注入同一 RFC 8032 测试公钥完成联调，完成后双端恢复默认占位公钥并重跑测试。
 - GUI 文本输入因另一 Computer Use 会话持续占用而未执行；畸形 Key 拒绝由 V7 Catch2 用例覆盖，但畸形输入的 WebView2 提示未单独实测。
-- 收尾审查发现既有规格缺口，未在本次 Windows 编译修复中扩大改动：V7 共享测试矩阵未完整覆盖 87 字符签名、非法 JSON、缺字段及双端额外字段；`SUNDECK_ENFORCE_LICENSE=1` 尚未在全部实际操作路径强制执行；Mac 向导缺少显式跳过语义，且全新安装时配置回滚不能恢复“无配置文件”的初始状态。
+- 本轮已同步扩展 `apps/win-companion/tests/LicenseVerifierTests.cpp` 的 V7 共享测试向量（87 字符签名、合法签名非法 JSON、缺 `license_id`、额外 `extra_field`），**尚未在 Windows 本机重跑 `scripts/build-win.ps1`**（待 Windows 侧联调时一并重跑确认）。
+- Windows 图片/文件入口在 `SUNDECK_ENFORCE_LICENSE=1` 下的客户端侧预拦仍留待后续 Windows 侧收尾（Mac 服务端已对 `/api/v1/blobs`、`/api/v1/files/upload` 及 WS `imageSync`/本地图片推送全路径强制校验）。
+
+---
+
+## 7. Mac 端 M4 收尾修复记录（2026-11-29）
+
+1. **Onboarding 跳过语义**：`OnboardingWindow.swift` 增加“跳过向导”按钮调用 `delegate.skipOnboarding()`；新增纯函数 `OnboardingPolicy.shouldAutoPresent(...)` 并补 `testOnboardingPolicySuppressesAutoPresentAfterCompleteOrSkip` 单测。
+2. **全新安装回滚语义**：`SunshineConfigManager.swift` 在原本不存在 `sunshine.conf` 时不再写入伪造的 `sunshine.conf.bak`，`auditCurrentConfig().backupExists` 返回 `false` 且 `restoreFromBackup()` 明确报错，保留既有配置修改前的原子备份/替换/回滚路径不变。
+3. **Mac 严格门控全路径覆盖（`SUNDECK_ENFORCE_LICENSE=1`）**：
+   - `MacKeymapEngine` / `MacInputInterceptor` / `SunDeckApp` 接入 `uuOfficeAllowed`（默认 `true`，软门控不变），在严格 Free 下覆盖启动默认模式、菜单栏禁用与 `Ctrl+Alt+K` 快捷键循环（仅在 `macPhysical ↔ bypass` 切换），未改动 `CGEventTap` 线程、魔数、进程隔离与防卡键释放逻辑；补 `testStrictLicenseGateBlocksUUOfficeOnStartupMenuAndHotkeyCycle`。
+   - `SyncServer.swift` 补齐 `handleLocalClipboardChange(.image)` 与 `handleIncomingClientMessage(.imageSync)` 的 `capabilities.clipboardImage` 校验。
+4. **V1–V7 共享测试矩阵补齐**：双端测试（`LicenseVerifierTests.swift` & `LicenseVerifierTests.cpp`）同步补齐 87 字符签名与 RFC 8032 预签名非法 JSON / 缺 `license_id` / `extra_field` 字节一致向量。
+5. **实测验证结果**：运行 `./scripts/build-mac.sh` 全部通过——`SunDeckCoreTests` **60/60 通过（0 失败）**、`SunDeckCLITests` **3/3 通过（0 失败）**、`dist/SunDeck.app` Release 组装成功。双端运行态仍保持默认占位公钥。
 
 ### 6.3 Moonlight 自定义安装路径与向导状态修复
 

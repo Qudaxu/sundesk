@@ -48,8 +48,6 @@ final class SunDeckCompanionModel: ObservableObject {
 
 @MainActor
 final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
-    private static let onboardingCompletedDefaultsKey = "SunDeckOnboardingCompleted"
-
     let model = SunDeckCompanionModel()
 
     private var logger: StructuredLogger?
@@ -79,7 +77,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             },
             logger: logger
         )
-        let interceptor = MacInputInterceptor(logger: logger)
+        let interceptor = MacInputInterceptor(
+            logger: logger,
+            uuOfficeAllowed: licenseMgr.currentSnapshot().entitlements.uuOfficeKeymap
+        )
         let socketPath = IPCServer.defaultSocketPath()
 
         model.updateLicenseState(licenseMgr.currentSnapshot())
@@ -95,9 +96,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.model.updateLicenseState(state)
-                if !state.entitlements.uuOfficeKeymap, self.model.inputState.activeMode == .uuOffice {
-                    self.inputInterceptor?.setMode(.macPhysical)
-                }
+                self.inputInterceptor?.setUUOfficeAllowed(state.entitlements.uuOfficeKeymap)
             }
         }
 
@@ -287,7 +286,13 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func markOnboardingCompleted() {
-        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedDefaultsKey)
+        UserDefaults.standard.set(true, forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
+        logger?.info("onboarding.completed", "User completed onboarding wizard.")
+    }
+
+    func skipOnboarding() {
+        UserDefaults.standard.set(true, forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
+        logger?.info("onboarding.skipped", "User skipped onboarding wizard.")
     }
 
     func refreshDiagnostics() {
@@ -340,13 +345,13 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func maybeAutoPresentOnboarding() {
-        if ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] == "1" {
-            return
-        }
-        let completed = UserDefaults.standard.bool(forKey: Self.onboardingCompletedDefaultsKey)
-        guard !completed else { return }
-        let needsSetup = !model.diagnostics.permissions.allGranted || !model.diagnostics.configAudit.hasSunDeckPrepCommand
-        if needsSetup {
+        let shouldShow = OnboardingPolicy.shouldAutoPresent(
+            hasCompletedOrSkipped: UserDefaults.standard.bool(forKey: OnboardingPolicy.completedOrSkippedDefaultsKey),
+            allPermissionsGranted: model.diagnostics.permissions.allGranted,
+            hasSunDeckPrepCommand: model.diagnostics.configAudit.hasSunDeckPrepCommand,
+            disableAutoEnv: ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] == "1"
+        )
+        if shouldShow {
             openOnboardingWindow(initialStep: .environment)
         }
     }
@@ -526,9 +531,11 @@ private struct SunDeckMenuContent: View {
         }
 
         ForEach(MacKeymapMode.allCases, id: \.rawValue) { mode in
-            Button((model.inputState.activeMode == mode ? "✓ " : "   ") + mode.displayName) {
+            let lockedByStrictGate = (mode == .uuOffice && !model.licenseState.entitlements.uuOfficeKeymap)
+            Button((model.inputState.activeMode == mode ? "✓ " : "   ") + mode.displayName + (lockedByStrictGate ? " (Pro)" : "")) {
                 delegate.setKeymapMode(mode)
             }
+            .disabled(lockedByStrictGate)
         }
 
         Text("   Switch Mode: Ctrl+Alt+K")
