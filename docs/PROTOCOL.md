@@ -1,7 +1,7 @@
 # SunDeck 跨端通信与本地 IPC 协议规范
 
-> **版本**: `v1`（Draft 2020-12 Schema 对齐）  
-> **参考依据**: [SunDeck_PRD.md](./SunDeck_PRD.md) 第 6 节  
+> **版本**: `v1`（含 V1.0 增量扩展：远程控制与状态同步、Mac → Win 双向文件下发；Draft 2020-12 Schema 对齐）  
+> **参考依据**: [SunDeck_PRD.md](./SunDeck_PRD.md) 第 6 节、[V1_COMMERCIAL_ROADMAP.md](./V1_COMMERCIAL_ROADMAP.md) Phase 1  
 > **Schema 目录**: [`packages/protocol-schemas/`](../packages/protocol-schemas/)
 
 ---
@@ -205,12 +205,24 @@ Schema 定义见 [`pairing.schema.json`](../packages/protocol-schemas/pairing.sc
     "clipboard_text": true,
     "clipboard_image": true,
     "file_upload": true,
+    "file_download": true,
+    "remote_control": true,
+    "dynamic_hidpi": true,
+    "uu_office_keymap": true,
     "max_clipboard_image_bytes": 10485760,
-    "max_upload_file_bytes": 4294967296
+    "max_upload_file_bytes": 4294967296,
+    "max_download_file_bytes": 4294967296
+  },
+  "network_profile": {
+    "remote_access_enabled": true,
+    "tailscale_host": "100.100.1.2",
+    "lan_hosts": ["192.168.3.72"],
+    "public_ipv6_hosts": []
   }
 }
 ```
 > `token` 为 **256-bit 随机串**（64 位 Hex 或 URL-safe Base64）。Windows 端须通过 DPAPI（`CryptProtectData`）加密落盘；Mac 服务端仅持久化 `SHA-256(token)`，禁止明文存储与日志打印。若 Mac 端已激活授权，`license_key` 下发已签名的 `SUNDECK1.<payload_b64>.<sig_b64>` 原件，未激活时为 `null`。
+> V1.0 兼容性说明：`capabilities` 中的 5 个 V1.0 增量字段与 `network_profile` 均在 `pairing.schema.json` 中保持向后兼容可选；其中 `network_profile` 用于在配对/状态刷新时向 Windows 端同步 Mac 是否已开启外出跨网能力（`remote_access_enabled`）及备用地址（`lan_hosts` / `tailscale_host` / `public_ipv6_hosts`），支撑“Windows 探测优先继承跨网状态”与“局域网 ↔ 外出跨网无缝地址漫游”。
 
 #### (2) `DELETE /api/v1/pair`（需要 `Authorization: Bearer <token>`）
 - 语义：撤销当前持有 Token 的设备授权，立即断开其 WebSocket 连接。
@@ -355,7 +367,308 @@ Schema 定义见 [`clipboard.schema.json`](../packages/protocol-schemas/clipboar
 
 ---
 
-## 7. 统一错误码注册表
+## 7. WebSocket 远程控制指令与状态同步协议（V1.0 新增）
+
+复用既有加密 WebSocket 通道 `wss://<host>:48100/api/v1/ws`（强制 TLS 1.2+、`cert_sha256` 严格 Pinning 与 `Authorization: Bearer <token>` 鉴权），使 Windows 端右上角悬浮控制坞及主控台能够实时查询、修改并同步 Mac 被控端的键位、光标、防休眠与虚拟屏缩放状态。
+
+完整 Schema 定义见 [`remote-control.schema.json`](../packages/protocol-schemas/remote-control.schema.json)，全量 WebSocket 帧合集见 [`ws-envelope.schema.json`](../packages/protocol-schemas/ws-envelope.schema.json)。
+
+### 7.1 交互时序与主动同步规则
+
+```mermaid
+sequenceDiagram
+    participant Win as SunDeck Win App (悬浮控制坞)
+    participant Mac as SunDeck Mac App (:48100)
+    Win->>Mac: WSS Upgrade /api/v1/ws (Bearer + Cert Pinning)
+    Mac-->>Win: remote_state_sync {status: "sync", reason: "initial_sync", state}
+    Win->>Mac: remote_control_request {request_id, action: "update", changes: {keymap_mode: "mac_physical"}}
+    alt 校验通过（授权/权限/虚拟屏状态均满足）
+        Mac->>Mac: 调用 MacInputInterceptor / PowerAssertionManager / VirtualDisplayManager
+        Mac-->>Win: remote_state_sync {request_id, status: "applied", reason: "control_request", state}
+        Note over Mac: 若有其他在线控制端，同步广播 {request_id: null, status: "sync", reason: "host_changed"}
+    else 严格门控或前置条件不满足
+        Mac-->>Win: remote_state_sync {request_id, status: "rejected", rejected_fields, error, state}
+        Win->>Win: 以回传的权威 state 立即回滚 UI 并提示原因
+    end
+    Note over Mac: Mac 本机通过菜单栏 / Ctrl+Alt+K / session_start / 授权变化修改状态
+    Mac-->>Win: 主动广播 remote_state_sync {request_id: null, status: "sync", reason: "host_changed|session_changed|license_changed"}
+```
+
+### 7.2 `remote_control_request`（Win → Mac）
+
+支持两种 `action`：
+- `get_state`：显式拉取 Mac 当前完整状态快照（不可携带 `changes`）。
+- `update`：原子提交一个或多个可控字段变更（`changes` 至少包含 1 个字段，禁止未知字段）。
+
+#### (1) 查询请求示例
+```json
+{
+  "type": "remote_control_request",
+  "request_id": "550e8400-e29b-41d4-a716-446655440100",
+  "action": "get_state",
+  "timestamp": 1733100000
+}
+```
+
+#### (2) 修改请求示例
+```json
+{
+  "type": "remote_control_request",
+  "request_id": "550e8400-e29b-41d4-a716-446655440101",
+  "action": "update",
+  "changes": {
+    "keymap_mode": "uu_office",
+    "keymap_paused": false,
+    "cursor_guard_enabled": true,
+    "prevent_sleep_enabled": true,
+    "display_scale_mode": "hidpi_2x"
+  },
+  "timestamp": 1733100005
+}
+```
+
+可控字段语义映射表：
+
+| `changes` 字段 | 类型 / 枚举 | Mac 端映射模块与行为 | 严格 Free 门控（`SUNDECK_ENFORCE_LICENSE=1`） |
+| :--- | :--- | :--- | :--- |
+| `keymap_mode` | `"uu_office" \| "mac_physical" \| "bypass"` | `MacInputInterceptor.setMode(_:)`（切模式前自动调用 `releaseAllSyntheticKeys()`） | 请求 `"uu_office"` 时拒绝，返回 `LICENSE_PRO_REQUIRED`；允许 `"mac_physical"` 与 `"bypass"` |
+| `keymap_paused` | `boolean` | `MacInputInterceptor.setPaused(_:)`（暂停时立即释放全部合成按键） | 免费可用 |
+| `cursor_guard_enabled` | `boolean` | `MacInputInterceptor.setCursorGuard(_:)` | 免费可用 |
+| `terminal_bypass_enabled` | `boolean` | `MacInputInterceptor.setTerminalBypass(_:)` | 免费可用 |
+| `prevent_sleep_enabled` | `boolean` | `PowerAssertionManager.setIdleKeepAwake(_:)`（控制空闲防休眠开关；活跃串流会话级断言仍由 `session_start`/`session_stop` 自动管理） | 免费可用 |
+| `display_scale_mode` | `"auto" \| "hidpi_3x" \| "hidpi_2x" \| "hidpi_1_5x" \| "hidpi_1_25x" \| "native_1x"` | `VirtualDisplayManager` 在活跃虚拟屏上原地动态重算并切换 HiDPI 逻辑分辨率（无需断开 Sunshine） | 请求非 `"native_1x"` 的动态 HiDPI 缩放时拒绝，返回 `LICENSE_PRO_REQUIRED`；无活跃串流虚拟屏时返回 `CONTROL_DISPLAY_NOT_ACTIVE` |
+| `clipboard_sync_enabled` | `boolean` | `SyncServer.setClipboardSyncEnabled(_:)` | 免费可用（图片剪贴板仍受 `capabilities.clipboard_image` 独立门控） |
+
+### 7.3 `remote_state_sync`（Mac → Win 主动广播 & 请求回执）
+
+#### (1) 成功应用回执示例（`status: "applied"`）
+```json
+{
+  "type": "remote_state_sync",
+  "request_id": "550e8400-e29b-41d4-a716-446655440101",
+  "status": "applied",
+  "reason": "control_request",
+  "timestamp": 1733100005,
+  "state": {
+    "keymap_mode": "uu_office",
+    "keymap_paused": false,
+    "cursor_guard_enabled": true,
+    "terminal_bypass_enabled": true,
+    "input_engine_ready": true,
+    "accessibility_granted": true,
+    "prevent_sleep_enabled": true,
+    "session_power_assertion_active": true,
+    "clipboard_sync_enabled": true,
+    "display_scale_mode": "hidpi_2x",
+    "virtual_display": {
+      "active": true,
+      "is_standby": false,
+      "display_id": 4,
+      "logical_width": 1280,
+      "logical_height": 800,
+      "physical_width": 2560,
+      "physical_height": 1600,
+      "hidpi": true,
+      "refresh_rate": 120,
+      "available_scale_modes": ["auto", "hidpi_2x", "hidpi_1_5x", "hidpi_1_25x", "native_1x"],
+      "app_name": "Desktop"
+    },
+    "license_tier": "pro",
+    "strict_gate_enforced": false,
+    "capabilities": {
+      "clipboard_text": true,
+      "clipboard_image": true,
+      "file_upload": true,
+      "file_download": true,
+      "remote_control": true,
+      "dynamic_hidpi": true,
+      "uu_office_keymap": true,
+      "max_clipboard_image_bytes": 10485760,
+      "max_upload_file_bytes": 4294967296,
+      "max_download_file_bytes": 4294967296
+    }
+  },
+  "rejected_fields": [],
+  "error": null
+}
+```
+
+#### (2) 严格 Free 门控拒绝回执示例（`status: "rejected"`）
+```json
+{
+  "type": "remote_state_sync",
+  "request_id": "550e8400-e29b-41d4-a716-446655440102",
+  "status": "rejected",
+  "reason": "control_request",
+  "timestamp": 1733100010,
+  "state": {
+    "keymap_mode": "mac_physical",
+    "keymap_paused": false,
+    "cursor_guard_enabled": true,
+    "terminal_bypass_enabled": true,
+    "input_engine_ready": true,
+    "accessibility_granted": true,
+    "prevent_sleep_enabled": false,
+    "session_power_assertion_active": true,
+    "clipboard_sync_enabled": true,
+    "display_scale_mode": "native_1x",
+    "virtual_display": {
+      "active": true,
+      "is_standby": false,
+      "display_id": 4,
+      "logical_width": 1920,
+      "logical_height": 1080,
+      "physical_width": 1920,
+      "physical_height": 1080,
+      "hidpi": false,
+      "refresh_rate": 60,
+      "available_scale_modes": ["native_1x"],
+      "app_name": "Desktop"
+    },
+    "license_tier": "free",
+    "strict_gate_enforced": true,
+    "capabilities": {
+      "clipboard_text": true,
+      "clipboard_image": false,
+      "file_upload": false,
+      "file_download": false,
+      "remote_control": true,
+      "dynamic_hidpi": false,
+      "uu_office_keymap": false,
+      "max_clipboard_image_bytes": 10485760,
+      "max_upload_file_bytes": 4294967296,
+      "max_download_file_bytes": 4294967296
+    }
+  },
+  "rejected_fields": ["keymap_mode"],
+  "error": {
+    "code": "LICENSE_PRO_REQUIRED",
+    "message": "UU Office keymap mode requires an active SunDeck Pro license when strict licensing is enforced.",
+    "retryable": false,
+    "details": {
+      "field": "keymap_mode",
+      "requested_value": "uu_office",
+      "required_tier": "pro"
+    }
+  }
+}
+```
+
+### 7.4 原子校验与边界约定
+1. **原子预校验（All-or-Nothing）**：单次 `remote_control_request(action: "update")` 包含多个字段时，Mac 端必须先完成全部字段的授权门控、合法性与前置状态校验；任一字段不通过则**整体拒绝**（不留下半修改状态），在 `rejected_fields` 中列出全部被拒字段名，并附带当前权威 `state` 供 Windows 端立即对齐。
+2. **辅助功能未授权降级**：若 Mac 端 `accessibility_granted == false`，仍允许持久化 `keymap_mode` / `keymap_paused` / `cursor_guard_enabled` 偏好设置并返回 `status: "applied"`，同时在 `state` 中如实上报 `accessibility_granted: false`、`input_engine_ready: false`，由 Windows 控制坞展示温和提示（“需在 Mac 开启键盘顺手权限后生效”）。
+3. **连接即同步**：客户端完成 `/api/v1/ws` 升级握手后，Mac 服务端立即主动下发一条 `reason: "initial_sync"` 的 `remote_state_sync`，确保控制坞冷启动零延迟拿到准确状态。
+
+---
+
+## 8. Mac → Win 双向文件下发协议（V1.0 新增）
+
+为实现零新开端口、零 Windows 防火墙配置的 **Mac → Windows** 文件传输，本协议复用现有已建立的 **WSS + HTTPS（TLS 1.2+、Bearer Token、严格 `cert_sha256` Pinning）**通道，采用 **“WS 下行推送 `file_offer` + HTTP `GET` 流式拉取 + WS 回执 `file_transfer_ack`”** 架构。
+
+完整 Schema 定义见 [`file-transfer.schema.json`](../packages/protocol-schemas/file-transfer.schema.json)。
+
+### 8.1 传输时序
+
+```mermaid
+sequenceDiagram
+    participant Mac as SunDeck Mac App (:48100)
+    participant Win as SunDeck Win App
+    Mac->>Mac: 校验 Pro 能力与 <= 4 GiB，流式计算原文件 SHA-256（不复制大文件）
+    Mac->>Mac: 生成短期一次性 transfer_id（默认 TTL 300s），绑定只读源路径
+    Mac-->>Win: WSS file_offer {transfer_id, file_name, size_bytes, sha256, download_url, expires_at}
+    Win->>Win: 安全文件名清洗 + 磁盘空间预检（GetDiskFreeSpaceExW）
+    Win-->>Mac: WSS file_transfer_ack {transfer_id, status: "accepted"}
+    Win->>Mac: HTTPS GET /api/v1/files/download/<transfer_id> (Authorization: Bearer <token>)
+    Mac-->>Win: 200 OK (Content-Length + 流式读取原文件 64 KiB 分块发送)
+    loop 节流进度上报（约每 500ms 或 5%）
+        Win-->>Mac: WSS file_transfer_ack {transfer_id, status: "downloading", transferred_bytes, total_bytes}
+    end
+    Win->>Win: 落盘 .sundeck-download-<id>.tmp -> 校验 SHA-256 -> 同名递增编号 -> MoveFileExW 原子提交
+    Win-->>Mac: WSS file_transfer_ack {transfer_id, status: "completed", saved_name}
+    Mac->>Mac: 立即销毁 transfer_id 令牌并释放源路径引用
+```
+
+### 8.2 WS 下行消息 `file_offer`（Mac → Win）
+
+```json
+{
+  "type": "file_offer",
+  "transfer_id": "550e8400-e29b-41d4-a716-446655440201",
+  "file_name": "项目方案 v2.pdf",
+  "size_bytes": 52428800,
+  "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "mime": "application/pdf",
+  "download_url": "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440201",
+  "expires_at": 1733100300,
+  "timestamp": 1733100000,
+  "origin_device_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "auto_accept_hint": true
+}
+```
+
+字段约束：
+- `transfer_id`：UUID v4，单次发送唯一标识，同时构成下载路径末段。
+- `file_name`：Mac 发送前清洗过的纯文件名（`1..255` 字节，禁止包含 `/`、`\`、`..`、NUL 或 ASCII 控制字符）。
+- `size_bytes`：`0` 至 `4294967296`（`4 GiB`，与 Win → Mac 上传上限完全对齐）。
+- `sha256`：64 位小写十六进制字符串，由 Mac 端流式预计算。
+- `download_url`：固定相对路径格式 `/api/v1/files/download/<transfer_id>`，客户端须拼接已配对且经过严格证书 Pinning 的 Mac `https://<host>:<port>` 基址，**严禁跟随任意外部 URL 或 HTTP 重定向**。
+- `expires_at`：Unix Epoch 秒级整数（默认签发时间 + `300` 秒）。若下载流在过期前已成功建立，Mac 服务端保持该传输流有效直至传输完成或连接断开，避免大文件传输中途因 TTL 被误杀。
+
+### 8.3 WS 状态回执消息 `file_transfer_ack`（Win → Mac 为主；`cancelled` 可双向）
+
+```json
+{
+  "type": "file_transfer_ack",
+  "transfer_id": "550e8400-e29b-41d4-a716-446655440201",
+  "status": "completed",
+  "transferred_bytes": 52428800,
+  "total_bytes": 52428800,
+  "saved_name": "项目方案 v2 (1).pdf",
+  "timestamp": 1733100012,
+  "error": null
+}
+```
+
+`status` 语义：
+- `accepted`：Windows 端已通过文件名与磁盘空间校验，准备发起 HTTP 下载。
+- `downloading`：节流进度回执（必填 `transferred_bytes`、`total_bytes`），供 Mac 菜单栏 Popover 实时展示发送进度。
+- `completed`：Windows 端已完成下载、SHA-256 校验与原子重命名（必填 `saved_name`；不回传完整本机目录路径以减少隐私暴露）。Mac 收到后立即注销 `transfer_id`。
+- `rejected`：Windows 端拒绝接收（必填 `error`，如 `FILE_INVALID_FILENAME`、`FILE_TOO_LARGE`、`FILE_INSUFFICIENT_SPACE`、`LICENSE_PRO_REQUIRED`）。
+- `failed`：下载或校验失败（必填 `error`，如 `FILE_HASH_MISMATCH`、`FILE_OFFER_EXPIRED`、`FILE_IO_ERROR`）。
+- `cancelled`：任一端主动取消传输；Mac 收到或发出后立即注销 `transfer_id`。
+
+### 8.4 HTTP 流式下载接口 `GET /api/v1/files/download/<transfer_id>`
+
+- **鉴权与门控**：
+  - 必须携带有效 `Authorization: Bearer <token>`（缺失/无效/已撤销返回 HTTP `401`）。
+  - 在 `SUNDECK_ENFORCE_LICENSE=1` 严格门控下，若 `capabilities.file_download == false`（Free 层级），返回 HTTP `403 LICENSE_PRO_REQUIRED`。
+  - 若 `transfer_id` 绑定了目标 `client_id`，仅允许该已配对设备拉取；否则对任意已配对且在线的接收设备校验。
+- **一次性 / 短期令牌状态机与清理**：
+  - 状态迁移：`offered` → `streaming` → `consumed`（或 `expired` / `cancelled`）。
+  - 校验失败处理：UUID 格式错误返回 `400 PROTO_BAD_REQUEST`；未找到或已销毁返回 `404 FILE_OFFER_NOT_FOUND`；已过 `expires_at` 返回 `410 FILE_OFFER_EXPIRED` 并立即清理；已取消返回 `410 FILE_OFFER_CANCELLED`。
+  - 容错与单次清理：同一 `transfer_id` 禁止并发重复下载；若下载因短暂网络抖动中途断开且尚未过 `expires_at`，允许在有效期内最多重试 2 次；一旦 HTTP 响应完整发完（或收到 `file_transfer_ack(status: "completed")` / `"cancelled"`），Mac 服务端**立即销毁内存令牌与源路径映射**；后台定时器每 60 秒清理所有过期未消费条目。
+- **零复制流式读取（`O(1)` 内存）**：
+  - Mac 服务端直接以只读模式打开原始文件路径，按 `64 KiB` 分块流式写出，绝不将大文件复制到临时目录或整体载入内存。
+  - 发起流式响应前校验原文件仍存在、为普通文件、可读且体积 `<= 4294967296` 字节；若源文件被删除或不可读返回 HTTP `500 FILE_SOURCE_UNREADABLE`。
+- **成功响应头（HTTP `200 OK`）**：
+  - `Content-Type: application/octet-stream`
+  - `Content-Length: <size_bytes>`
+  - `Content-Disposition: attachment; filename="download.bin"; filename*=UTF-8''<percent_encoded_file_name>`
+  - `X-Transfer-Id: <transfer_id>`
+  - `X-File-Name: <URL Percent-Encoded UTF-8 纯文件名>`
+  - `X-File-SHA256: <64 位小写 Hex>`
+  - `X-File-Size: <size_bytes>`
+  - `Cache-Control: no-store`
+  - `X-Content-Type-Options: nosniff`
+
+### 8.5 Windows 端安全文件名与路径遍历防护规则
+1. **双端路径遍历硬拦截**：`file_name` 若为空、超过 255 字节、包含 `/`、`\`、`..`、NUL 或 `0x00–0x1F` 控制字符，Mac 端禁止签发、Windows 端直接以 `FILE_INVALID_FILENAME` 拒绝。
+2. **Windows 平台特殊名称清洗**：Windows 端在通过路径遍历检查后，对 Windows 非法字符（`< > : " | ? *`）替换为 `_`，去除首尾空白及末尾 `.`；若主文件名（忽略扩展名与大小写）命中 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1–COM9`、`LPT1–LPT9`），自动加前缀 `_`（如 `_CON.txt`）。最终落盘前须二次断言目标规范化路径严格位于 `%USERPROFILE%\Downloads\SunDeckInbox\` 目录内。
+3. **原子落盘与不覆盖**：下载流写入同目录 `.sundeck-download-<transfer_id>.tmp` 并用 `libsodium` 增量计算 SHA-256；流结束比对实际字节数与 `sha256`，任一不符立即删除 `.tmp` 并回传 `FILE_HASH_MISMATCH`；校验通过后按 `stem (1).ext`、`stem (2).ext` 规则避让同名文件并通过 `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)`（不带覆盖标志）原子提交。
+
+---
+
+## 9. 统一错误码注册表
 
 所有错误码均同步定义于 [`common-error.schema.json`](../packages/protocol-schemas/common-error.schema.json)。
 
@@ -365,7 +678,7 @@ Schema 定义见 [`clipboard.schema.json`](../packages/protocol-schemas/clipboar
 | `IPC_MISSING_ENV` | - | Unix Socket | 否 | 缺少必需的 Sunshine 环境变量（如 `SUNSHINE_CLIENT_WIDTH`） |
 | `IPC_DISPLAY_CREATE_FAILED` | - | Unix Socket | 是 | `CGVirtualDisplay` 创建或模式应用失败，查看 Mac 日志 |
 | `IPC_DISPLAY_NOT_ACTIVE` | - | Unix Socket | 否 | `session_stop` 时当前无活跃虚拟屏（幂等可忽略） |
-| `IPC_PERMISSION_DENIED` | - | Unix Socket | 否 | 缺少必要系统权限 |
+| `IPC_PERMISSION_DENIED` | `403` | Unix Socket / HTTP | 否 | 缺少必要系统权限（或兼容 M4 旧版门控错误） |
 | `IPC_TIMEOUT` | - | Unix Socket | 是 | `SunDeck Mac App` 响应超时（>3000ms）或未启动 |
 | `AUTH_PIN_INVALID` | `401` | HTTP Pair | 是 | PIN 码错误，提示用户重新核对（注意剩余尝试次数） |
 | `AUTH_PIN_EXPIRED` | `410` | HTTP Pair | 是 | PIN 码已超过 5 分钟有效期，需在 Mac 端刷新 |
@@ -379,26 +692,37 @@ Schema 定义见 [`clipboard.schema.json`](../packages/protocol-schemas/clipboar
 | `CLIPBOARD_HASH_MISMATCH` | `422` | WS / Blob | 是 | 下载/接收后的字节 SHA-256 与声明不符，可重传 |
 | `CLIPBOARD_BLOB_NOT_FOUND` | `404` | HTTP Blob | 否 | 临时图片 Blob 不存在或已过期 |
 | `CLIPBOARD_WRITE_FAILED` | - | WS Ack | 是 | 目标端写入系统剪贴板失败 |
-| `FILE_INVALID_FILENAME` | `400` | HTTP Upload | 否 | `X-File-Name` 解码失败或包含非法路径字符 |
+| `FILE_INVALID_FILENAME` | `400` | HTTP Upload / Download / WS Ack | 否 | 文件名解码失败或包含非法路径遍历字符 |
 | `FILE_MISSING_HEADER` | `400` | HTTP Upload | 否 | 缺少 `X-File-Name` 或 `X-File-SHA256` |
-| `FILE_HASH_MISMATCH` | `422` | HTTP Upload | 是 | 流式落盘校验失败（已清理 `.tmp`），提示用户重试上传 |
-| `FILE_TOO_LARGE` | `413` | HTTP Upload | 否 | 文件体积超过服务端配置上限（默认 4 GiB） |
-| `FILE_INSUFFICIENT_SPACE` | `507` | HTTP Upload | 否 | Mac 端目标磁盘可用空间不足 |
-| `FILE_IO_ERROR` | `500` | HTTP Upload | 是 | 磁盘读写或原子重命名失败 |
+| `FILE_HASH_MISMATCH` | `422` | HTTP Upload / Download / WS Ack | 是 | 流式落盘校验失败（已清理 `.tmp`），提示用户重试传输 |
+| `FILE_TOO_LARGE` | `413` | HTTP Upload / Download / WS Ack | 否 | 文件体积超过单文件上限（默认 4 GiB） |
+| `FILE_INSUFFICIENT_SPACE` | `507` | HTTP Upload / WS Ack | 否 | 目标端磁盘可用空间不足 |
+| `FILE_IO_ERROR` | `500` | HTTP Upload / Download / WS Ack | 是 | 磁盘读写或原子重命名失败 |
+| `FILE_OFFER_NOT_FOUND` | `404` | HTTP Download | 否 | `transfer_id` 不存在、未授权给当前设备或已下载清理 |
+| `FILE_OFFER_EXPIRED` | `410` | HTTP Download / WS Ack | 否 | 下载令牌已超过 `expires_at`（默认 5 分钟），需在 Mac 端重新发送 |
+| `FILE_OFFER_CANCELLED` | `410` | HTTP Download / WS Ack | 否 | 发送方已取消该文件传输 |
+| `FILE_SOURCE_UNREADABLE` | `500` | HTTP Download | 否 | Mac 端源文件已被移动、删除或无读取权限 |
+| `LICENSE_PRO_REQUIRED` | `403` | HTTP / WS Remote Control / File | 否 | 严格授权门控（`SUNDECK_ENFORCE_LICENSE=1`）已开启，该功能需激活 SunDeck Pro |
+| `CONTROL_UNSUPPORTED_FIELD` | `400` | WS Remote Control | 否 | `remote_control_request` 包含不支持的控制字段或枚举值 |
+| `CONTROL_DISPLAY_NOT_ACTIVE` | `409` | WS Remote Control | 是 | 当前无活跃串流虚拟屏（未连接或处于待机屏），无法切换动态缩放档位 |
+| `CONTROL_APPLY_FAILED` | `500` | WS Remote Control | 是 | Mac 端执行控制指令失败（如虚拟屏模式应用异常或电源断言失败） |
 | `PROTO_BAD_REQUEST` | `400` | HTTP / WS | 否 | 请求 JSON 无法解析或违反 Schema 约束 |
 | `PROTO_UNSUPPORTED_VERSION` | `400` | HTTP / WS | 否 | 协议版本不兼容 |
 | `PROTO_INTERNAL_ERROR` | `500` | HTTP / WS | 是 | 服务端未预期内部异常 |
 
 ---
 
-## 8. 关联 JSON Schema 索引
+## 10. 关联 JSON Schema 索引
 
 | Schema 文件 | 覆盖范围 |
 | :--- | :--- |
 | [`common-error.schema.json`](../packages/protocol-schemas/common-error.schema.json) | 统一错误码枚举与 `ErrorResponse` 结构 |
 | [`ipc.schema.json`](../packages/protocol-schemas/ipc.schema.json) | Unix Socket `session_start` / `session_stop` / `status` 请求与响应 |
-| [`pairing.schema.json`](../packages/protocol-schemas/pairing.schema.json) | 6 位 PIN 配对请求响应及 `GET /api/v1/status`（含 `license_key` 下发） |
+| [`pairing.schema.json`](../packages/protocol-schemas/pairing.schema.json) | 6 位 PIN 配对请求响应及 `GET /api/v1/status`（含 `license_key` 与 V1.0 `capabilities`） |
 | [`clipboard.schema.json`](../packages/protocol-schemas/clipboard.schema.json) | WebSocket `clipboard_sync`（文本 / HTTP Blob 图片引用）、`clipboard_ack`、`ping`/`pong`/`error` |
+| [`remote-control.schema.json`](../packages/protocol-schemas/remote-control.schema.json) | WebSocket `remote_control_request`（查询/修改）与 `remote_state_sync`（广播/回执/拒绝） |
+| [`file-transfer.schema.json`](../packages/protocol-schemas/file-transfer.schema.json) | WebSocket `file_offer` 与 `file_transfer_ack`（配合 `GET /api/v1/files/download/<transfer_id>`） |
+| [`ws-envelope.schema.json`](../packages/protocol-schemas/ws-envelope.schema.json) | 统一 WebSocket 全量帧合集（`clipboard` + `remote-control` + `file-transfer`） |
 | [`file-upload.schema.json`](../packages/protocol-schemas/file-upload.schema.json) | Multipart 文件上传响应与 Blob 上传响应 |
 | [`keymap.schema.json`](../packages/protocol-schemas/keymap.schema.json) | M2 遗留参考 Schema（Windows 本地键位模块已于 M3 移除；Mac B2 使用 `mac_input_config.json`） |
 | [`license.schema.json`](../packages/protocol-schemas/license.schema.json) | 单行文本 License Key（`SUNDECK1.<payload_b64>.<sig_b64>`）与解码 Payload 结构 |

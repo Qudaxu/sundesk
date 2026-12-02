@@ -1,0 +1,377 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/remote-control.schema.json",
+  "title": "SunDeck WebSocket Remote Control & State Sync",
+  "description": "Bidirectional remote control commands (Win -> Mac) and authoritative host state broadcasts/acks (Mac -> Win) over wss://<host>:48100/api/v1/ws.",
+  "$defs": {
+    "MacKeymapMode": {
+      "type": "string",
+      "enum": ["uu_office", "mac_physical", "bypass"]
+    },
+    "DisplayScaleMode": {
+      "type": "string",
+      "enum": ["auto", "hidpi_3x", "hidpi_2x", "hidpi_1_5x", "hidpi_1_25x", "native_1x"]
+    },
+    "RemoteControlField": {
+      "type": "string",
+      "enum": [
+        "keymap_mode",
+        "keymap_paused",
+        "cursor_guard_enabled",
+        "terminal_bypass_enabled",
+        "prevent_sleep_enabled",
+        "display_scale_mode",
+        "clipboard_sync_enabled"
+      ]
+    },
+    "RemoteControlChanges": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "keymap_mode": {
+          "$ref": "#/$defs/MacKeymapMode"
+        },
+        "keymap_paused": {
+          "type": "boolean"
+        },
+        "cursor_guard_enabled": {
+          "type": "boolean"
+        },
+        "terminal_bypass_enabled": {
+          "type": "boolean"
+        },
+        "prevent_sleep_enabled": {
+          "type": "boolean"
+        },
+        "display_scale_mode": {
+          "$ref": "#/$defs/DisplayScaleMode"
+        },
+        "clipboard_sync_enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "RemoteControlGetStateRequest": {
+      "type": "object",
+      "required": ["type", "request_id", "action", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "remote_control_request"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "action": {
+          "const": "get_state"
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "RemoteControlUpdateRequest": {
+      "type": "object",
+      "required": ["type", "request_id", "action", "changes", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "remote_control_request"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "action": {
+          "const": "update"
+        },
+        "changes": {
+          "$ref": "#/$defs/RemoteControlChanges"
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "RemoteControlRequest": {
+      "oneOf": [
+        { "$ref": "#/$defs/RemoteControlGetStateRequest" },
+        { "$ref": "#/$defs/RemoteControlUpdateRequest" }
+      ]
+    },
+    "VirtualDisplaySummary": {
+      "type": "object",
+      "required": [
+        "active",
+        "is_standby",
+        "display_id",
+        "logical_width",
+        "logical_height",
+        "physical_width",
+        "physical_height",
+        "hidpi",
+        "refresh_rate",
+        "available_scale_modes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "is_standby": {
+          "type": "boolean"
+        },
+        "display_id": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "logical_width": {
+          "type": ["integer", "null"],
+          "minimum": 320,
+          "maximum": 15360
+        },
+        "logical_height": {
+          "type": ["integer", "null"],
+          "minimum": 240,
+          "maximum": 8640
+        },
+        "physical_width": {
+          "type": ["integer", "null"],
+          "minimum": 320,
+          "maximum": 15360
+        },
+        "physical_height": {
+          "type": ["integer", "null"],
+          "minimum": 240,
+          "maximum": 8640
+        },
+        "hidpi": {
+          "type": "boolean"
+        },
+        "refresh_rate": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 240
+        },
+        "available_scale_modes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/DisplayScaleMode"
+          }
+        },
+        "app_name": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "RemoteCapabilities": {
+      "type": "object",
+      "required": [
+        "clipboard_text",
+        "clipboard_image",
+        "file_upload",
+        "file_download",
+        "remote_control",
+        "dynamic_hidpi",
+        "uu_office_keymap",
+        "max_clipboard_image_bytes",
+        "max_upload_file_bytes",
+        "max_download_file_bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "clipboard_text": {
+          "type": "boolean"
+        },
+        "clipboard_image": {
+          "type": "boolean"
+        },
+        "file_upload": {
+          "type": "boolean"
+        },
+        "file_download": {
+          "type": "boolean"
+        },
+        "remote_control": {
+          "type": "boolean"
+        },
+        "dynamic_hidpi": {
+          "type": "boolean"
+        },
+        "uu_office_keymap": {
+          "type": "boolean"
+        },
+        "max_clipboard_image_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10485760
+        },
+        "max_upload_file_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296
+        },
+        "max_download_file_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296
+        }
+      }
+    },
+    "RemoteHostState": {
+      "type": "object",
+      "required": [
+        "keymap_mode",
+        "keymap_paused",
+        "cursor_guard_enabled",
+        "terminal_bypass_enabled",
+        "input_engine_ready",
+        "accessibility_granted",
+        "prevent_sleep_enabled",
+        "session_power_assertion_active",
+        "clipboard_sync_enabled",
+        "display_scale_mode",
+        "virtual_display",
+        "license_tier",
+        "strict_gate_enforced",
+        "capabilities"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "keymap_mode": {
+          "$ref": "#/$defs/MacKeymapMode"
+        },
+        "keymap_paused": {
+          "type": "boolean"
+        },
+        "cursor_guard_enabled": {
+          "type": "boolean"
+        },
+        "terminal_bypass_enabled": {
+          "type": "boolean"
+        },
+        "input_engine_ready": {
+          "type": "boolean"
+        },
+        "accessibility_granted": {
+          "type": "boolean"
+        },
+        "prevent_sleep_enabled": {
+          "type": "boolean"
+        },
+        "session_power_assertion_active": {
+          "type": "boolean"
+        },
+        "clipboard_sync_enabled": {
+          "type": "boolean"
+        },
+        "display_scale_mode": {
+          "$ref": "#/$defs/DisplayScaleMode"
+        },
+        "virtual_display": {
+          "$ref": "#/$defs/VirtualDisplaySummary"
+        },
+        "license_tier": {
+          "type": "string",
+          "enum": ["free", "pro"]
+        },
+        "strict_gate_enforced": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/RemoteCapabilities"
+        }
+      }
+    },
+    "RemoteStateSync": {
+      "type": "object",
+      "required": ["type", "status", "reason", "timestamp", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "remote_state_sync"
+        },
+        "request_id": {
+          "type": ["string", "null"],
+          "format": "uuid"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["sync", "applied", "rejected"]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "initial_sync",
+            "query",
+            "control_request",
+            "host_changed",
+            "session_changed",
+            "license_changed"
+          ]
+        },
+        "timestamp": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "$ref": "#/$defs/RemoteHostState"
+        },
+        "rejected_fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/RemoteControlField"
+          }
+        },
+        "error": {
+          "oneOf": [
+            { "$ref": "common-error.schema.json#/$defs/ErrorDetail" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "status": { "const": "rejected" } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["request_id", "rejected_fields", "error"],
+            "properties": {
+              "request_id": { "type": "string", "format": "uuid" },
+              "rejected_fields": { "minItems": 1 },
+              "error": { "$ref": "common-error.schema.json#/$defs/ErrorDetail" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "const": "applied" } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["request_id"],
+            "properties": {
+              "request_id": { "type": "string", "format": "uuid" },
+              "error": { "type": "null" }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/RemoteControlGetStateRequest" },
+    { "$ref": "#/$defs/RemoteControlUpdateRequest" },
+    { "$ref": "#/$defs/RemoteStateSync" }
+  ]
+}

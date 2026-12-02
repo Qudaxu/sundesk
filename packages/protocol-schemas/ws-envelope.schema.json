@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/ws-envelope.schema.json",
+  "title": "SunDeck WebSocket Unified Frame Envelope",
+  "description": "Union of all valid JSON frames exchanged over wss://<host>:48100/api/v1/ws (clipboard sync, remote control, Mac -> Win file delivery, heartbeat, and error frames).",
+  "oneOf": [
+    { "$ref": "clipboard.schema.json#/$defs/ClipboardTextSync" },
+    { "$ref": "clipboard.schema.json#/$defs/ClipboardImageRefSync" },
+    { "$ref": "clipboard.schema.json#/$defs/ClipboardAck" },
+    { "$ref": "clipboard.schema.json#/$defs/PingFrame" },
+    { "$ref": "clipboard.schema.json#/$defs/PongFrame" },
+    { "$ref": "clipboard.schema.json#/$defs/ErrorFrame" },
+    { "$ref": "remote-control.schema.json#/$defs/RemoteControlGetStateRequest" },
+    { "$ref": "remote-control.schema.json#/$defs/RemoteControlUpdateRequest" },
+    { "$ref": "remote-control.schema.json#/$defs/RemoteStateSync" },
+    { "$ref": "file-transfer.schema.json#/$defs/FileOffer" },
+    { "$ref": "file-transfer.schema.json#/$defs/FileTransferAck" }
+  ]
+}

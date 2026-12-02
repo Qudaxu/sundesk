@@ -53,6 +53,18 @@
         "file_upload": {
           "type": "boolean"
         },
+        "file_download": {
+          "type": "boolean"
+        },
+        "remote_control": {
+          "type": "boolean"
+        },
+        "dynamic_hidpi": {
+          "type": "boolean"
+        },
+        "uu_office_keymap": {
+          "type": "boolean"
+        },
         "max_clipboard_image_bytes": {
           "type": "integer",
           "minimum": 1,
@@ -61,7 +73,47 @@
         "max_upload_file_bytes": {
           "type": "integer",
           "minimum": 1,
+          "maximum": 4294967296,
           "default": 4294967296
+        },
+        "max_download_file_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296,
+          "default": 4294967296
+        }
+      }
+    },
+    "NetworkProfile": {
+      "type": "object",
+      "required": ["remote_access_enabled"],
+      "additionalProperties": false,
+      "properties": {
+        "remote_access_enabled": {
+          "type": "boolean"
+        },
+        "tailscale_host": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "lan_hosts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        },
+        "public_ipv6_hosts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
         }
       }
     },
@@ -108,6 +160,9 @@
         },
         "capabilities": {
           "$ref": "#/$defs/Capabilities"
+        },
+        "network_profile": {
+          "$ref": "#/$defs/NetworkProfile"
         }
       }
     },
@@ -162,6 +217,9 @@
         },
         "capabilities": {
           "$ref": "#/$defs/Capabilities"
+        },
+        "network_profile": {
+          "$ref": "#/$defs/NetworkProfile"
         }
       }
     }
