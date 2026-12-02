@@ -12,8 +12,9 @@ constexpr UINT WM_SUNDECK_REMOTE_IMAGE = WM_APP + 5;
 
 constexpr int kTrayCmdSettings = 110;
 constexpr int kTrayCmdSendFiles = 111;
-constexpr int kTrayCmdDropPill = 112;
+constexpr int kTrayCmdToggleDock = 112;
 constexpr int kTrayCmdClipboardPause = 113;
+constexpr int kTrayCmdReturnToRemote = 114;
 constexpr int kTrayCmdExit = 130;
 constexpr UINT kTrayIconId = 1;
 constexpr int kFileHotkeyId = 0x5344;

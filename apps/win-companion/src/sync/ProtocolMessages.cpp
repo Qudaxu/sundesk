@@ -1,6 +1,7 @@
 #include "sync/ProtocolMessages.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <regex>
 #include <set>
 #include <stdexcept>
@@ -54,10 +55,43 @@ bool Boolean(const Json& value, std::string_view key) {
 
 std::uint64_t Unsigned(const Json& value, std::string_view key, std::uint64_t min = 0,
                        std::uint64_t max = UINT64_MAX) {
-    const auto& field = Field(value, key, Json::value_t::number_unsigned);
-    const auto result = field.get<std::uint64_t>();
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_boolean() || it->is_number_float() || !it->is_number_integer()) {
+        BadMessage("invalid protocol unsigned integer");
+    }
+    std::uint64_t result = 0;
+    if (it->is_number_unsigned()) {
+        result = it->get<std::uint64_t>();
+    } else {
+        const auto signedVal = it->get<std::int64_t>();
+        if (signedVal < 0) BadMessage("negative unsigned protocol integer");
+        result = static_cast<std::uint64_t>(signedVal);
+    }
     if (result < min || result > max) BadMessage("protocol integer out of range");
     return result;
+}
+
+int SignedInt(const Json& value, std::string_view key, int min, int max) {
+    const auto u = Unsigned(value, key, static_cast<std::uint64_t>(min), static_cast<std::uint64_t>(max));
+    return static_cast<int>(u);
+}
+
+std::optional<int> OptionalInt(const Json& value, std::string_view key, int min, int max) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null()) return std::nullopt;
+    return SignedInt(value, key, min, max);
+}
+
+std::optional<std::uint32_t> OptionalUInt32(const Json& value, std::string_view key, std::uint32_t min) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null()) return std::nullopt;
+    return static_cast<std::uint32_t>(Unsigned(value, key, min, UINT32_MAX));
+}
+
+std::optional<std::string> OptionalString(const Json& value, std::string_view key, std::size_t min, std::size_t max) {
+    const auto it = value.find(key);
+    if (it == value.end() || it->is_null()) return std::nullopt;
+    return String(value, key, min, max);
 }
 
 std::int64_t Timestamp(const Json& value, std::string_view key = "timestamp") {
@@ -104,19 +138,38 @@ std::optional<std::string> OptionalLicense(const Json& value) {
 }
 
 Capabilities CapabilitiesFromJson(const Json& value) {
-    KeysExactly(value, {"clipboard_text", "clipboard_image", "file_upload",
-                        "max_clipboard_image_bytes", "max_upload_file_bytes"});
-    return {Boolean(value, "clipboard_text"), Boolean(value, "clipboard_image"),
-            Boolean(value, "file_upload"), Unsigned(value, "max_clipboard_image_bytes", 1, 10485760),
-            Unsigned(value, "max_upload_file_bytes", 1)};
+    KeysExactly(value,
+                {"clipboard_text", "clipboard_image", "file_upload",
+                 "max_clipboard_image_bytes", "max_upload_file_bytes"},
+                {"file_download", "remote_control", "dynamic_hidpi",
+                 "uu_office_keymap", "max_download_file_bytes"});
+    Capabilities caps;
+    caps.clipboard_text = Boolean(value, "clipboard_text");
+    caps.clipboard_image = Boolean(value, "clipboard_image");
+    caps.file_upload = Boolean(value, "file_upload");
+    caps.max_clipboard_image_bytes = Unsigned(value, "max_clipboard_image_bytes", 1, 10485760);
+    caps.max_upload_file_bytes = Unsigned(value, "max_upload_file_bytes", 1, kMaxFileTransferBytes);
+    caps.file_download = value.contains("file_download") ? Boolean(value, "file_download") : true;
+    caps.remote_control = value.contains("remote_control") ? Boolean(value, "remote_control") : true;
+    caps.dynamic_hidpi = value.contains("dynamic_hidpi") ? Boolean(value, "dynamic_hidpi") : true;
+    caps.uu_office_keymap = value.contains("uu_office_keymap") ? Boolean(value, "uu_office_keymap") : true;
+    caps.max_download_file_bytes = value.contains("max_download_file_bytes")
+        ? Unsigned(value, "max_download_file_bytes", 1, kMaxFileTransferBytes)
+        : kMaxFileTransferBytes;
+    return caps;
 }
 
 Json CapabilitiesToJson(const Capabilities& value) {
     Json result = {{"clipboard_text", value.clipboard_text},
                    {"clipboard_image", value.clipboard_image},
                    {"file_upload", value.file_upload},
+                   {"file_download", value.file_download},
+                   {"remote_control", value.remote_control},
+                   {"dynamic_hidpi", value.dynamic_hidpi},
+                   {"uu_office_keymap", value.uu_office_keymap},
                    {"max_clipboard_image_bytes", value.max_clipboard_image_bytes},
-                   {"max_upload_file_bytes", value.max_upload_file_bytes}};
+                   {"max_upload_file_bytes", value.max_upload_file_bytes},
+                   {"max_download_file_bytes", value.max_download_file_bytes}};
     (void)CapabilitiesFromJson(result);
     return result;
 }
@@ -131,9 +184,156 @@ const std::set<std::string>& ErrorCodes() {
         "CLIPBOARD_UNSUPPORTED_MIME", "CLIPBOARD_HASH_MISMATCH",
         "CLIPBOARD_BLOB_NOT_FOUND", "CLIPBOARD_WRITE_FAILED", "FILE_INVALID_FILENAME",
         "FILE_MISSING_HEADER", "FILE_HASH_MISMATCH", "FILE_TOO_LARGE",
-        "FILE_INSUFFICIENT_SPACE", "FILE_IO_ERROR", "PROTO_BAD_REQUEST",
-        "PROTO_UNSUPPORTED_VERSION", "PROTO_INTERNAL_ERROR"};
+        "FILE_INSUFFICIENT_SPACE", "FILE_IO_ERROR",
+        "FILE_OFFER_NOT_FOUND", "FILE_OFFER_EXPIRED", "FILE_OFFER_CANCELLED",
+        "FILE_SOURCE_UNREADABLE", "LICENSE_PRO_REQUIRED",
+        "CONTROL_UNSUPPORTED_FIELD", "CONTROL_DISPLAY_NOT_ACTIVE", "CONTROL_APPLY_FAILED",
+        "PROTO_BAD_REQUEST", "PROTO_UNSUPPORTED_VERSION", "PROTO_INTERNAL_ERROR"};
     return codes;
+}
+
+void ValidateKeymapMode(std::string_view mode) {
+    if (mode != "uu_office" && mode != "mac_physical" && mode != "bypass") {
+        BadMessage("invalid mac keymap mode");
+    }
+}
+
+void ValidateScaleMode(std::string_view mode) {
+    if (mode != "auto" && mode != "hidpi_3x" && mode != "hidpi_2x" &&
+        mode != "hidpi_1_5x" && mode != "hidpi_1_25x" && mode != "native_1x") {
+        BadMessage("invalid display scale mode");
+    }
+}
+
+void ValidateRemoteControlField(std::string_view field) {
+    static const std::set<std::string_view> allowed = {
+        "keymap_mode", "keymap_paused", "cursor_guard_enabled",
+        "terminal_bypass_enabled", "prevent_sleep_enabled",
+        "display_scale_mode", "clipboard_sync_enabled"};
+    if (!allowed.contains(field)) BadMessage("invalid remote control field");
+}
+
+void ValidateDownloadUrl(std::string_view url, std::string_view transferId) {
+    static const std::regex pattern(
+        "^/api/v1/files/download/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+    if (!std::regex_match(url.begin(), url.end(), pattern)) {
+        BadMessage("invalid download_url format");
+    }
+    const auto prefix = std::string_view("/api/v1/files/download/");
+    const auto suffix = url.substr(prefix.size());
+    if (suffix.size() != transferId.size()) BadMessage("download_url transfer_id mismatch");
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(suffix[i])));
+        const char b = static_cast<char>(std::tolower(static_cast<unsigned char>(transferId[i])));
+        if (a != b) BadMessage("download_url transfer_id mismatch");
+    }
+}
+
+std::vector<std::string> UniqueStringArray(const Json& value, std::string_view key,
+                                           std::size_t minLen, std::size_t maxLen) {
+    const auto& arr = Field(value, key, Json::value_t::array);
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    out.reserve(arr.size());
+    for (const auto& item : arr) {
+        if (!item.is_string()) BadMessage("array item must be string");
+        auto s = item.get<std::string>();
+        if (s.size() < minLen || s.size() > maxLen) BadMessage("array item length out of range");
+        if (!seen.insert(s).second) BadMessage("array contains duplicate items");
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+VirtualDisplaySummary VirtualDisplaySummaryFromJson(const Json& value) {
+    KeysExactly(value,
+                {"active", "is_standby", "display_id", "logical_width", "logical_height",
+                 "physical_width", "physical_height", "hidpi", "refresh_rate", "available_scale_modes"},
+                {"app_name"});
+    VirtualDisplaySummary summary;
+    summary.active = Boolean(value, "active");
+    summary.is_standby = Boolean(value, "is_standby");
+    summary.display_id = OptionalUInt32(value, "display_id", 1);
+    summary.logical_width = OptionalInt(value, "logical_width", 320, 15360);
+    summary.logical_height = OptionalInt(value, "logical_height", 240, 8640);
+    summary.physical_width = OptionalInt(value, "physical_width", 320, 15360);
+    summary.physical_height = OptionalInt(value, "physical_height", 240, 8640);
+    summary.hidpi = Boolean(value, "hidpi");
+    summary.refresh_rate = OptionalInt(value, "refresh_rate", 1, 240);
+    summary.available_scale_modes = UniqueStringArray(value, "available_scale_modes", 1, 32);
+    for (const auto& mode : summary.available_scale_modes) ValidateScaleMode(mode);
+    summary.app_name = OptionalString(value, "app_name", 1, 256);
+    return summary;
+}
+
+Json VirtualDisplaySummaryToJson(const VirtualDisplaySummary& value) {
+    Json result = {
+        {"active", value.active},
+        {"is_standby", value.is_standby},
+        {"display_id", value.display_id ? Json(*value.display_id) : Json(nullptr)},
+        {"logical_width", value.logical_width ? Json(*value.logical_width) : Json(nullptr)},
+        {"logical_height", value.logical_height ? Json(*value.logical_height) : Json(nullptr)},
+        {"physical_width", value.physical_width ? Json(*value.physical_width) : Json(nullptr)},
+        {"physical_height", value.physical_height ? Json(*value.physical_height) : Json(nullptr)},
+        {"hidpi", value.hidpi},
+        {"refresh_rate", value.refresh_rate ? Json(*value.refresh_rate) : Json(nullptr)},
+        {"available_scale_modes", value.available_scale_modes},
+        {"app_name", value.app_name ? Json(*value.app_name) : Json(nullptr)}
+    };
+    return result;
+}
+
+RemoteHostState RemoteHostStateFromJson(const Json& value) {
+    KeysExactly(value,
+                {"keymap_mode", "keymap_paused", "cursor_guard_enabled",
+                 "terminal_bypass_enabled", "input_engine_ready", "accessibility_granted",
+                 "prevent_sleep_enabled", "session_power_assertion_active",
+                 "clipboard_sync_enabled", "display_scale_mode", "virtual_display",
+                 "license_tier", "strict_gate_enforced", "capabilities"});
+    RemoteHostState state;
+    state.keymap_mode = String(value, "keymap_mode", 1, 32);
+    ValidateKeymapMode(state.keymap_mode);
+    state.keymap_paused = Boolean(value, "keymap_paused");
+    state.cursor_guard_enabled = Boolean(value, "cursor_guard_enabled");
+    state.terminal_bypass_enabled = Boolean(value, "terminal_bypass_enabled");
+    state.input_engine_ready = Boolean(value, "input_engine_ready");
+    state.accessibility_granted = Boolean(value, "accessibility_granted");
+    state.prevent_sleep_enabled = Boolean(value, "prevent_sleep_enabled");
+    state.session_power_assertion_active = Boolean(value, "session_power_assertion_active");
+    state.clipboard_sync_enabled = Boolean(value, "clipboard_sync_enabled");
+    state.display_scale_mode = String(value, "display_scale_mode", 1, 32);
+    ValidateScaleMode(state.display_scale_mode);
+    state.virtual_display = VirtualDisplaySummaryFromJson(value.at("virtual_display"));
+    state.license_tier = String(value, "license_tier", 1, 8);
+    if (state.license_tier != "free" && state.license_tier != "pro") BadMessage("invalid license tier");
+    state.strict_gate_enforced = Boolean(value, "strict_gate_enforced");
+    state.capabilities = CapabilitiesFromJson(value.at("capabilities"));
+    // Enforce all 10 RemoteCapabilities keys are explicitly present in remote_state_sync
+    const auto& capsJson = value.at("capabilities");
+    for (const char* req : {"file_download", "remote_control", "dynamic_hidpi",
+                            "uu_office_keymap", "max_download_file_bytes"}) {
+        if (!capsJson.contains(req)) BadMessage("missing RemoteCapabilities field");
+    }
+    return state;
+}
+
+Json RemoteHostStateToJson(const RemoteHostState& value) {
+    return {
+        {"keymap_mode", value.keymap_mode},
+        {"keymap_paused", value.keymap_paused},
+        {"cursor_guard_enabled", value.cursor_guard_enabled},
+        {"terminal_bypass_enabled", value.terminal_bypass_enabled},
+        {"input_engine_ready", value.input_engine_ready},
+        {"accessibility_granted", value.accessibility_granted},
+        {"prevent_sleep_enabled", value.prevent_sleep_enabled},
+        {"session_power_assertion_active", value.session_power_assertion_active},
+        {"clipboard_sync_enabled", value.clipboard_sync_enabled},
+        {"display_scale_mode", value.display_scale_mode},
+        {"virtual_display", VirtualDisplaySummaryToJson(value.virtual_display)},
+        {"license_tier", value.license_tier},
+        {"strict_gate_enforced", value.strict_gate_enforced},
+        {"capabilities", CapabilitiesToJson(value.capabilities)}
+    };
 }
 
 void ValidateBlobUrl(std::string_view url, std::string_view digest) {
@@ -184,11 +384,23 @@ Json ToJson(const PairRequest& value) {
     return result;
 }
 
+Json ToJson(const NetworkProfile& value) {
+    Json result = {
+        {"remote_access_enabled", value.remote_access_enabled},
+        {"tailscale_host", value.tailscale_host ? Json(*value.tailscale_host) : Json(nullptr)},
+        {"lan_hosts", value.lan_hosts},
+        {"public_ipv6_hosts", value.public_ipv6_hosts}
+    };
+    (void)NetworkProfileFromJson(result);
+    return result;
+}
+
 Json ToJson(const PairResponse& value) {
     Json result = {{"ok", true}, {"token", value.token}, {"server_id", value.server_id},
                    {"server_name", value.server_name}, {"cert_sha256", value.cert_sha256},
                    {"protocol_version", "v1"}, {"license_key", value.license_key},
                    {"capabilities", CapabilitiesToJson(value.capabilities)}};
+    if (value.network_profile) result["network_profile"] = ToJson(*value.network_profile);
     (void)PairResponseFromJson(result);
     return result;
 }
@@ -200,6 +412,7 @@ Json ToJson(const ServerStatusResponse& value) {
                    {"virtual_display_active", value.virtual_display_active},
                    {"active_display_id", value.active_display_id},
                    {"capabilities", CapabilitiesToJson(value.capabilities)}};
+    if (value.network_profile) result["network_profile"] = ToJson(*value.network_profile);
     (void)ServerStatusResponseFromJson(result);
     return result;
 }
@@ -270,9 +483,21 @@ PairRequest PairRequestFromJson(const Json& value) {
     return result;
 }
 
+NetworkProfile NetworkProfileFromJson(const Json& value) {
+    KeysExactly(value, {"remote_access_enabled"}, {"tailscale_host", "lan_hosts", "public_ipv6_hosts"});
+    NetworkProfile profile;
+    profile.remote_access_enabled = Boolean(value, "remote_access_enabled");
+    profile.tailscale_host = OptionalString(value, "tailscale_host", 1, 255);
+    if (value.contains("lan_hosts")) profile.lan_hosts = UniqueStringArray(value, "lan_hosts", 1, 255);
+    if (value.contains("public_ipv6_hosts")) {
+        profile.public_ipv6_hosts = UniqueStringArray(value, "public_ipv6_hosts", 1, 255);
+    }
+    return profile;
+}
+
 PairResponse PairResponseFromJson(const Json& value) {
     KeysExactly(value, {"ok", "token", "server_id", "server_name", "cert_sha256",
-                        "protocol_version", "capabilities"}, {"license_key"});
+                        "protocol_version", "capabilities"}, {"license_key", "network_profile"});
     if (!Boolean(value, "ok") || String(value, "protocol_version") != "v1") BadMessage("invalid pair response");
     PairResponse result;
     result.token = String(value, "token", 43, 128);
@@ -281,13 +506,16 @@ PairResponse PairResponseFromJson(const Json& value) {
     result.cert_sha256 = Digest(value, "cert_sha256");
     result.license_key = OptionalLicense(value);
     result.capabilities = CapabilitiesFromJson(value.at("capabilities"));
+    if (value.contains("network_profile") && !value.at("network_profile").is_null()) {
+        result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
+    }
     return result;
 }
 
 ServerStatusResponse ServerStatusResponseFromJson(const Json& value) {
     KeysExactly(value, {"ok", "server_id", "server_name", "server_version", "protocol_version",
                         "license_tier", "virtual_display_active", "capabilities"},
-                {"license_key", "active_display_id"});
+                {"license_key", "active_display_id", "network_profile"});
     if (!Boolean(value, "ok") || String(value, "protocol_version") != "v1") BadMessage("invalid status response");
     ServerStatusResponse result;
     result.server_id = UuidField(value, "server_id");
@@ -301,6 +529,9 @@ ServerStatusResponse ServerStatusResponseFromJson(const Json& value) {
         result.active_display_id = static_cast<std::uint32_t>(Unsigned(value, "active_display_id", 1, UINT32_MAX));
     }
     result.capabilities = CapabilitiesFromJson(value.at("capabilities"));
+    if (value.contains("network_profile") && !value.at("network_profile").is_null()) {
+        result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
+    }
     return result;
 }
 
@@ -388,6 +619,213 @@ ErrorResponse ErrorResponseFromJson(const Json& value) {
     KeysExactly(value, {"ok", "error"});
     if (Boolean(value, "ok")) BadMessage("error response ok must be false");
     return {ErrorDetailFromJson(value.at("error"))};
+}
+
+Json ToJson(const RemoteControlRequest& value) {
+    Json result = {
+        {"type", "remote_control_request"},
+        {"request_id", value.request_id},
+        {"action", value.action},
+        {"timestamp", value.timestamp}
+    };
+    if (value.action == "update") {
+        if (!value.changes || value.changes->Empty()) BadMessage("update request requires changes");
+        Json changes = Json::object();
+        if (value.changes->keymap_mode) changes["keymap_mode"] = *value.changes->keymap_mode;
+        if (value.changes->keymap_paused) changes["keymap_paused"] = *value.changes->keymap_paused;
+        if (value.changes->cursor_guard_enabled) changes["cursor_guard_enabled"] = *value.changes->cursor_guard_enabled;
+        if (value.changes->terminal_bypass_enabled) {
+            changes["terminal_bypass_enabled"] = *value.changes->terminal_bypass_enabled;
+        }
+        if (value.changes->prevent_sleep_enabled) changes["prevent_sleep_enabled"] = *value.changes->prevent_sleep_enabled;
+        if (value.changes->display_scale_mode) changes["display_scale_mode"] = *value.changes->display_scale_mode;
+        if (value.changes->clipboard_sync_enabled) changes["clipboard_sync_enabled"] = *value.changes->clipboard_sync_enabled;
+        result["changes"] = std::move(changes);
+    }
+    (void)RemoteControlRequestFromJson(result);
+    return result;
+}
+
+RemoteControlRequest RemoteControlRequestFromJson(const Json& value) {
+    const auto type = String(value, "type", 1, 64);
+    if (type != "remote_control_request") BadMessage("invalid remote_control_request type");
+    const auto action = String(value, "action", 1, 16);
+    RemoteControlRequest result;
+    result.request_id = UuidField(value, "request_id");
+    result.action = action;
+    result.timestamp = Timestamp(value);
+    if (action == "get_state") {
+        KeysExactly(value, {"type", "request_id", "action", "timestamp"});
+    } else if (action == "update") {
+        KeysExactly(value, {"type", "request_id", "action", "changes", "timestamp"});
+        const auto& c = value.at("changes");
+        KeysExactly(c, {}, {"keymap_mode", "keymap_paused", "cursor_guard_enabled",
+                            "terminal_bypass_enabled", "prevent_sleep_enabled",
+                            "display_scale_mode", "clipboard_sync_enabled"});
+        RemoteControlChanges changes;
+        if (c.contains("keymap_mode")) {
+            changes.keymap_mode = String(c, "keymap_mode", 1, 32);
+            ValidateKeymapMode(*changes.keymap_mode);
+        }
+        if (c.contains("keymap_paused")) changes.keymap_paused = Boolean(c, "keymap_paused");
+        if (c.contains("cursor_guard_enabled")) changes.cursor_guard_enabled = Boolean(c, "cursor_guard_enabled");
+        if (c.contains("terminal_bypass_enabled")) {
+            changes.terminal_bypass_enabled = Boolean(c, "terminal_bypass_enabled");
+        }
+        if (c.contains("prevent_sleep_enabled")) changes.prevent_sleep_enabled = Boolean(c, "prevent_sleep_enabled");
+        if (c.contains("display_scale_mode")) {
+            changes.display_scale_mode = String(c, "display_scale_mode", 1, 32);
+            ValidateScaleMode(*changes.display_scale_mode);
+        }
+        if (c.contains("clipboard_sync_enabled")) {
+            changes.clipboard_sync_enabled = Boolean(c, "clipboard_sync_enabled");
+        }
+        if (changes.Empty()) BadMessage("remote control changes must not be empty");
+        result.changes = std::move(changes);
+    } else {
+        BadMessage("invalid remote control action");
+    }
+    return result;
+}
+
+Json ToJson(const RemoteStateSync& value) {
+    Json result = {
+        {"type", "remote_state_sync"},
+        {"request_id", value.request_id ? Json(*value.request_id) : Json(nullptr)},
+        {"status", value.status},
+        {"reason", value.reason},
+        {"timestamp", value.timestamp},
+        {"state", RemoteHostStateToJson(value.state)},
+        {"rejected_fields", value.rejected_fields},
+        {"error", value.error ? ToJson(*value.error) : Json(nullptr)}
+    };
+    (void)RemoteStateSyncFromJson(result);
+    return result;
+}
+
+RemoteStateSync RemoteStateSyncFromJson(const Json& value) {
+    KeysExactly(value, {"type", "status", "reason", "timestamp", "state"},
+                {"request_id", "rejected_fields", "error"});
+    if (String(value, "type", 1, 64) != "remote_state_sync") BadMessage("invalid remote_state_sync type");
+    RemoteStateSync result;
+    if (value.contains("request_id") && !value.at("request_id").is_null()) {
+        result.request_id = UuidField(value, "request_id");
+    }
+    result.status = String(value, "status", 1, 16);
+    if (result.status != "sync" && result.status != "applied" && result.status != "rejected") {
+        BadMessage("invalid remote_state_sync status");
+    }
+    result.reason = String(value, "reason", 1, 32);
+    static const std::set<std::string_view> reasons = {
+        "initial_sync", "query", "control_request",
+        "host_changed", "session_changed", "license_changed"};
+    if (!reasons.contains(result.reason)) BadMessage("invalid remote_state_sync reason");
+    result.timestamp = Timestamp(value);
+    result.state = RemoteHostStateFromJson(value.at("state"));
+    if (value.contains("rejected_fields")) {
+        result.rejected_fields = UniqueStringArray(value, "rejected_fields", 1, 64);
+        for (const auto& f : result.rejected_fields) ValidateRemoteControlField(f);
+    }
+    if (value.contains("error") && !value.at("error").is_null()) {
+        result.error = ErrorDetailFromJson(value.at("error"));
+    }
+    if (result.status == "rejected") {
+        if (!result.request_id || result.rejected_fields.empty() || !result.error) {
+            BadMessage("rejected remote_state_sync missing required rejection fields");
+        }
+    } else if (result.status == "applied") {
+        if (!result.request_id || result.error.has_value()) {
+            BadMessage("applied remote_state_sync requires request_id and null error");
+        }
+    }
+    return result;
+}
+
+Json ToJson(const FileOffer& value) {
+    Json result = {
+        {"type", "file_offer"},
+        {"transfer_id", value.transfer_id},
+        {"file_name", value.file_name},
+        {"size_bytes", value.size_bytes},
+        {"sha256", value.sha256},
+        {"mime", value.mime ? Json(*value.mime) : Json(nullptr)},
+        {"download_url", value.download_url},
+        {"expires_at", value.expires_at},
+        {"timestamp", value.timestamp},
+        {"auto_accept_hint", value.auto_accept_hint}
+    };
+    if (value.origin_device_id) result["origin_device_id"] = *value.origin_device_id;
+    (void)FileOfferFromJson(result);
+    return result;
+}
+
+FileOffer FileOfferFromJson(const Json& value) {
+    KeysExactly(value,
+                {"type", "transfer_id", "file_name", "size_bytes", "sha256",
+                 "download_url", "expires_at", "timestamp"},
+                {"mime", "origin_device_id", "auto_accept_hint"});
+    if (String(value, "type", 1, 32) != "file_offer") BadMessage("invalid file_offer type");
+    FileOffer offer;
+    offer.transfer_id = UuidField(value, "transfer_id");
+    offer.file_name = String(value, "file_name", 1, 255);
+    offer.size_bytes = Unsigned(value, "size_bytes", 0, kMaxFileTransferBytes);
+    offer.sha256 = Digest(value);
+    offer.mime = OptionalString(value, "mime", 1, 128);
+    offer.download_url = String(value, "download_url", 59, 64);
+    ValidateDownloadUrl(offer.download_url, offer.transfer_id);
+    offer.expires_at = Timestamp(value, "expires_at");
+    offer.timestamp = Timestamp(value);
+    if (value.contains("origin_device_id")) offer.origin_device_id = UuidField(value, "origin_device_id");
+    if (value.contains("auto_accept_hint")) offer.auto_accept_hint = Boolean(value, "auto_accept_hint");
+    return offer;
+}
+
+Json ToJson(const FileTransferAck& value) {
+    Json result = {
+        {"type", "file_transfer_ack"},
+        {"transfer_id", value.transfer_id},
+        {"status", value.status},
+        {"timestamp", value.timestamp},
+        {"error", value.error ? ToJson(*value.error) : Json(nullptr)}
+    };
+    if (value.transferred_bytes) result["transferred_bytes"] = *value.transferred_bytes;
+    if (value.total_bytes) result["total_bytes"] = *value.total_bytes;
+    if (value.saved_name) result["saved_name"] = *value.saved_name;
+    (void)FileTransferAckFromJson(result);
+    return result;
+}
+
+FileTransferAck FileTransferAckFromJson(const Json& value) {
+    KeysExactly(value, {"type", "transfer_id", "status", "timestamp"},
+                {"transferred_bytes", "total_bytes", "saved_name", "error"});
+    if (String(value, "type", 1, 32) != "file_transfer_ack") BadMessage("invalid file_transfer_ack type");
+    FileTransferAck ack;
+    ack.transfer_id = UuidField(value, "transfer_id");
+    ack.status = String(value, "status", 1, 16);
+    static const std::set<std::string_view> statuses = {
+        "accepted", "downloading", "completed", "rejected", "failed", "cancelled"};
+    if (!statuses.contains(ack.status)) BadMessage("invalid file_transfer_ack status");
+    ack.timestamp = Timestamp(value);
+    if (value.contains("transferred_bytes")) {
+        ack.transferred_bytes = Unsigned(value, "transferred_bytes", 0, kMaxFileTransferBytes);
+    }
+    if (value.contains("total_bytes")) {
+        ack.total_bytes = Unsigned(value, "total_bytes", 0, kMaxFileTransferBytes);
+    }
+    ack.saved_name = OptionalString(value, "saved_name", 1, 255);
+    if (value.contains("error") && !value.at("error").is_null()) {
+        ack.error = ErrorDetailFromJson(value.at("error"));
+    }
+    if ((ack.status == "rejected" || ack.status == "failed") && !ack.error) {
+        BadMessage("rejected/failed file_transfer_ack requires error");
+    }
+    if (ack.status == "downloading" && (!ack.transferred_bytes || !ack.total_bytes)) {
+        BadMessage("downloading file_transfer_ack requires transferred_bytes and total_bytes");
+    }
+    if (ack.status == "completed" && (!ack.saved_name || ack.error.has_value())) {
+        BadMessage("completed file_transfer_ack requires saved_name and null error");
+    }
+    return ack;
 }
 
 }  // namespace sundeck::sync

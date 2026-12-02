@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -59,6 +60,9 @@ public:
     void SendLocalText(std::string text, std::string sha256);
     void SendLocalImage(std::vector<std::byte> png, std::string sha256);
     void EnqueueFiles(std::vector<std::filesystem::path> files);
+    void RequestRemoteState();
+    void SendRemoteControlUpdate(RemoteControlChanges changes);
+    void CancelFileDownload(const std::string& transferId);
 
 private:
     class WebSocketSession;
@@ -77,8 +81,18 @@ private:
     void HandleWsMessage(const nlohmann::json& message);
     void SendAck(const std::string& id, const std::string& status,
                  std::optional<ErrorDetail> error = std::nullopt);
+    void SendFileTransferAck(const std::string& transferId,
+                             const std::string& status,
+                             std::optional<std::uint64_t> transferredBytes = std::nullopt,
+                             std::optional<std::uint64_t> totalBytes = std::nullopt,
+                             std::optional<std::string> savedName = std::nullopt,
+                             std::optional<ErrorDetail> error = std::nullopt);
+    void HandleFileOffer(const FileOffer& offer);
     void EnqueueJob(std::function<void()> job);
+    void EnqueueDownloadJob(std::function<void()> job);
     void UploadLoop();
+    void DownloadLoop();
+    [[nodiscard]] license::LicenseEntitlements CurrentEntitlements();
     void ApplyLicenseKey(const std::string& rawKey, const std::string& source,
                          bool persist, bool emitFeedback);
     void EmitLicenseState();
@@ -104,6 +118,15 @@ private:
     std::deque<std::function<void()>> jobs_;
     bool jobsStopped_ = false;
     std::thread uploadThread_;
+
+    std::mutex downloadJobsMutex_;
+    std::condition_variable downloadJobsReady_;
+    std::deque<std::function<void()>> downloadJobs_;
+    bool downloadJobsStopped_ = false;
+    std::thread downloadThread_;
+
+    std::mutex activeDownloadsMutex_;
+    std::map<std::string, std::shared_ptr<std::atomic<bool>>> activeDownloads_;
 };
 
 }  // namespace sundeck::sync

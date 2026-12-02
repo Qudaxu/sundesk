@@ -1,10 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -12,21 +12,13 @@
 #include <boost/asio/io_context.hpp>
 
 #include "sync/CredentialStore.hpp"
+#include "sync/FileDownloadReceiver.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
+#include "sync/SyncError.hpp"
 #include "sync/TlsContext.hpp"
 
 namespace sundeck::sync {
-
-class SyncError : public std::runtime_error {
-public:
-    SyncError(std::string code, std::string message, unsigned int status = 0,
-              bool retryable = false);
-
-    std::string code;
-    unsigned int status;
-    bool retryable;
-};
 
 struct HttpResponse {
     unsigned int status = 0;
@@ -54,6 +46,13 @@ public:
     [[nodiscard]] FileUploadResponse UploadFile(const SyncCredentials& credentials,
                                                 const std::filesystem::path& file,
                                                 const Progress& progress = {});
+    [[nodiscard]] FileDownloadCommitResult DownloadFile(
+        const SyncCredentials& credentials,
+        const FileOffer& offer,
+        const std::filesystem::path& destinationDir,
+        const Progress& progress = {},
+        const std::atomic<bool>* cancelFlag = nullptr,
+        const DiskFreeSpaceProbe& diskProbe = {});
 
 private:
     HttpResponse Perform(const PairingTarget& target, TlsContext& tls,

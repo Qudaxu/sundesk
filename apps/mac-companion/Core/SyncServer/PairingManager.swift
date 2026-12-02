@@ -223,7 +223,7 @@ public final class PairingManager: @unchecked Sendable {
                     "max_controllers": .int(maxControllers)
                 ])
                 return .failure(IPCErrorResponse(
-                    code: .ipcPermissionDenied,
+                    code: .licenseProRequired,
                     message: "Controller limit (\(maxControllers)) reached under current license tier. Revoke an existing device or upgrade to Pro.",
                     retryable: false
                 ))
@@ -272,7 +272,8 @@ public final class PairingManager: @unchecked Sendable {
             serverName: serverName,
             certSHA256: certSHA256,
             licenseKey: licenseInfo.licenseKey ?? licenseKeyProvider?(),
-            capabilities: licenseInfo.capabilities
+            capabilities: licenseInfo.capabilities,
+            networkProfile: NetworkAddressDiscovery.buildNetworkProfile()
         ))
     }
 

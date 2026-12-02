@@ -1,0 +1,51 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "ui/FloatingDockLayout.hpp"
+
+using namespace sundeck::win;
+
+TEST_CASE("ClampDockTopOffset enforces [44px, 60% height] safe zone") {
+    REQUIRE(ClampDockTopOffset(0, 1080) == 44);
+    REQUIRE(ClampDockTopOffset(43, 1080) == 44);
+    REQUIRE(ClampDockTopOffset(44, 1080) == 44);
+    REQUIRE(ClampDockTopOffset(220, 1080) == 220);
+    REQUIRE(ClampDockTopOffset(900, 1080) == 648);
+}
+
+TEST_CASE("ComputeDockWindowRect positions collapsed, expanded, and panel modes across DPIs and monitors") {
+    const DockMonitorMetrics hd100{0, 0, 1920, 1080, 96};
+
+    const auto hidden = ComputeDockWindowRect(DockMode::Hidden, 44, 10, 52, hd100);
+    REQUIRE(hidden.width == 0);
+    REQUIRE(hidden.height == 0);
+
+    const auto collapsed = ComputeDockWindowRect(DockMode::Collapsed, 44, 10, 52, hd100);
+    REQUIRE(collapsed.width == 10);
+    REQUIRE(collapsed.height == 52);
+    REQUIRE(collapsed.x == 1910);
+    REQUIRE(collapsed.y == 44);
+
+    const auto expanded = ComputeDockWindowRect(DockMode::ExpandedBar, 44, 328, 40, hd100);
+    REQUIRE(expanded.width == 328);
+    REQUIRE(expanded.height == 40);
+    REQUIRE(expanded.x == 1920 - 12 - 328);
+    REQUIRE(expanded.y == 44);
+
+    const DockMonitorMetrics uhd150{1920, 0, 1920 + 3840, 2160, 144};
+    const auto scaledPanel = ComputeDockWindowRect(DockMode::PanelOpen, 120, 328, 300, uhd150);
+    REQUIRE(scaledPanel.width == 492);
+    REQUIRE(scaledPanel.height == 450);
+    REQUIRE(scaledPanel.x == (1920 + 3840) - 18 - 492);
+    REQUIRE(scaledPanel.y == 180);
+
+    const DockMonitorMetrics scale200{0, 0, 3840, 2160, 192};
+    const auto toast200 = ComputeDockWindowRect(DockMode::ToastNotify, 44, 288, 58, scale200);
+    REQUIRE(toast200.width == 576);
+    REQUIRE(toast200.height == 116);
+    REQUIRE(toast200.x == 3840 - 24 - 576);
+    REQUIRE(toast200.y == 88);
+
+    // Tall panel near max topOffset gets clamped upward so it never overflows monitor bottom.
+    const auto bottomClamped = ComputeDockWindowRect(DockMode::PanelOpen, 648, 328, 420, hd100);
+    REQUIRE(bottomClamped.y + bottomClamped.height <= hd100.bottom);
+}

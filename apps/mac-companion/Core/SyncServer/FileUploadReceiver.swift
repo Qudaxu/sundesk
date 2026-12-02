@@ -19,7 +19,11 @@ public enum FileUploadSanitizer {
             ))
         }
 
-        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sanitizePlainFilename(decoded)
+    }
+
+    public static func sanitizePlainFilename(_ rawName: String) -> Result<String, IPCErrorResponse> {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed != ".",
               trimmed != "..",
@@ -28,7 +32,7 @@ public enum FileUploadSanitizer {
               !trimmed.contains("..") else {
             return .failure(IPCErrorResponse(
                 code: .fileInvalidFilename,
-                message: "X-File-Name contains disallowed path traversal or separator characters."
+                message: "Filename contains disallowed path traversal or separator characters."
             ))
         }
 
@@ -36,7 +40,7 @@ public enum FileUploadSanitizer {
             if scalar.value == 0 || scalar.value < 0x20 || scalar.value == 0x7F {
                 return .failure(IPCErrorResponse(
                     code: .fileInvalidFilename,
-                    message: "X-File-Name contains disallowed control characters."
+                    message: "Filename contains disallowed control characters."
                 ))
             }
         }
@@ -44,7 +48,7 @@ public enum FileUploadSanitizer {
         guard trimmed.utf8.count <= 255 else {
             return .failure(IPCErrorResponse(
                 code: .fileInvalidFilename,
-                message: "X-File-Name exceeds 255 UTF-8 bytes."
+                message: "Filename exceeds 255 UTF-8 bytes."
             ))
         }
 

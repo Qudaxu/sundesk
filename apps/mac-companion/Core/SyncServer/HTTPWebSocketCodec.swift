@@ -176,8 +176,10 @@ public enum HTTPResponseBuilder {
         case 201: return "Created"
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
+        case 409: return "Conflict"
         case 410: return "Gone"
         case 413: return "Payload Too Large"
         case 415: return "Unsupported Media Type"
@@ -218,6 +220,23 @@ public enum HTTPResponseBuilder {
         var out = Data(header.utf8)
         out.append(body)
         return out
+    }
+
+    public static func streamHeaders(
+        statusCode: Int = 200,
+        contentType: String,
+        contentLength: UInt64,
+        extraHeaders: [String: String] = [:]
+    ) -> Data {
+        var header = "HTTP/1.1 \(statusCode) \(statusText(for: statusCode))\r\n"
+        header += "Content-Type: \(contentType)\r\n"
+        header += "Content-Length: \(contentLength)\r\n"
+        header += "Connection: close\r\n"
+        for (k, v) in extraHeaders.sorted(by: { $0.key < $1.key }) {
+            header += "\(k): \(v)\r\n"
+        }
+        header += "\r\n"
+        return Data(header.utf8)
     }
 
     public static func websocketUpgrade(acceptKey: String) -> Data {

@@ -12,7 +12,8 @@ namespace sundeck::win {
 struct TrayMenuData {
     bool connected = false;
     bool clipboardPaused = false;
-    bool dropPillVisible = false;
+    bool dockEnabled = true;
+    bool moonlightRunning = false;
 };
 
 class TrayController {

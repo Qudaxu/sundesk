@@ -144,4 +144,19 @@ public enum NetworkAddressDiscovery {
         }
         return "sundeck://pair?host=\(formattedHost)&port=\(port)&pin=\(pin)&fp=\(certSHA256.lowercased())"
     }
+
+    public static func buildNetworkProfile(
+        from candidates: [CandidateNetworkAddress] = discoverCandidates()
+    ) -> NetworkProfile {
+        let tailscale = candidates.first(where: { $0.kind == .tailscaleIPv4 || $0.kind == .tailscaleIPv6 })?.address
+        let lanHosts = candidates.filter { $0.kind == .lanIPv4 }.map(\.address)
+        let publicIPv6 = candidates.filter { $0.kind == .publicIPv6 }.map(\.address)
+        let remoteEnabled = (tailscale != nil) || !publicIPv6.isEmpty
+        return NetworkProfile(
+            remoteAccessEnabled: remoteEnabled,
+            tailscaleHost: tailscale,
+            lanHosts: lanHosts,
+            publicIPv6Hosts: publicIPv6
+        )
+    }
 }

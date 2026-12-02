@@ -16,12 +16,180 @@ public struct SyncDisplayStatusProvider: Sendable {
     }
 }
 
+public struct RemoteControlApplyFailure: Error, Sendable {
+    public let rejectedFields: [RemoteControlField]
+    public let error: IPCErrorDetail
+
+    public init(rejectedFields: [RemoteControlField], error: IPCErrorDetail) {
+        self.rejectedFields = rejectedFields
+        self.error = error
+    }
+}
+
+public struct SyncRemoteControlBridge: Sendable {
+    public let currentState: @Sendable (_ clipboardSyncEnabled: Bool, _ licenseInfo: SyncLicenseInfo) -> RemoteHostState
+    public let applyChanges: @Sendable (
+        _ changes: RemoteControlChanges,
+        _ currentClipboardSyncEnabled: Bool,
+        _ licenseInfo: SyncLicenseInfo,
+        _ setClipboardSyncEnabled: @escaping @Sendable (Bool) -> Void
+    ) -> Result<Void, RemoteControlApplyFailure>
+
+    public init(
+        currentState: @escaping @Sendable (_ clipboardSyncEnabled: Bool, _ licenseInfo: SyncLicenseInfo) -> RemoteHostState,
+        applyChanges: @escaping @Sendable (
+            _ changes: RemoteControlChanges,
+            _ currentClipboardSyncEnabled: Bool,
+            _ licenseInfo: SyncLicenseInfo,
+            _ setClipboardSyncEnabled: @escaping @Sendable (Bool) -> Void
+        ) -> Result<Void, RemoteControlApplyFailure>
+    ) {
+        self.currentState = currentState
+        self.applyChanges = applyChanges
+    }
+
+    public static func live(
+        displayManager: VirtualDisplayManager,
+        inputInterceptor: MacInputInterceptor,
+        powerManager: PowerAssertionManager
+    ) -> SyncRemoteControlBridge {
+        SyncRemoteControlBridge(
+            currentState: { clipboardSyncEnabled, licenseInfo in
+                let disp = displayManager.currentState()
+                let input = inputInterceptor.currentSnapshot()
+                let power = powerManager.currentSnapshot()
+                let displaySummary = VirtualDisplaySummary(
+                    active: disp.activeDisplayId != nil,
+                    isStandby: disp.isStandby,
+                    displayId: disp.activeDisplayId,
+                    logicalWidth: disp.logicalWidth,
+                    logicalHeight: disp.logicalHeight,
+                    physicalWidth: disp.physicalWidth,
+                    physicalHeight: disp.physicalHeight,
+                    hidpi: disp.hiDPI,
+                    refreshRate: disp.refreshRate,
+                    availableScaleModes: disp.availableScaleModes,
+                    appName: disp.appName
+                )
+                return RemoteHostState(
+                    keymapMode: input.activeMode,
+                    keymapPaused: input.isPaused,
+                    cursorGuardEnabled: input.cursorGuardEnabled,
+                    terminalBypassEnabled: input.terminalBypassEnabled,
+                    inputEngineReady: input.tapRunning,
+                    accessibilityGranted: input.accessibilityTrusted,
+                    preventSleepEnabled: power.idleKeepAwakeEnabled,
+                    sessionPowerAssertionActive: power.sessionAssertionActive,
+                    clipboardSyncEnabled: clipboardSyncEnabled,
+                    displayScaleMode: disp.scaleMode,
+                    virtualDisplay: displaySummary,
+                    licenseTier: licenseInfo.tier,
+                    strictGateEnforced: licenseInfo.strictGateEnforced,
+                    capabilities: licenseInfo.capabilities
+                )
+            },
+            applyChanges: { changes, _, licenseInfo, setClipboardSyncEnabled in
+                var rejected: [RemoteControlField] = []
+                var firstError: IPCErrorDetail?
+
+                if let requestedMode = changes.keymapMode,
+                   requestedMode == .uuOffice && !licenseInfo.capabilities.uuOfficeKeymap {
+                    rejected.append(.keymapMode)
+                    firstError = firstError ?? IPCErrorDetail(
+                        code: .licenseProRequired,
+                        message: "UU Office keymap mode requires an active SunDeck Pro license when strict licensing is enforced.",
+                        retryable: false,
+                        details: [
+                            "field": .string("keymap_mode"),
+                            "requested_value": .string(requestedMode.rawValue),
+                            "required_tier": .string("pro")
+                        ]
+                    )
+                }
+
+                if let requestedScale = changes.displayScaleMode {
+                    let disp = displayManager.currentState()
+                    if disp.activeDisplayId == nil || disp.isStandby {
+                        rejected.append(.displayScaleMode)
+                        firstError = firstError ?? IPCErrorDetail(
+                            code: .controlDisplayNotActive,
+                            message: "No active streaming virtual display; dynamic scaling requires an active remote session.",
+                            retryable: true,
+                            details: [
+                                "field": .string("display_scale_mode"),
+                                "requested_value": .string(requestedScale.rawValue)
+                            ]
+                        )
+                    } else if requestedScale != .native1x && !licenseInfo.capabilities.dynamicHiDPI {
+                        rejected.append(.displayScaleMode)
+                        firstError = firstError ?? IPCErrorDetail(
+                            code: .licenseProRequired,
+                            message: "Dynamic HiDPI scaling requires an active SunDeck Pro license when strict licensing is enforced.",
+                            retryable: false,
+                            details: [
+                                "field": .string("display_scale_mode"),
+                                "requested_value": .string(requestedScale.rawValue),
+                                "required_tier": .string("pro")
+                            ]
+                        )
+                    }
+                }
+
+                if !rejected.isEmpty, let err = firstError {
+                    return .failure(RemoteControlApplyFailure(rejectedFields: rejected, error: err))
+                }
+
+                // Apply fallible display scale change before mutating other subsystems (All-or-Nothing).
+                if let requestedScale = changes.displayScaleMode {
+                    if case .failure(let errResp) = displayManager.applyScaleMode(requestedScale) {
+                        return .failure(RemoteControlApplyFailure(
+                            rejectedFields: [.displayScaleMode],
+                            error: errResp.error
+                        ))
+                    }
+                }
+
+                if let mode = changes.keymapMode {
+                    inputInterceptor.setMode(mode)
+                }
+                if let paused = changes.keymapPaused {
+                    inputInterceptor.setPaused(paused)
+                }
+                if let cursorGuard = changes.cursorGuardEnabled {
+                    inputInterceptor.setCursorGuard(cursorGuard)
+                }
+                if let terminalBypass = changes.terminalBypassEnabled {
+                    inputInterceptor.setTerminalBypass(terminalBypass)
+                }
+                if let preventSleep = changes.preventSleepEnabled {
+                    if !powerManager.setIdleKeepAwake(preventSleep) {
+                        return .failure(RemoteControlApplyFailure(
+                            rejectedFields: [.preventSleepEnabled],
+                            error: IPCErrorDetail(
+                                code: .controlApplyFailed,
+                                message: "Failed to update macOS idle sleep prevention assertion.",
+                                retryable: true
+                            )
+                        ))
+                    }
+                }
+                if let clipEnabled = changes.clipboardSyncEnabled {
+                    setClipboardSyncEnabled(clipEnabled)
+                }
+
+                return .success(())
+            }
+        )
+    }
+}
+
 public final class SyncServer: @unchecked Sendable {
     public private(set) var config: SyncServerConfig
     public let identityBundle: TLSIdentityBundle
     public let pairingManager: PairingManager
     public let blobStore: BlobStore
     public let fileReceiver: FileUploadReceiver
+    public let fileDownloadSender: FileDownloadSender
     public let clipboardMonitor: ClipboardMonitor
 
     private let configURL: URL
@@ -29,6 +197,7 @@ public final class SyncServer: @unchecked Sendable {
     private let displayStatusProvider: SyncDisplayStatusProvider
     private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
     private let legacyLicenseKeyProvider: (@Sendable () -> String?)?
+    private let remoteControlBridge: SyncRemoteControlBridge?
     private let queue = DispatchQueue(label: "com.sundeck.sync.server", qos: .userInitiated)
     private let lock = NSLock()
 
@@ -39,6 +208,8 @@ public final class SyncServer: @unchecked Sendable {
     private var connections: [UUID: SyncConnectionSession] = [:]
     private var recentFiles: [ReceivedFileRecord] = []
     private var pingTimer: DispatchSourceTimer?
+    private var lastSweepAt = Date()
+    private var lastBroadcastHostState: RemoteHostState?
 
     public var onSnapshotChange: ((SyncServerSnapshot) -> Void)?
 
@@ -49,7 +220,9 @@ public final class SyncServer: @unchecked Sendable {
         pairingStorageURL: URL = PairingManager.defaultStorageURL(),
         clipboardMonitor: ClipboardMonitor? = nil,
         blobStore: BlobStore = BlobStore(),
+        fileDownloadSender: FileDownloadSender? = nil,
         displayStatusProvider: SyncDisplayStatusProvider = SyncDisplayStatusProvider(),
+        remoteControlBridge: SyncRemoteControlBridge? = nil,
         logger: StructuredLogger? = nil,
         licenseKeyProvider: (@Sendable () -> String?)? = nil,
         licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil
@@ -60,9 +233,11 @@ public final class SyncServer: @unchecked Sendable {
         self.actualPort = resolvedConfig.listenPort
         self.logger = logger
         self.displayStatusProvider = displayStatusProvider
+        self.remoteControlBridge = remoteControlBridge
         self.legacyLicenseKeyProvider = licenseKeyProvider
         self.licenseInfoProvider = licenseInfoProvider
         self.blobStore = blobStore
+        self.fileDownloadSender = fileDownloadSender ?? FileDownloadSender(logger: logger)
 
         let tlsManager = TLSIdentityManager(storageDirectory: tlsDirectoryURL)
         self.identityBundle = try tlsManager.loadOrCreateIdentity()
@@ -139,6 +314,11 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func setClipboardSyncEnabled(_ enabled: Bool) {
+        applyClipboardSyncEnabled(enabled)
+        broadcastHostState(reason: .hostChanged)
+    }
+
+    private func applyClipboardSyncEnabled(_ enabled: Bool) {
         lock.lock()
         config.clipboardSyncEnabled = enabled
         try? SyncServerConfigStore.save(config, to: configURL)
@@ -164,6 +344,7 @@ public final class SyncServer: @unchecked Sendable {
         let pinState = pairingManager.currentPinState()
         let paired = pairingManager.pairedClients()
         let candidates = NetworkAddressDiscovery.discoverCandidates()
+        let outgoing = fileDownloadSender.currentRecords()
 
         lock.lock()
         let listening = isListening
@@ -188,6 +369,7 @@ public final class SyncServer: @unchecked Sendable {
             pairingLockedUntil: pinState.lockedUntil,
             candidateAddresses: candidates,
             recentFiles: files,
+            outgoingFiles: outgoing,
             inboxPath: inbox
         )
     }
@@ -297,8 +479,118 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
-    fileprivate func markWebSocketActivated() {
+    fileprivate func markWebSocketActivated(session: SyncConnectionSession) {
+        let state = currentHostState()
+        lock.lock()
+        lastBroadcastHostState = state
+        lock.unlock()
+        session.sendWebSocketMessage(.remoteStateSync(RemoteStateSync(
+            requestId: nil,
+            status: .sync,
+            reason: .initialSync,
+            state: state
+        )))
         emitSnapshot()
+    }
+
+    public func currentHostState() -> RemoteHostState {
+        lock.lock()
+        let clipEnabled = config.clipboardSyncEnabled
+        lock.unlock()
+        let lic = currentLicenseInfo()
+        if let remoteControlBridge {
+            return remoteControlBridge.currentState(clipEnabled, lic)
+        }
+        let dispActive = displayStatusProvider.virtualDisplayActive()
+        let dispId = displayStatusProvider.activeDisplayId()
+        return RemoteHostState(
+            clipboardSyncEnabled: clipEnabled,
+            displayScaleMode: dispActive ? .auto : .native1x,
+            virtualDisplay: VirtualDisplaySummary(
+                active: dispActive,
+                isStandby: false,
+                displayId: dispId,
+                availableScaleModes: dispActive ? (lic.capabilities.dynamicHiDPI ? [.auto, .native1x] : [.native1x]) : []
+            ),
+            licenseTier: lic.tier,
+            strictGateEnforced: lic.strictGateEnforced,
+            capabilities: lic.capabilities
+        )
+    }
+
+    public func broadcastHostState(reason: RemoteStateSyncReason) {
+        let state = currentHostState()
+        lock.lock()
+        let unchanged = (lastBroadcastHostState == state)
+        if !unchanged {
+            lastBroadcastHostState = state
+        }
+        lock.unlock()
+        if unchanged && reason == .hostChanged {
+            return
+        }
+        broadcast(.remoteStateSync(RemoteStateSync(
+            requestId: nil,
+            status: .sync,
+            reason: reason,
+            state: state
+        )), excludingClientId: nil)
+    }
+
+    public func offerFileToConnectedClients(
+        fileURL: URL,
+        completion: (@Sendable (Result<FileOffer, IPCErrorResponse>) -> Void)? = nil
+    ) {
+        let lic = currentLicenseInfo()
+        guard lic.capabilities.fileDownload else {
+            let err = IPCErrorResponse(
+                code: .licenseProRequired,
+                message: "Mac → Windows 文件发送在严格授权模式下需要 SunDeck Pro。"
+            )
+            completion?(.failure(err))
+            return
+        }
+
+        lock.lock()
+        let hasActiveWS = connections.values.contains { $0.isWebSocketActive }
+        lock.unlock()
+        guard hasActiveWS else {
+            let err = IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "当前没有已连接的 Windows 客户端。"
+            )
+            completion?(.failure(err))
+            return
+        }
+
+        let sender = self.fileDownloadSender
+        let serverId = self.config.serverId
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let res = sender.prepareOffer(fileURL: fileURL, originDeviceId: serverId)
+            guard let self else {
+                completion?(res)
+                return
+            }
+            switch res {
+            case .success(let offer):
+                self.broadcast(.fileOffer(offer), excludingClientId: nil)
+                self.emitSnapshot()
+                completion?(.success(offer))
+            case .failure(let err):
+                self.emitSnapshot()
+                completion?(.failure(err))
+            }
+        }
+    }
+
+    public func cancelOutgoingTransfer(transferId: String) {
+        if fileDownloadSender.cancel(transferId: transferId) {
+            broadcast(.fileTransferAck(FileTransferAck(
+                transferId: transferId,
+                status: .cancelled
+            )), excludingClientId: nil)
+            emitSnapshot()
+        }
     }
 
     private func disconnectClient(clientId: String, reason: String) {
@@ -377,7 +669,7 @@ public final class SyncServer: @unchecked Sendable {
                     id: imgMsg.id,
                     status: .rejected,
                     error: IPCErrorDetail(
-                        code: .ipcPermissionDenied,
+                        code: .licenseProRequired,
                         message: "Image clipboard sync requires an active SunDeck Pro license when strict licensing is enforced.",
                         retryable: false
                     )
@@ -410,11 +702,99 @@ public final class SyncServer: @unchecked Sendable {
                 )))
             }
 
+        case .remoteControlRequest(let req):
+            handleRemoteControlRequest(req, from: session)
+
+        case .fileTransferAck(let ack):
+            fileDownloadSender.handleClientAck(ack)
+            emitSnapshot()
+
         case .ping(let ping):
             session.sendWebSocketMessage(.pong(WsPongFrame(timestamp: ping.timestamp)))
 
-        case .pong, .ack, .error:
+        case .pong, .ack, .error, .remoteStateSync, .fileOffer:
             break
+        }
+    }
+
+    private func handleRemoteControlRequest(_ req: RemoteControlRequest, from session: SyncConnectionSession) {
+        switch req.action {
+        case .getState:
+            let state = currentHostState()
+            session.sendWebSocketMessage(.remoteStateSync(RemoteStateSync(
+                requestId: req.requestId,
+                status: .sync,
+                reason: .query,
+                state: state
+            )))
+
+        case .update:
+            guard let changes = req.changes, !changes.isEmpty else {
+                let state = currentHostState()
+                session.sendWebSocketMessage(.remoteStateSync(RemoteStateSync(
+                    requestId: req.requestId,
+                    status: .rejected,
+                    reason: .controlRequest,
+                    state: state,
+                    rejectedFields: [.keymapMode],
+                    error: IPCErrorDetail(
+                        code: .protoBadRequest,
+                        message: "Missing non-empty 'changes' payload.",
+                        retryable: false
+                    )
+                )))
+                return
+            }
+
+            let lic = currentLicenseInfo()
+            lock.lock()
+            let clipEnabled = config.clipboardSyncEnabled
+            lock.unlock()
+
+            let result: Result<Void, RemoteControlApplyFailure>
+            if let remoteControlBridge {
+                result = remoteControlBridge.applyChanges(changes, clipEnabled, lic) { [weak self] enabled in
+                    self?.applyClipboardSyncEnabled(enabled)
+                }
+            } else {
+                if let clip = changes.clipboardSyncEnabled {
+                    applyClipboardSyncEnabled(clip)
+                }
+                result = .success(())
+            }
+
+            switch result {
+            case .success:
+                let newState = currentHostState()
+                lock.lock()
+                lastBroadcastHostState = newState
+                lock.unlock()
+                session.sendWebSocketMessage(.remoteStateSync(RemoteStateSync(
+                    requestId: req.requestId,
+                    status: .applied,
+                    reason: .controlRequest,
+                    state: newState,
+                    rejectedFields: [],
+                    error: nil
+                )))
+                broadcast(.remoteStateSync(RemoteStateSync(
+                    requestId: nil,
+                    status: .sync,
+                    reason: .hostChanged,
+                    state: newState
+                )), excludingClientId: session.authenticatedClientId)
+
+            case .failure(let failure):
+                let authoritativeState = currentHostState()
+                session.sendWebSocketMessage(.remoteStateSync(RemoteStateSync(
+                    requestId: req.requestId,
+                    status: .rejected,
+                    reason: .controlRequest,
+                    state: authoritativeState,
+                    rejectedFields: failure.rejectedFields,
+                    error: failure.error
+                )))
+            }
         }
     }
 
@@ -460,7 +840,18 @@ public final class SyncServer: @unchecked Sendable {
         let now = Date()
         lock.lock()
         let wsSessions = connections.values.filter { $0.isWebSocketActive }
+        let shouldSweepFiles = now.timeIntervalSince(lastSweepAt) >= SyncProtocolConstants.fileOfferSweepIntervalSeconds
+        if shouldSweepFiles {
+            lastSweepAt = now
+        }
         lock.unlock()
+
+        if shouldSweepFiles {
+            let removed = fileDownloadSender.sweepExpired()
+            if removed > 0 {
+                emitSnapshot()
+            }
+        }
 
         for session in wsSessions {
             if now.timeIntervalSince(session.lastPongAt) > SyncProtocolConstants.wsPongTimeoutSeconds {
@@ -523,7 +914,8 @@ public final class SyncServer: @unchecked Sendable {
             licenseKey: info.licenseKey,
             virtualDisplayActive: displayStatusProvider.virtualDisplayActive(),
             activeDisplayId: displayStatusProvider.activeDisplayId(),
-            capabilities: info.capabilities
+            capabilities: info.capabilities,
+            networkProfile: NetworkAddressDiscovery.buildNetworkProfile()
         )
     }
 
@@ -541,7 +933,7 @@ public final class SyncServer: @unchecked Sendable {
         UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 
-    private func emitSnapshot() {
+    fileprivate func emitSnapshot() {
         let snapshot = currentSnapshot()
         onSnapshotChange?(snapshot)
     }
@@ -555,6 +947,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
         case readingBufferedBody(head: HTTPRequestHead, expectedLength: Int, buffer: Data)
         case readingChunkedBody(head: HTTPRequestHead, decoder: ChunkedBodyDecoder, buffer: Data)
         case streamingUpload(head: HTTPRequestHead, expectedRemaining: Int?, chunked: ChunkedBodyDecoder?, session: StreamingMultipartUploadSession)
+        case streamingDownload(transferId: String, handle: FileHandle, bytesRemaining: UInt64, completed: Bool)
         case webSocket
         case closing
         case closed
@@ -635,6 +1028,13 @@ private final class SyncConnectionSession: @unchecked Sendable {
         if case .streamingUpload(_, _, _, let uploadSession) = mode {
             uploadSession.cancel()
         }
+        if case .streamingDownload(let transferId, let handle, _, let completed) = mode {
+            try? handle.close()
+            if !completed {
+                server?.fileDownloadSender.finishDownload(transferId: transferId, succeeded: false)
+                server?.emitSnapshot()
+            }
+        }
         if case .closed = mode {
             return
         }
@@ -650,14 +1050,26 @@ private final class SyncConnectionSession: @unchecked Sendable {
             if let content, !content.isEmpty {
                 self.handleIncomingBytes(content)
             }
-            if isComplete || error != nil {
+            if error != nil {
                 self.cleanup()
                 return
+            }
+            if isComplete {
+                switch self.mode {
+                case .streamingDownload, .closing, .closed:
+                    return
+                default:
+                    self.cleanup()
+                    return
+                }
             }
             if case .closed = self.mode {
                 return
             }
             if case .closing = self.mode {
+                return
+            }
+            if case .streamingDownload = self.mode {
                 return
             }
             self.receiveNext()
@@ -705,6 +1117,9 @@ private final class SyncConnectionSession: @unchecked Sendable {
         case .streamingUpload(let head, let expectedRemaining, let chunked, let uploadSession):
             feedStreamingUpload(head: head, expectedRemaining: expectedRemaining, chunked: chunked, session: uploadSession, data: data)
 
+        case .streamingDownload:
+            break
+
         case .webSocket:
             switch wsCodec.feed(data, requireMasking: true) {
             case .failure(let err):
@@ -732,6 +1147,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
             return
         }
 
+        if head.method == "GET" && head.path.hasPrefix("/api/v1/files/download/") {
+            handleStreamingDownload(head: head, server: server)
+            return
+        }
+
         if head.method == "POST" && head.path == "/api/v1/files/upload" {
             switch server.pairingManager.authenticate(
                 authorizationHeader: head.headers["authorization"]
@@ -745,7 +1165,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
             if !server.currentLicenseInfo().capabilities.fileUpload {
                 sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
-                    code: .ipcPermissionDenied,
+                    code: .licenseProRequired,
                     message: "File upload requires an active SunDeck Pro license when strict licensing is enforced."
                 )))
                 return
@@ -921,7 +1341,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
             case .authorized:
                 if !server.currentLicenseInfo().capabilities.clipboardImage {
                     sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
-                        code: .ipcPermissionDenied,
+                        code: .licenseProRequired,
                         message: "Image clipboard sync requires an active SunDeck Pro license when strict licensing is enforced."
                     )))
                     return
@@ -992,11 +1412,115 @@ private final class SyncConnectionSession: @unchecked Sendable {
         lastPongAt = Date()
 
         sendRaw(HTTPResponseBuilder.websocketUpgrade(acceptKey: accept))
-        server.markWebSocketActivated()
+        server.markWebSocketActivated(session: self)
 
         if !trailingBytes.isEmpty {
             handleIncomingBytes(trailingBytes)
         }
+    }
+
+    private func handleStreamingDownload(head: HTTPRequestHead, server: SyncServer) {
+        let clientId: String
+        switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+        case .error(let err):
+            sendHTTPAndClose(HTTPResponseBuilder.error(err))
+            return
+        case .authorized(let client):
+            authenticatedClientId = client.id
+            clientId = client.id
+        }
+
+        if !server.currentLicenseInfo().capabilities.fileDownload {
+            sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                code: .licenseProRequired,
+                message: "File download requires an active SunDeck Pro license when strict licensing is enforced."
+            )))
+            return
+        }
+
+        let transferId = String(head.path.dropFirst("/api/v1/files/download/".count))
+        switch server.fileDownloadSender.beginDownload(transferId: transferId, clientId: clientId) {
+        case .failure(let err):
+            let statusOverride: Int? = (err.error.code == .protoBadRequest && err.error.retryable) ? 409 : nil
+            sendHTTPAndClose(HTTPResponseBuilder.error(err, statusCode: statusOverride))
+        case .success(let lease):
+            let headerData = HTTPResponseBuilder.streamHeaders(
+                statusCode: 200,
+                contentType: "application/octet-stream",
+                contentLength: lease.sizeBytes,
+                extraHeaders: lease.responseHeaders()
+            )
+            mode = .streamingDownload(
+                transferId: lease.transferId,
+                handle: lease.fileHandle,
+                bytesRemaining: lease.sizeBytes,
+                completed: false
+            )
+            connection.send(content: headerData, completion: .contentProcessed({ [weak self] err in
+                guard let self else { return }
+                if err != nil {
+                    self.cleanup()
+                    return
+                }
+                self.pumpNextDownloadChunk()
+            }))
+        }
+    }
+
+    private func pumpNextDownloadChunk() {
+        guard case .streamingDownload(let transferId, let handle, let bytesRemaining, _) = mode else {
+            return
+        }
+        if bytesRemaining == 0 {
+            try? handle.close()
+            mode = .streamingDownload(transferId: transferId, handle: handle, bytesRemaining: 0, completed: true)
+            server?.fileDownloadSender.finishDownload(transferId: transferId, succeeded: true)
+            server?.emitSnapshot()
+            mode = .closing
+            connection.send(
+                content: Data(),
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed({ [weak self] _ in
+                    self?.queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                        self?.cleanup()
+                    }
+                })
+            )
+            return
+        }
+
+        let chunkSize = Int(min(UInt64(SyncProtocolConstants.fileDownloadChunkBytes), bytesRemaining))
+        let chunkData: Data
+        do {
+            chunkData = try handle.read(upToCount: chunkSize) ?? Data()
+        } catch {
+            cleanup()
+            return
+        }
+
+        if chunkData.isEmpty {
+            // Unexpected EOF before declared Content-Length
+            cleanup()
+            return
+        }
+
+        let nextRemaining = bytesRemaining - UInt64(chunkData.count)
+        mode = .streamingDownload(
+            transferId: transferId,
+            handle: handle,
+            bytesRemaining: nextRemaining,
+            completed: false
+        )
+
+        connection.send(content: chunkData, completion: .contentProcessed({ [weak self] err in
+            guard let self else { return }
+            if err != nil {
+                self.cleanup()
+                return
+            }
+            self.pumpNextDownloadChunk()
+        }))
     }
 
     private func handleWebSocketFrame(_ frame: WebSocketFrame) {

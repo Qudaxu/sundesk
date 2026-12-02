@@ -108,6 +108,7 @@ LicenseEntitlements LicenseEntitlements::Compute(
     result.uu_office_keymap = unlocked;
     result.clipboard_image = unlocked;
     result.file_upload = unlocked;
+    result.file_download = unlocked;
     if (result.effective_tier == "pro" && verification.payload.has_value()) {
         result.max_controllers = verification.payload->max_controllers;
     } else {

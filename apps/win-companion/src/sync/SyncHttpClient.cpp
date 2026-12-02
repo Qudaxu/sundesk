@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <fstream>
+#include <regex>
 
 #include <boost/asio/connect.hpp>
 #include <boost/beast/core.hpp>
@@ -52,11 +53,6 @@ void CheckJsonStatus(const HttpResponse& response) {
 }
 
 }  // namespace
-
-SyncError::SyncError(std::string errorCode, std::string message, unsigned int httpStatus,
-                     bool canRetry)
-    : std::runtime_error(std::move(message)), code(std::move(errorCode)),
-      status(httpStatus), retryable(canRetry) {}
 
 SyncHttpClient::SyncHttpClient() = default;
 
@@ -283,6 +279,125 @@ FileUploadResponse SyncHttpClient::UploadFile(const SyncCredentials& credentials
         if (tls.fingerprintMismatch()) {
             throw SyncError(std::string(kFingerprintMismatchError),
                             "Server certificate fingerprint changed during upload.");
+        }
+        ThrowTransport(error.what());
+    }
+}
+
+FileDownloadCommitResult SyncHttpClient::DownloadFile(
+    const SyncCredentials& credentials,
+    const FileOffer& offer,
+    const std::filesystem::path& destinationDir,
+    const Progress& progress,
+    const std::atomic<bool>* cancelFlag,
+    const DiskFreeSpaceProbe& diskProbe) {
+    static const std::regex kDownloadPathRegex(
+        "^/api/v1/files/download/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+    if (!std::regex_match(offer.download_url, kDownloadPathRegex)) {
+        throw SyncError("PROTO_BAD_REQUEST", "Invalid or unsafe download_url in file_offer.");
+    }
+    if (offer.size_bytes > kMaxFileBytes) {
+        throw SyncError("FILE_TOO_LARGE", "Offered file exceeds the 4 GiB protocol limit.");
+    }
+
+    const auto sanitizedName = SanitizeWindowsFilename(offer.file_name);
+    EnsureSufficientDiskSpace(destinationDir, offer.size_bytes, diskProbe);
+
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    try {
+        io_.restart();
+        tcp::resolver resolver(io_);
+        const auto endpoints = resolver.resolve(credentials.host, credentials.Target().PortString());
+        sslStream stream(io_, tls.nativeContext());
+        tls.Configure(stream, credentials.host);
+        asio::connect(stream.next_layer(), endpoints);
+        stream.handshake(asio::ssl::stream_base::client);
+
+        http::request<http::empty_body> request{http::verb::get, offer.download_url, 11};
+        request.set(http::field::host, credentials.Target().HostHeader());
+        request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
+        request.set(http::field::authorization, "Bearer " + credentials.token);
+        request.set(http::field::connection, "close");
+        http::write(stream, request);
+
+        beast::flat_buffer readBuffer;
+        http::response_parser<http::buffer_body> headerParser;
+        headerParser.body_limit(kMaxFileBytes + 65536);
+        http::read_header(stream, readBuffer, headerParser);
+
+        const unsigned int status = headerParser.get().result_int();
+        if (status >= 300 && status < 400) {
+            throw SyncError("PROTO_BAD_REQUEST", "HTTP redirects are forbidden on file downloads.", status, false);
+        }
+        if (status < 200 || status >= 300) {
+            std::string errorBody;
+            std::array<char, 8192> errBuf{};
+            while (!headerParser.is_done() && errorBody.size() < 65536) {
+                headerParser.get().body().data = errBuf.data();
+                headerParser.get().body().size = errBuf.size();
+                boost::system::error_code readErr;
+                http::read_some(stream, readBuffer, headerParser, readErr);
+                const std::size_t got = errBuf.size() - headerParser.get().body().size;
+                if (got > 0) errorBody.append(errBuf.data(), got);
+                if (readErr && readErr != http::error::need_buffer) break;
+            }
+            HttpResponse errResp;
+            errResp.status = status;
+            errResp.body = Bytes(errorBody);
+            CheckStatus(errResp);
+            throw SyncError("PROTO_BAD_REQUEST", "Download failed with HTTP status " + std::to_string(status), status, false);
+        }
+
+        if (headerParser.content_length().has_value() && *headerParser.content_length() != offer.size_bytes) {
+            throw SyncError("FILE_HASH_MISMATCH",
+                            "Download Content-Length does not match file_offer size.", 422, true);
+        }
+
+        StreamingFileDownloadWriter writer(destinationDir, offer.transfer_id, sanitizedName);
+        if (progress) {
+            progress(0, offer.size_bytes);
+        }
+
+        std::array<std::byte, 64 * 1024> chunk{};
+        while (!headerParser.is_done()) {
+            if (cancelFlag != nullptr && cancelFlag->load()) {
+                writer.Abort();
+                throw SyncError("FILE_OFFER_CANCELLED", "File download cancelled.", 0, false);
+            }
+            headerParser.get().body().data = chunk.data();
+            headerParser.get().body().size = chunk.size();
+            boost::system::error_code readErr;
+            http::read_some(stream, readBuffer, headerParser, readErr);
+            const std::size_t received = chunk.size() - headerParser.get().body().size;
+            if (received > 0) {
+                if (writer.bytesWritten() + received > offer.size_bytes) {
+                    writer.Abort();
+                    throw SyncError("FILE_HASH_MISMATCH",
+                                    "Downloaded stream exceeded declared file_offer size.", 422, true);
+                }
+                writer.WriteChunk(std::span<const std::byte>(chunk.data(), received));
+                if (progress) {
+                    progress(writer.bytesWritten(), offer.size_bytes);
+                }
+            }
+            if (readErr && readErr != http::error::need_buffer && readErr != http::error::end_of_stream) {
+                throw boost::system::system_error(readErr);
+            }
+            if (readErr == http::error::end_of_stream && !headerParser.is_done()) {
+                throw SyncError("NETWORK_UNAVAILABLE", "Download stream ended prematurely.", 0, true);
+            }
+        }
+
+        auto committed = writer.Commit(offer.size_bytes, offer.sha256);
+        boost::system::error_code ignored;
+        stream.shutdown(ignored);
+        return committed;
+    } catch (const SyncError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (tls.fingerprintMismatch()) {
+            throw SyncError(std::string(kFingerprintMismatchError),
+                            "Server certificate fingerprint changed during download.");
         }
         ThrowTransport(error.what());
     }

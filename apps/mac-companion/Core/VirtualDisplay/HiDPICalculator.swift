@@ -164,6 +164,27 @@ public enum HiDPICalculator {
         return max(minValue, roundedEven)
     }
 
+    public static func availableScaleModes(
+        clientWidth: Int,
+        clientHeight: Int,
+        dynamicHiDPIAllowed: Bool = true
+    ) -> [ScaleMode] {
+        guard dynamicHiDPIAllowed else {
+            return [.native1x]
+        }
+        let longSide = max(clientWidth, clientHeight)
+        if longSide >= 3000 {
+            return [.auto, .hidpi3x, .hidpi2x, .hidpi1_5x, .hidpi1_25x, .native1x]
+        }
+        if longSide >= 1920 {
+            return [.auto, .hidpi2x, .hidpi1_5x, .hidpi1_25x, .native1x]
+        }
+        if longSide >= 1280 {
+            return [.auto, .hidpi1_25x, .native1x]
+        }
+        return [.auto, .native1x]
+    }
+
     private static func scaledDimensions(width: Int, height: Int, divisor: Double) -> (width: Int, height: Int) {
         (
             alignEven(Double(width) / divisor, min: minLogicalWidth),

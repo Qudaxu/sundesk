@@ -75,12 +75,14 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
     ::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
                   data.connected ? L"已连接 Mac 同步服务" : L"Mac 同步服务未连接");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
+                  kTrayCmdReturnToRemote, L"切回 Mac 远程(&R)");
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"打开主控台(&S)...");
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, L"发送文件到 Mac(&F)...");
-    ::AppendMenuW(menu, MF_STRING | (data.dropPillVisible ? MF_CHECKED : MF_UNCHECKED),
-                  kTrayCmdDropPill, L"悬浮拖放窗(&D)");
+    ::AppendMenuW(menu, MF_STRING | (data.dockEnabled ? MF_CHECKED : MF_UNCHECKED),
+                  kTrayCmdToggleDock, L"显示悬浮控制坞(&D)");
     ::AppendMenuW(menu, MF_STRING | (data.clipboardPaused ? MF_CHECKED : MF_UNCHECKED),
                   kTrayCmdClipboardPause, L"暂停双向剪贴板(&P)");
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"配对与设置(&S)...");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"退出 SunDeck(&X)");
     (void)::SetForegroundWindow(owner_);

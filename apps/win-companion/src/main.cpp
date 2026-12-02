@@ -2,9 +2,11 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,11 +15,13 @@
 #include "clipboard/ClipboardService.hpp"
 #include "hook/FocusMonitor.hpp"
 #include "hook/MoonlightDetector.hpp"
+#include "hook/MoonlightWindowController.hpp"
 #include "logging/AsyncLogger.hpp"
+#include "sync/FileDownloadReceiver.hpp"
 #include "sync/SyncClientService.hpp"
 #include "ui/AppMessages.hpp"
-#include "ui/DropPillWindow.hpp"
 #include "ui/ExplorerSelection.hpp"
+#include "ui/FloatingDockWindow.hpp"
 #include "ui/SettingsWindow.hpp"
 #include "ui/TrayController.hpp"
 
@@ -53,27 +57,36 @@ struct AppContext {
     UINT taskbarCreatedMsg = 0;
     sundeck::win::TrayController tray;
     std::unique_ptr<sundeck::win::SettingsWindow> settings;
-    std::unique_ptr<sundeck::win::DropPillWindow> dropPill;
+    std::unique_ptr<sundeck::win::FloatingDockWindow> dock;
     std::unique_ptr<sundeck::sync::SyncClientService> sync;
     sundeck::clipboard::ClipboardService clipboard;
     std::filesystem::path settingsPath;
     std::filesystem::path moonlightPath;
     HotkeySettings hotkey;
     bool moonlightFocused = false;
+    bool moonlightRunning = false;
+    bool moonlightMinimized = false;
     bool moonlightOptimized = false;
     bool clipboardPaused = false;
-    bool dropPillEnabled = false;
+    bool dockEnabled = true;
+    int dockTopOffset = sundeck::win::kDockDefaultTopOffset;
+    bool dockPinnedForDialog = false;
     bool paired = false;
     std::string syncState = "disconnected";
+    std::optional<int> rttMs;
     std::string serverName;
     std::string host;
     std::uint16_t port = 48100;
     std::string certSha256;
     std::string clientId;
+    std::string inboxPath;
     std::string lastError;
     std::string lastErrorCode;
     nlohmann::json lastClipboard = nullptr;
     nlohmann::json uploads = nlohmann::json::array();
+    nlohmann::json downloads = nlohmann::json::array();
+    nlohmann::json remoteState = nullptr;
+    nlohmann::json remoteControlFeedback = nullptr;
     nlohmann::json license = {
         {"status", "unlicensed"},
         {"tier", "free"},
@@ -87,7 +100,8 @@ struct AppContext {
             {"dynamic_hidpi", true},
             {"uu_office_keymap", true},
             {"clipboard_image", true},
-            {"file_upload", true}
+            {"file_upload", true},
+            {"file_download", true}
         }}
     };
     nlohmann::json licenseFeedback = nullptr;
@@ -175,14 +189,21 @@ std::string HotkeyLabel(const HotkeySettings& hotkey) {
 nlohmann::json AppContext::BuildStateJson() const {
     return {{"paired", paired}, {"server_name", serverName}, {"host", host}, {"port", port},
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
+            {"rtt_ms", rttMs ? nlohmann::json(*rttMs) : nlohmann::json(nullptr)},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
             {"moonlight_focused", moonlightFocused},
+            {"moonlight_running", moonlightRunning},
+            {"moonlight_minimized", moonlightMinimized},
             {"moonlight_installed", !moonlightPath.empty()},
             {"moonlight_path", PathToUtf8(moonlightPath)},
             {"moonlight_optimized", moonlightOptimized},
             {"clipboard_paused", clipboardPaused},
-            {"last_clipboard", lastClipboard}, {"uploads", uploads},
-            {"drop_pill_visible", dropPillEnabled},
+            {"last_clipboard", lastClipboard}, {"uploads", uploads}, {"downloads", downloads},
+            {"inbox_path", inboxPath},
+            {"dock_enabled", dockEnabled},
+            {"dock_top_offset", dockTopOffset},
+            {"remote_state", remoteState},
+            {"remote_control_feedback", remoteControlFeedback},
             {"license", license},
             {"license_feedback", licenseFeedback},
             {"hotkey", {{"enabled", hotkey.enabled}, {"ctrl", hotkey.ctrl}, {"alt", hotkey.alt},
@@ -192,7 +213,8 @@ nlohmann::json AppContext::BuildStateJson() const {
 
 void SaveSettings(const AppContext& ctx) {
     const nlohmann::json value = {{"clipboard_paused", ctx.clipboardPaused},
-                                  {"drop_pill_visible", ctx.dropPillEnabled},
+                                  {"dock_enabled", ctx.dockEnabled},
+                                  {"dock_top_offset", ctx.dockTopOffset},
                                   {"moonlight_path", PathToUtf8(ctx.moonlightPath)},
                                   {"moonlight_optimized", ctx.moonlightOptimized},
                                   {"hotkey", {{"enabled", ctx.hotkey.enabled}, {"ctrl", ctx.hotkey.ctrl},
@@ -216,7 +238,9 @@ void LoadSettings(AppContext& ctx) {
     try {
         const auto value = nlohmann::json::parse(input);
         ctx.clipboardPaused = value.value("clipboard_paused", false);
-        ctx.dropPillEnabled = value.value("drop_pill_visible", false);
+        ctx.dockEnabled = value.value("dock_enabled", true);
+        ctx.dockTopOffset = std::max(sundeck::win::kDockDefaultTopOffset,
+                                     value.value("dock_top_offset", sundeck::win::kDockDefaultTopOffset));
         ctx.moonlightOptimized = value.value("moonlight_optimized", false);
         if (value.contains("moonlight_path") && value.at("moonlight_path").is_string()) {
             ctx.moonlightPath = Utf8ToWide(value.at("moonlight_path").get<std::string>());
@@ -234,7 +258,8 @@ void LoadSettings(AppContext& ctx) {
     } catch (const std::exception& error) {
         sundeck::log::Log()->warn("settings load failed, using defaults: {}", error.what());
         ctx.hotkey = {};
-        ctx.dropPillEnabled = false;
+        ctx.dockEnabled = true;
+        ctx.dockTopOffset = sundeck::win::kDockDefaultTopOffset;
         ctx.clipboardPaused = false;
         ctx.moonlightPath.clear();
         ctx.moonlightOptimized = false;
@@ -244,22 +269,27 @@ void LoadSettings(AppContext& ctx) {
 void RefreshUi(AppContext& ctx) {
     ctx.tray.UpdateTooltip(Utf8ToWide("SunDeck — " +
         (ctx.syncState == "connected" ? "已连接 " + ctx.serverName : "未连接 Mac")));
-    if (ctx.settings) ctx.settings->PushState(ctx.BuildStateJson());
+    const auto stateJson = ctx.BuildStateJson();
+    if (ctx.settings) ctx.settings->PushState(stateJson);
+    if (ctx.dock) ctx.dock->PushState(stateJson);
 }
 
-void UpdateDropStatus(AppContext& ctx) {
-    if (!ctx.dropPill) return;
-    for (auto it = ctx.uploads.rbegin(); it != ctx.uploads.rend(); ++it) {
-        if (it->value("state", "") == "uploading" || it->value("state", "") == "queued") {
-            const auto total = it->value("total_bytes", 1ULL);
-            const auto sent = it->value("sent_bytes", 0ULL);
-            const auto percent = total == 0 ? 100 : std::min<std::uint64_t>(100, sent * 100 / total);
-            ctx.dropPill->SetStatus(Utf8ToWide(it->value("name", "上传中")) + L" " +
-                                    std::to_wstring(percent) + L"%");
-            return;
+void SyncDockVisibility(AppContext& ctx) {
+    if (!ctx.dock) return;
+    const bool shouldShow = ctx.dockEnabled && ctx.moonlightRunning &&
+                            !ctx.moonlightMinimized &&
+                            (ctx.moonlightFocused || ctx.dockPinnedForDialog);
+    if (!shouldShow) {
+        if (ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
+            ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
         }
+        return;
     }
-    ctx.dropPill->SetStatus(L"拖放文件到 Mac");
+    if (ctx.dock->mode() == sundeck::win::DockMode::Hidden) {
+        ctx.dock->SetVisibleMode(sundeck::win::DockMode::Collapsed,
+                                 sundeck::win::kDockCollapsedWidth,
+                                 sundeck::win::kDockCollapsedHeight);
+    }
 }
 
 void SetClipboardPaused(AppContext& ctx, bool paused) {
@@ -270,10 +300,10 @@ void SetClipboardPaused(AppContext& ctx, bool paused) {
     RefreshUi(ctx);
 }
 
-void SetDropPillVisible(AppContext& ctx, bool visible) {
-    ctx.dropPillEnabled = visible;
-    if (ctx.dropPill) ctx.dropPill->Show(visible);
+void SetDockEnabled(AppContext& ctx, bool enabled) {
+    ctx.dockEnabled = enabled;
     SaveSettings(ctx);
+    SyncDockVisibility(ctx);
     RefreshUi(ctx);
 }
 
@@ -300,7 +330,11 @@ void EnqueueFiles(AppContext& ctx, const std::vector<std::wstring>& files) {
 }
 
 void SendFilesWithDialog(AppContext& ctx) {
-    EnqueueFiles(ctx, sundeck::win::ChooseFilesWithDialog(ctx.window));
+    ctx.dockPinnedForDialog = true;
+    const auto chosen = sundeck::win::ChooseFilesWithDialog(ctx.window);
+    ctx.dockPinnedForDialog = false;
+    EnqueueFiles(ctx, chosen);
+    SyncDockVisibility(ctx);
 }
 
 bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
@@ -338,6 +372,8 @@ bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
     return true;
 }
 
+void OpenSettingsNow(AppContext& ctx);
+
 void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                      const std::vector<std::wstring>& files) {
     try {
@@ -356,8 +392,61 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             EnqueueFiles(ctx, files);
         } else if (type == "choose_files") {
             SendFilesWithDialog(ctx);
-        } else if (type == "set_drop_pill") {
-            SetDropPillVisible(ctx, message.at("visible").get<bool>());
+        } else if (type == "set_dock_enabled") {
+            SetDockEnabled(ctx, message.at("enabled").get<bool>());
+        } else if (type == "remote_control_update") {
+            sundeck::sync::RemoteControlChanges changes;
+            const auto& c = message.at("changes");
+            if (c.contains("keymap_mode")) changes.keymap_mode = c.at("keymap_mode").get<std::string>();
+            if (c.contains("keymap_paused")) changes.keymap_paused = c.at("keymap_paused").get<bool>();
+            if (c.contains("cursor_guard_enabled")) {
+                changes.cursor_guard_enabled = c.at("cursor_guard_enabled").get<bool>();
+            }
+            if (c.contains("terminal_bypass_enabled")) {
+                changes.terminal_bypass_enabled = c.at("terminal_bypass_enabled").get<bool>();
+            }
+            if (c.contains("prevent_sleep_enabled")) {
+                changes.prevent_sleep_enabled = c.at("prevent_sleep_enabled").get<bool>();
+            }
+            if (c.contains("display_scale_mode")) {
+                changes.display_scale_mode = c.at("display_scale_mode").get<std::string>();
+            }
+            if (c.contains("clipboard_sync_enabled")) {
+                changes.clipboard_sync_enabled = c.at("clipboard_sync_enabled").get<bool>();
+            }
+            ctx.remoteControlFeedback = nullptr;
+            ctx.sync->SendRemoteControlUpdate(std::move(changes));
+        } else if (type == "remote_control_refresh") {
+            ctx.sync->RequestRemoteState();
+        } else if (type == "switch_to_windows") {
+            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+            (void)sundeck::win::SwitchToWindowsDesktop();
+            ctx.moonlightMinimized = true;
+            ctx.moonlightFocused = false;
+            RefreshUi(ctx);
+        } else if (type == "return_to_remote") {
+            (void)sundeck::win::ReturnToMoonlight();
+        } else if (type == "disconnect_remote") {
+            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+            (void)sundeck::win::DisconnectMoonlight();
+        } else if (type == "open_settings") {
+            if (ctx.moonlightFocused) {
+                if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+                (void)sundeck::win::SwitchToWindowsDesktop();
+                ctx.moonlightMinimized = true;
+                ctx.moonlightFocused = false;
+            }
+            OpenSettingsNow(ctx);
+            RefreshUi(ctx);
+        } else if (type == "cancel_download") {
+            ctx.sync->CancelFileDownload(message.at("id").get<std::string>());
+        } else if (type == "open_received_file") {
+            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+            sundeck::win::RevealFileInExplorer(
+                sundeck::sync::PathFromUtf8(message.at("path").get<std::string>()));
+        } else if (type == "open_inbox_folder") {
+            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+            sundeck::win::OpenInboxFolderInExplorer(sundeck::sync::DefaultInboxDirectory());
         } else if (type == "choose_moonlight") {
             ChooseMoonlightPath(ctx);
         } else if (type == "set_moonlight_optimized") {
@@ -407,6 +496,13 @@ nlohmann::json* FindUpload(AppContext& ctx, const std::string& id) {
     return nullptr;
 }
 
+nlohmann::json* FindDownload(AppContext& ctx, const std::string& id) {
+    for (auto& dl : ctx.downloads) {
+        if (dl.value("id", "") == id) return &dl;
+    }
+    return nullptr;
+}
+
 void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     const auto type = event.value("type", "");
     if (type == "credentials") {
@@ -424,11 +520,29 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.host.clear();
             ctx.certSha256.clear();
             ctx.clientId.clear();
+            ctx.remoteState = nullptr;
+            ctx.rttMs.reset();
         }
     } else if (type == "sync_state") {
         ctx.syncState = event.value("state", "disconnected");
+        if (ctx.syncState != "connected") ctx.rttMs.reset();
         if (event.contains("code") && !event.at("code").get<std::string>().empty()) {
             ctx.lastErrorCode = event.at("code").get<std::string>();
+        }
+    } else if (type == "sync_rtt") {
+        ctx.rttMs = event.value("rtt_ms", 0);
+    } else if (type == "remote_state_sync") {
+        ctx.remoteState = event.at("state");
+        const auto status = event.value("status", "sync");
+        if (status == "rejected") {
+            ctx.remoteControlFeedback = {
+                {"ok", false},
+                {"code", event.value("error", nlohmann::json::object()).value("code", "CONTROL_APPLY_FAILED")},
+                {"message", event.value("error", nlohmann::json::object()).value("message", "远程控制操作被拒绝")},
+                {"rejected_fields", event.value("rejected_fields", nlohmann::json::array())}
+            };
+        } else if (status == "applied" || status == "sync") {
+            ctx.remoteControlFeedback = nullptr;
         }
     } else if (type == "error") {
         ctx.lastErrorCode = event.value("code", "PROTO_INTERNAL_ERROR");
@@ -469,11 +583,66 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
                 (*upload)["total_bytes"] = event.value("size_bytes", 0ULL);
             } else if (type == "upload_error") {
                 (*upload)["state"] = "error";
+                (*upload)["code"] = event.value("code", "");
                 (*upload)["error"] = event.value("message", "Upload failed");
             }
         }
         if (ctx.uploads.size() > 20) ctx.uploads.erase(ctx.uploads.begin());
-        UpdateDropStatus(ctx);
+    } else if (type.starts_with("download_")) {
+        const auto id = event.value("id", "");
+        auto* dl = FindDownload(ctx, id);
+        if (type == "download_started") {
+            if (dl == nullptr) {
+                ctx.downloads.push_back({
+                    {"id", id},
+                    {"name", event.value("name", "")},
+                    {"state", "downloading"},
+                    {"received_bytes", 0},
+                    {"total_bytes", event.value("total_bytes", 0ULL)},
+                    {"started_at", event.value("timestamp", 0LL)},
+                    {"sha256", event.value("sha256", "")}
+                });
+            }
+        } else if (dl != nullptr) {
+            if (type == "download_progress") {
+                (*dl)["state"] = "downloading";
+                (*dl)["received_bytes"] = event.value("received_bytes", 0ULL);
+                (*dl)["total_bytes"] = event.value("total_bytes", 0ULL);
+            } else if (type == "download_complete") {
+                (*dl)["state"] = "complete";
+                (*dl)["saved_name"] = event.value("saved_name", "");
+                (*dl)["saved_path"] = event.value("saved_path", "");
+                (*dl)["received_bytes"] = event.value("size_bytes", 0ULL);
+                (*dl)["total_bytes"] = event.value("size_bytes", 0ULL);
+                if (ctx.dock && ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
+                    ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
+                } else {
+                    ctx.tray.ShowBalloon(
+                        L"已收到 Mac 文件",
+                        Utf8ToWide(event.value("saved_name", "") + " 已保存至 SunDeckInbox"));
+                }
+            } else if (type == "download_error") {
+                (*dl)["state"] = "error";
+                (*dl)["code"] = event.value("code", "");
+                (*dl)["error"] = event.value("message", "Download failed");
+                if (ctx.dock && ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
+                    ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
+                }
+            } else if (type == "download_cancelled") {
+                (*dl)["state"] = "cancelled";
+            }
+        } else if (type == "download_error") {
+            ctx.downloads.push_back({
+                {"id", id},
+                {"name", event.value("name", "")},
+                {"state", "error"},
+                {"received_bytes", 0},
+                {"total_bytes", 0},
+                {"code", event.value("code", "")},
+                {"error", event.value("message", "Download failed")}
+            });
+        }
+        if (ctx.downloads.size() > 20) ctx.downloads.erase(ctx.downloads.begin());
     }
     RefreshUi(ctx);
 }
@@ -491,10 +660,14 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 OpenSettingsNow(*ctx);
             } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
                 const int command = ctx->tray.ShowContextMenu(
-                    {ctx->syncState == "connected", ctx->clipboardPaused, ctx->dropPillEnabled});
+                    {ctx->syncState == "connected", ctx->clipboardPaused,
+                     ctx->dockEnabled, ctx->moonlightRunning});
+                if (command == sundeck::win::kTrayCmdReturnToRemote) {
+                    (void)sundeck::win::ReturnToMoonlight();
+                }
                 if (command == sundeck::win::kTrayCmdSettings) OpenSettingsNow(*ctx);
                 if (command == sundeck::win::kTrayCmdSendFiles) SendFilesWithDialog(*ctx);
-                if (command == sundeck::win::kTrayCmdDropPill) SetDropPillVisible(*ctx, !ctx->dropPillEnabled);
+                if (command == sundeck::win::kTrayCmdToggleDock) SetDockEnabled(*ctx, !ctx->dockEnabled);
                 if (command == sundeck::win::kTrayCmdClipboardPause) SetClipboardPaused(*ctx, !ctx->clipboardPaused);
                 if (command == sundeck::win::kTrayCmdExit) ::DestroyWindow(hwnd);
             }
@@ -532,15 +705,29 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         case WM_TIMER:
             if (wParam == kFocusTimer) {
-                const bool focused = sundeck::win::IsMoonlightForeground();
+                const auto moonlightInfo = sundeck::win::FindMoonlightWindow();
+                const bool running = moonlightInfo.has_value();
+                const bool minimized = moonlightInfo.has_value() ? moonlightInfo->minimized : false;
+                const bool focused = moonlightInfo.has_value() ? moonlightInfo->foreground : false;
+
                 if (focused && ctx->moonlightPath.empty()) {
                     if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
                         ctx->moonlightPath = *detected;
                         SaveSettings(*ctx);
                     }
                 }
-                if (focused != ctx->moonlightFocused) {
-                    ctx->moonlightFocused = focused;
+                if (moonlightInfo.has_value() && ctx->dock) {
+                    ctx->dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx->dockTopOffset);
+                }
+
+                const bool changed = (running != ctx->moonlightRunning) ||
+                                     (minimized != ctx->moonlightMinimized) ||
+                                     (focused != ctx->moonlightFocused);
+                ctx->moonlightRunning = running;
+                ctx->moonlightMinimized = minimized;
+                ctx->moonlightFocused = focused;
+                SyncDockVisibility(*ctx);
+                if (changed) {
                     RefreshUi(*ctx);
                 }
             }
@@ -570,12 +757,13 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     g_ctx = &ctx;
     ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
     ctx.settingsPath = LocalAppDataSunDeck() / L"sync_settings.json";
+    ctx.inboxPath = PathToUtf8(sundeck::sync::DefaultInboxDirectory());
     std::filesystem::create_directories(ctx.settingsPath.parent_path());
 
     if (!sundeck::log::Initialize((LocalAppDataSunDeck() / L"logs").wstring())) {
         sundeck::log::Log()->error("failed to open rotating log file");
     }
-    sundeck::log::Log()->info("SunDeck Win Companion starting (Milestone 4)");
+    sundeck::log::Log()->info("SunDeck Win Companion starting (Phase 2)");
     LoadSettings(ctx);
     std::error_code moonlightPathError;
     if (!ctx.moonlightPath.empty() &&
@@ -640,14 +828,31 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
             [&ctx](std::vector<std::byte> png, std::string sha256) { ctx.sync->SendLocalImage(std::move(png), std::move(sha256)); })) {
         sundeck::log::Log()->error("AddClipboardFormatListener failed");
     }
-    ctx.dropPill = std::make_unique<sundeck::win::DropPillWindow>(
-        [&ctx](std::vector<std::wstring> files) { EnqueueFiles(ctx, files); });
-    if (!ctx.dropPill->Create(instance)) sundeck::log::Log()->error("drop pill creation failed");
-    ctx.dropPill->Show(ctx.dropPillEnabled);
+    sundeck::win::FloatingDockCallbacks dockCallbacks;
+    dockCallbacks.buildState = [&ctx] { return ctx.BuildStateJson(); };
+    dockCallbacks.onCommand = [&ctx](const nlohmann::json& message,
+                                     const std::vector<std::wstring>& files) {
+        HandleUiCommand(ctx, message, files);
+    };
+    dockCallbacks.onTopOffsetChanged = [&ctx](int newTopOffset) {
+        ctx.dockTopOffset = newTopOffset;
+        SaveSettings(ctx);
+        RefreshUi(ctx);
+    };
+    ctx.dock = std::make_unique<sundeck::win::FloatingDockWindow>(std::move(dockCallbacks));
+    if (!ctx.dock->Create(instance)) {
+        sundeck::log::Log()->error("floating dock creation failed");
+    }
     (void)ApplyHotkey(ctx, ctx.hotkey);
     ctx.sync->Start();
-    ctx.moonlightFocused = sundeck::win::IsMoonlightForeground();
-    ::SetTimer(ctx.window, kFocusTimer, 500, nullptr);
+    if (const auto moonlightInfo = sundeck::win::FindMoonlightWindow()) {
+        ctx.moonlightRunning = true;
+        ctx.moonlightMinimized = moonlightInfo->minimized;
+        ctx.moonlightFocused = moonlightInfo->foreground;
+        if (ctx.dock) ctx.dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx.dockTopOffset);
+    }
+    SyncDockVisibility(ctx);
+    ::SetTimer(ctx.window, kFocusTimer, 200, nullptr);
     if (cmdLine != nullptr && ::wcsstr(cmdLine, L"--settings") != nullptr) OpenSettingsNow(ctx);
 
     MSG msg;
@@ -658,10 +863,10 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
 
     ::KillTimer(ctx.window, kFocusTimer);
     ::UnregisterHotKey(ctx.window, sundeck::win::kFileHotkeyId);
+    ctx.dock.reset();
     ctx.settings.reset();
     ctx.sync.reset();
     ctx.clipboard.Stop();
-    ctx.dropPill.reset();
     ctx.tray.Remove();
     g_ctx = nullptr;
     sundeck::log::Shutdown();

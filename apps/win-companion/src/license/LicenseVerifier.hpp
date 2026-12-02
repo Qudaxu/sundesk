@@ -55,6 +55,7 @@ struct LicenseEntitlements {
     bool uu_office_keymap = true;
     bool clipboard_image = true;
     bool file_upload = true;
+    bool file_download = true;
     std::optional<int> max_controllers;
 
     [[nodiscard]] static LicenseEntitlements Compute(

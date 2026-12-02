@@ -223,32 +223,44 @@ public struct VirtualDisplayStateSnapshot: Equatable, Sendable {
     public let activeDisplayId: Int?
     public let logicalWidth: Int?
     public let logicalHeight: Int?
+    public let physicalWidth: Int?
+    public let physicalHeight: Int?
     public let hiDPI: Bool
     public let refreshRate: Int?
     public let appName: String?
     public let powerAssertionActive: Bool
     public let isStandby: Bool
+    public let scaleMode: ScaleMode
+    public let availableScaleModes: [ScaleMode]
     public let sunshineRestartHint: String?
 
     public init(
         activeDisplayId: Int?,
         logicalWidth: Int?,
         logicalHeight: Int?,
+        physicalWidth: Int? = nil,
+        physicalHeight: Int? = nil,
         hiDPI: Bool,
         refreshRate: Int?,
         appName: String?,
         powerAssertionActive: Bool,
         isStandby: Bool,
+        scaleMode: ScaleMode = .auto,
+        availableScaleModes: [ScaleMode] = [],
         sunshineRestartHint: String? = nil
     ) {
         self.activeDisplayId = activeDisplayId
         self.logicalWidth = logicalWidth
         self.logicalHeight = logicalHeight
+        self.physicalWidth = physicalWidth
+        self.physicalHeight = physicalHeight
         self.hiDPI = hiDPI
         self.refreshRate = refreshRate
         self.appName = appName
         self.powerAssertionActive = powerAssertionActive
         self.isStandby = isStandby
+        self.scaleMode = scaleMode
+        self.availableScaleModes = availableScaleModes
         self.sunshineRestartHint = sunshineRestartHint
     }
 
@@ -256,11 +268,15 @@ public struct VirtualDisplayStateSnapshot: Equatable, Sendable {
         activeDisplayId: nil,
         logicalWidth: nil,
         logicalHeight: nil,
+        physicalWidth: nil,
+        physicalHeight: nil,
         hiDPI: false,
         refreshRate: nil,
         appName: nil,
         powerAssertionActive: false,
         isStandby: false,
+        scaleMode: .native1x,
+        availableScaleModes: [],
         sunshineRestartHint: nil
     )
 }
@@ -287,6 +303,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private var activeDisplay: CreatedVirtualDisplayResult?
     private var activeAppliedMode: AppliedDisplayMode?
     private var activeAppName: String?
+    private var activeSessionClientSize: (width: Int, height: Int, fps: Int)?
+    private var activeScaleMode: ScaleMode = .native1x
     private var isStreamingSession = false
     private var topologySnapshot: DisplaySnapshot?
     private var sunshineRestartHint: String?
@@ -356,6 +374,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     refreshRate: created.appliedRefreshRate
                 )
                 activeAppName = nil
+                activeSessionClientSize = nil
+                activeScaleMode = .native1x
                 isStreamingSession = false
                 topologySnapshot = nil
                 sunshineRestartHint = nil
@@ -395,16 +415,22 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     public func sessionStart(_ request: SessionStartRequest, enableWatchdog: Bool = true) -> IPCResponse {
         queue.sync {
+            let effectiveMode: ScaleMode
+            let effectiveClientSize: (width: Int, height: Int, fps: Int)
             let plan: VirtualDisplayPlan
             if dynamicHiDPIAllowed() {
+                effectiveMode = request.scaleMode ?? .auto
+                effectiveClientSize = (request.clientWidth, request.clientHeight, request.clientFPS)
                 plan = HiDPICalculator.calculatePlan(
                     clientWidth: request.clientWidth,
                     clientHeight: request.clientHeight,
                     clientFPS: request.clientFPS,
-                    scaleMode: request.scaleMode
+                    scaleMode: effectiveMode
                 )
             } else {
                 // Free strict-gate fallback: fixed 1080p 1x without dynamic HiDPI.
+                effectiveMode = .native1x
+                effectiveClientSize = (1920, 1080, request.clientFPS)
                 plan = HiDPICalculator.calculatePlan(
                     clientWidth: 1920,
                     clientHeight: 1080,
@@ -440,6 +466,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                         let applied = try existing.applyPlanInPlace(plan, true)
                         activeAppliedMode = applied
                         activeAppName = request.appName
+                        activeSessionClientSize = effectiveClientSize
+                        activeScaleMode = effectiveMode
                         isStreamingSession = true
 
                         let assertionActive = powerManager.acquireSessionAssertions(
@@ -527,6 +555,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     refreshRate: created.appliedRefreshRate
                 )
                 activeAppName = request.appName
+                activeSessionClientSize = effectiveClientSize
+                activeScaleMode = effectiveMode
                 isStreamingSession = true
 
                 if persistentStandby, let previousID = replacedDisplayID, previousID != created.displayID {
@@ -581,6 +611,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 driver.restoreTopologySnapshot(topologySnapshot, excludingVirtualDisplayID: nil)
                 topologySnapshot = nil
                 activeAppName = nil
+                activeSessionClientSize = nil
+                activeScaleMode = .native1x
                 isStreamingSession = false
                 notifyStateLocked()
 
@@ -637,6 +669,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 }
 
                 activeAppName = nil
+                activeSessionClientSize = nil
+                activeScaleMode = .native1x
                 isStreamingSession = false
                 let released = powerManager.releaseSessionAssertions(reason: stopReason)
 
@@ -692,6 +726,92 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
+    public func applyScaleMode(_ mode: ScaleMode) -> Result<VirtualDisplayStateSnapshot, IPCErrorResponse> {
+        queue.sync {
+            guard isStreamingSession,
+                  let existing = activeDisplay,
+                  let clientSize = activeSessionClientSize else {
+                return .failure(IPCErrorResponse(
+                    code: .controlDisplayNotActive,
+                    message: "No active streaming virtual display; dynamic scaling requires an active remote session.",
+                    retryable: true
+                ))
+            }
+
+            if !dynamicHiDPIAllowed() && mode != .native1x {
+                return .failure(IPCErrorResponse(
+                    code: .licenseProRequired,
+                    message: "Dynamic HiDPI scaling requires an active SunDeck Pro license when strict licensing is enforced.",
+                    retryable: false,
+                    details: [
+                        "field": .string("display_scale_mode"),
+                        "requested_value": .string(mode.rawValue),
+                        "required_tier": .string("pro")
+                    ]
+                ))
+            }
+
+            guard driver.isDisplayOnline(existing.displayID) else {
+                return .failure(IPCErrorResponse(
+                    code: .controlDisplayNotActive,
+                    message: "Active virtual display is offline in WindowServer.",
+                    retryable: true
+                ))
+            }
+
+            let plan = HiDPICalculator.calculatePlan(
+                clientWidth: clientSize.width,
+                clientHeight: clientSize.height,
+                clientFPS: clientSize.fps,
+                scaleMode: mode
+            )
+
+            guard existing.maxPixelsWide >= plan.maxPixelsWide,
+                  existing.maxPixelsHigh >= plan.maxPixelsHigh else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Requested scale mode exceeds active virtual display backing canvas.",
+                    retryable: false
+                ))
+            }
+
+            do {
+                let applied = try existing.applyPlanInPlace(plan, true)
+                activeAppliedMode = applied
+                activeScaleMode = mode
+
+                logger.info(
+                    "virtual_display.scale_mode_applied",
+                    "Applied dynamic display scale mode in place.",
+                    fields: [
+                        "display_id": .int(Int(existing.displayID)),
+                        "scale_mode": .string(mode.rawValue),
+                        "logical_width": .int(applied.logicalWidth),
+                        "logical_height": .int(applied.logicalHeight),
+                        "hidpi": .bool(applied.hiDPI)
+                    ]
+                )
+
+                notifyStateLocked()
+                return .success(makeStateSnapshotLocked())
+            } catch {
+                logger.warn(
+                    "virtual_display.scale_mode_failed",
+                    "Failed to apply display scale mode in place: \(error.localizedDescription)",
+                    fields: [
+                        "display_id": .int(Int(existing.displayID)),
+                        "scale_mode": .string(mode.rawValue)
+                    ]
+                )
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Failed to apply display scale mode: \(error.localizedDescription)",
+                    retryable: true
+                ))
+            }
+        }
+    }
+
     @discardableResult
     public func destroyVirtualDisplay(reason: String = "manual_destroy") -> Int? {
         queue.sync {
@@ -718,6 +838,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
         activeAppliedMode = nil
         activeAppName = nil
+        activeSessionClientSize = nil
+        activeScaleMode = .native1x
         isStreamingSession = false
         sunshineRestartHint = nil
 
@@ -762,6 +884,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             self.activeDisplay = nil
             self.activeAppliedMode = nil
             self.activeAppName = nil
+            self.activeSessionClientSize = nil
+            self.activeScaleMode = .native1x
             self.isStreamingSession = false
             let snapshot = self.topologySnapshot
             self.topologySnapshot = nil
@@ -782,11 +906,15 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 activeDisplayId: nil,
                 logicalWidth: nil,
                 logicalHeight: nil,
+                physicalWidth: nil,
+                physicalHeight: nil,
                 hiDPI: false,
                 refreshRate: nil,
                 appName: nil,
                 powerAssertionActive: powerManager.isAnyAssertionActive,
                 isStandby: false,
+                scaleMode: .native1x,
+                availableScaleModes: [],
                 sunshineRestartHint: nil
             )
         }
@@ -794,15 +922,34 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         let height = activeAppliedMode?.logicalHeight ?? activeDisplay.appliedLogicalHeight
         let hidpi = activeAppliedMode?.hiDPI ?? activeDisplay.hiDPI
         let refresh = activeAppliedMode?.refreshRate ?? activeDisplay.appliedRefreshRate
+        let standby = persistentStandby && !isStreamingSession
+        let physWidth = activeAppliedMode?.pixelWidth ?? (width * (hidpi ? 2 : 1))
+        let physHeight = activeAppliedMode?.pixelHeight ?? (height * (hidpi ? 2 : 1))
+        let availableModes: [ScaleMode]
+        if standby {
+            availableModes = [.native1x]
+        } else {
+            let clientW = activeSessionClientSize?.width ?? physWidth
+            let clientH = activeSessionClientSize?.height ?? physHeight
+            availableModes = HiDPICalculator.availableScaleModes(
+                clientWidth: clientW,
+                clientHeight: clientH,
+                dynamicHiDPIAllowed: dynamicHiDPIAllowed()
+            )
+        }
         return VirtualDisplayStateSnapshot(
             activeDisplayId: Int(activeDisplay.displayID),
             logicalWidth: width,
             logicalHeight: height,
+            physicalWidth: physWidth,
+            physicalHeight: physHeight,
             hiDPI: hidpi,
             refreshRate: refresh,
             appName: activeAppName,
             powerAssertionActive: powerManager.isAnyAssertionActive,
-            isStandby: persistentStandby && !isStreamingSession,
+            isStandby: standby,
+            scaleMode: standby ? .native1x : activeScaleMode,
+            availableScaleModes: availableModes,
             sunshineRestartHint: sunshineRestartHint
         )
     }

@@ -8,6 +8,7 @@ public struct LicenseEntitlements: Equatable, Sendable {
     public let uuOfficeKeymap: Bool
     public let clipboardImage: Bool
     public let fileUpload: Bool
+    public let fileDownload: Bool
     public let maxControllers: Int?
 
     public init(
@@ -23,6 +24,7 @@ public struct LicenseEntitlements: Equatable, Sendable {
         self.uuOfficeKeymap = unlocked
         self.clipboardImage = unlocked
         self.fileUpload = unlocked
+        self.fileDownload = unlocked
         if effectiveTier == .pro {
             self.maxControllers = proMaxControllers
         } else {
@@ -35,8 +37,13 @@ public struct LicenseEntitlements: Equatable, Sendable {
             clipboardText: true,
             clipboardImage: clipboardImage,
             fileUpload: fileUpload,
+            fileDownload: fileDownload,
+            remoteControl: true,
+            dynamicHiDPI: dynamicHiDPI,
+            uuOfficeKeymap: uuOfficeKeymap,
             maxClipboardImageBytes: SyncProtocolConstants.maxImageBlobBytes,
-            maxUploadFileBytes: SyncProtocolConstants.maxUploadFileBytes
+            maxUploadFileBytes: SyncProtocolConstants.maxUploadFileBytes,
+            maxDownloadFileBytes: SyncProtocolConstants.maxDownloadFileBytes
         )
     }
 }
@@ -158,7 +165,8 @@ public final class LicenseManager: @unchecked Sendable {
             tier: snap.effectiveTier.rawValue,
             licenseKey: shareableKey,
             capabilities: snap.entitlements.toSyncCapabilities(),
-            maxControllers: snap.entitlements.maxControllers
+            maxControllers: snap.entitlements.maxControllers,
+            strictGateEnforced: snap.entitlements.strictGateEnforced
         )
     }
 

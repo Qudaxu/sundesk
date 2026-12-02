@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Check, ChevronDown, ChevronRight, Clipboard, FileUp, FolderOpen, KeyRound, Keyboard, Link2,
-  ListChecks, LoaderCircle, Moon, MonitorCheck, RefreshCw, ShieldCheck, Trash2, Unplug, UploadCloud,
+  ArrowDown, Check, ChevronDown, ChevronRight, Clipboard, FileUp, FolderOpen, KeyRound, Keyboard, Link2,
+  ListChecks, LoaderCircle, Moon, Monitor, MonitorCheck, RefreshCw, ShieldCheck, Trash2, Unplug, UploadCloud, X,
 } from 'lucide-react';
 import {
-  browserPreviewState, chooseFiles, chooseMoonlightPath, clearLicense, importLicense, isInsideWebView, onState,
-  pairManual, pairWithUri, refreshStatus, requestState, sendDroppedFiles, setClipboardPaused,
-  setDropPill, setHotkey, setMoonlightOptimized, unpair, type HotkeyState, type SundeckState,
+  browserPreviewState, cancelDownload, chooseFiles, chooseMoonlightPath, clearLicense, importLicense,
+  isInsideWebView, onState, openInboxFolder, openReceivedFile, pairManual, pairWithUri, refreshStatus,
+  requestState, returnToRemote, sendDroppedFiles, setClipboardPaused, setDockEnabled, setHotkey,
+  setMoonlightOptimized, unpair, type HotkeyState, type SundeckState,
 } from './bridge';
 
 const emptyState: SundeckState = {
@@ -17,11 +18,17 @@ const emptyState: SundeckState = {
   cert_sha256: '',
   client_id: '',
   sync_state: 'disconnected',
+  rtt_ms: null,
   moonlight_focused: false,
+  moonlight_running: false,
+  moonlight_minimized: false,
   moonlight_installed: false,
   moonlight_path: '',
   moonlight_optimized: false,
   last_clipboard: null,
+  downloads: [],
+  remote_state: null,
+  remote_control_feedback: null,
 };
 
 function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (value: boolean) => void; label: string }) {
@@ -147,7 +154,17 @@ export default function App() {
           <div><h1 className="text-xl font-bold tracking-tight">SunDeck</h1><p className="mt-0.5 text-xs text-slate-400">Windows 同步伴侣 · 默认端口 48100</p></div>
         </div>
         <div className="flex flex-col items-end gap-1.5">
-          <Badge connected={connected}>{connectionLabel(state.sync_state)}</Badge>
+          <div className="flex items-center gap-2">
+            {state.moonlight_running && !state.moonlight_focused && (
+              <button
+                type="button"
+                onClick={returnToRemote}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500">
+                <Monitor size={13} />回到远程画面
+              </button>
+            )}
+            <Badge connected={connected}>{connectionLabel(state.sync_state)}</Badge>
+          </div>
           <div className="flex items-center gap-1.5">
             <Badge connected={isPro}>{licenseBadgeLabel(state)}</Badge>
             <Badge connected={state.paired}>{state.paired ? '严格证书 Pinning' : 'TOFU / 指纹预检'}</Badge>
@@ -235,6 +252,7 @@ export default function App() {
             <Badge connected={state.license.capabilities.uu_office_keymap}>UU 办公键位模式</Badge>
             <Badge connected={state.license.capabilities.clipboard_image}>图片剪贴板同步</Badge>
             <Badge connected={state.license.capabilities.file_upload}>4 GiB 文件直传</Badge>
+            <Badge connected={state.license.capabilities.file_download}>Mac 文件直收</Badge>
           </div>
 
           <div className="space-y-2.5">
@@ -277,14 +295,20 @@ export default function App() {
         </div>
       </Card>
 
-      <Card title="文件快传：三种方式任选其一" icon={<FileUp size={17} className="text-blue-400" />}>
+      <Card title="双向文件传输" icon={<FileUp size={17} className="text-blue-400" />}
+        right={
+          <button type="button" onClick={openInboxFolder}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900/60 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700/60">
+            <FolderOpen size={12} />打开接收文件夹
+          </button>
+        }>
         <div className="mb-4 rounded-xl border border-blue-400/20 bg-blue-500/10 px-4 py-3 text-xs leading-relaxed text-blue-100">
-          选择文件或松开鼠标后就会<strong className="font-semibold">立即上传</strong>，不需要再点“发送”。所有方式的进度都会显示在本卡片底部。
+          选择或拖入文件后会<strong className="font-semibold">立即发送到 Mac</strong>；Mac 端发来的文件会自动流式保存到本地 <span className="font-mono">SunDeckInbox</span> 并弹出右上角通知。
         </div>
 
         <div onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }} onDrop={e => { e.preventDefault(); sendDroppedFiles(Array.from(e.dataTransfer.files)); }}
           className="rounded-2xl border border-dashed border-blue-400/40 bg-blue-500/5 px-5 py-6 text-center transition-colors hover:border-blue-300/70 hover:bg-blue-500/10">
-          <span className="inline-flex rounded-full bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-300">方式 1 · 在设置页拖放</span>
+          <span className="inline-flex rounded-full bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-300">方式 1 · 在主控台拖放或选择</span>
           <UploadCloud className="mx-auto mt-3 text-blue-400" size={28} />
           <p className="mt-3 text-sm font-medium">从文件资源管理器把文件拖进这个虚线框，然后松开鼠标</p>
           <p className="mx-auto mt-2 max-w-lg text-xs leading-relaxed text-slate-400">可同时拖入多个文件。若不方便拖放，点击下面按钮，在系统文件选择框中选择文件后也会立即上传。</p>
@@ -293,13 +317,12 @@ export default function App() {
 
         <div className="mt-4 rounded-xl border border-slate-700/60 bg-slate-900/45 p-4">
           <div className="flex items-start justify-between gap-4">
-            <div><span className="text-[11px] font-medium text-blue-300">方式 2 · 悬浮 Drop Pill</span><p className="mt-1 text-sm font-medium">拖文件到屏幕右下角的小胶囊窗</p></div>
-            <Toggle checked={state.drop_pill_visible} onChange={setDropPill} label="显示悬浮拖放窗" />
+            <div><span className="text-[11px] font-medium text-blue-300">方式 2 · 右上角悬浮控制坞</span><p className="mt-1 text-sm font-medium">远程会话期间随时调节清晰度、键位、互传文件并一键回 Win</p></div>
+            <Toggle checked={state.dock_enabled} onChange={setDockEnabled} label="远程时启用右上角悬浮控制坞" />
           </div>
           <div className="mt-3 space-y-1.5 text-xs leading-relaxed text-slate-400">
-            <p>1. 先打开右侧开关，屏幕右下角会出现“拖放文件到 Mac”。</p>
-            <p>2. 从文件资源管理器把文件拖到该胶囊窗上并松开，即开始上传。</p>
-            <p>3. 小窗会显示进度；关闭右侧开关即可隐藏。它不会抢占 Moonlight 焦点。</p>
+            <p>1. Moonlight 进入前台后，屏幕右侧安全高度会自动出现极简触发条（不抢焦点、支持上下拖动记忆位置）。</p>
+            <p>2. 悬停 150ms、单击或把文件拖到触发条即可展开控制面板；切回 Windows 桌面后自动隐藏。</p>
           </div>
         </div>
 
@@ -331,8 +354,66 @@ export default function App() {
           </div>
         </div>
 
-        <p className="mt-4 text-[11px] leading-relaxed text-slate-500">仅支持文件，不支持整个文件夹；单文件最大 4 GiB。保存到 Mac 的 ~/Downloads/SunDeckInbox/，同名自动编号，不覆盖原文件。</p>
-        {state.uploads.length > 0 && <div className="mt-4"><h3 className="mb-2 text-xs font-medium text-slate-300">上传队列</h3><div className="space-y-2">{[...state.uploads].reverse().slice(0, 6).map(upload => {
+        <p className="mt-4 text-[11px] leading-relaxed text-slate-500">仅支持文件，不支持整个文件夹；单文件最大 4 GiB。发往 Mac 保存至 ~/Downloads/SunDeckInbox/，发往 Windows 保存至 {state.inbox_path || '%USERPROFILE%\\Downloads\\SunDeckInbox'}，同名自动编号。</p>
+        {state.downloads.length > 0 && (
+          <div className="mt-4">
+            <h3 className="mb-2 text-xs font-medium text-slate-300">来自 Mac 的文件（最近接收）</h3>
+            <div className="space-y-2">
+              {[...state.downloads].reverse().slice(0, 6).map(item => {
+                const percent = item.state === 'complete'
+                  ? 100
+                  : item.total_bytes > 0
+                    ? Math.min(100, Math.floor((item.received_bytes * 100) / item.total_bytes))
+                    : 0;
+                return (
+                  <div key={item.id} className="rounded-xl bg-slate-900/50 p-3">
+                    <div className="flex items-center justify-between gap-3 text-xs">
+                      <span className="flex min-w-0 items-center gap-1.5 truncate font-medium text-slate-200">
+                        <ArrowDown size={12} className="shrink-0 text-blue-400" />
+                        <span className="truncate">{item.saved_name ?? item.name}</span>
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="tabular-nums text-slate-400">
+                          {item.state === 'complete'
+                            ? formatBytes(item.total_bytes)
+                            : item.state === 'error'
+                              ? '失败'
+                              : item.state === 'cancelled'
+                                ? '已取消'
+                                : `${percent}%`}
+                        </span>
+                        {item.state === 'downloading' && (
+                          <button
+                            type="button"
+                            onClick={() => cancelDownload(item.id)}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                            title="取消接收">
+                            <X size={13} />
+                          </button>
+                        )}
+                        {item.state === 'complete' && item.saved_path && (
+                          <button
+                            type="button"
+                            onClick={() => openReceivedFile(item.saved_path!)}
+                            className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-blue-300 hover:bg-slate-700">
+                            打开
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {item.state === 'downloading' && (
+                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-700">
+                        <div className="h-full rounded-full bg-blue-500" style={{ width: `${percent}%` }} />
+                      </div>
+                    )}
+                    {item.error && <p className="mt-1.5 text-[11px] text-rose-300">{item.error}</p>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        {state.uploads.length > 0 && <div className="mt-4"><h3 className="mb-2 text-xs font-medium text-slate-300">发往 Mac（上传队列）</h3><div className="space-y-2">{[...state.uploads].reverse().slice(0, 6).map(upload => {
           const percent = upload.state === 'complete' ? 100 : upload.total_bytes > 0 ? Math.min(100, Math.floor(upload.sent_bytes * 100 / upload.total_bytes)) : 0;
           return <div key={upload.id} className="rounded-xl bg-slate-900/50 p-3">
             <div className="flex items-center justify-between gap-3 text-xs"><span className="truncate font-medium text-slate-300">{upload.name}</span><span className="shrink-0 text-slate-500">{upload.state === 'complete' ? '已完成' : upload.state === 'error' ? '失败' : `${percent}%`}</span></div>

@@ -14,6 +14,7 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var ipcServerRunning = false
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
+    @Published var fileDropDockEnabled: Bool = UserDefaults.standard.object(forKey: "SunDeckMacFileDropDockEnabled") as? Bool ?? true
 
     fileprivate func updateDisplayState(_ state: VirtualDisplayStateSnapshot) {
         displayState = state
@@ -59,6 +60,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var sunshineConfigManager: SunshineConfigManager?
     private var pairingWindowController: PairingWindowController?
     private var onboardingWindowController: OnboardingWindowController?
+    private var fileDropDockController: MacFileDropDockController?
     private var signalSources: [DispatchSourceSignal] = []
     private var wasStreamingSession = false
 
@@ -88,7 +90,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
         powerMgr.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
-                self?.model.updatePowerState(state)
+                guard let self else { return }
+                self.model.updatePowerState(state)
+                self.syncServer?.broadcastHostState(reason: .hostChanged)
             }
         }
 
@@ -97,12 +101,16 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.model.updateLicenseState(state)
                 self.inputInterceptor?.setUUOfficeAllowed(state.entitlements.uuOfficeKeymap)
+                self.fileDropDockController?.update(syncState: self.model.syncState, licenseState: state)
+                self.syncServer?.broadcastHostState(reason: .licenseChanged)
             }
         }
 
         interceptor.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
-                self?.model.updateInputState(state)
+                guard let self else { return }
+                self.model.updateInputState(state)
+                self.syncServer?.broadcastHostState(reason: .hostChanged)
             }
         }
 
@@ -115,6 +123,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.wasStreamingSession = isStreamingNow
                 self.model.updateDisplayState(snapshot)
+                self.syncServer?.broadcastHostState(reason: .sessionChanged)
             }
         }
 
@@ -130,6 +139,18 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.sunshineConfigManager = sunshineMgr
         self.pairingWindowController = PairingWindowController()
         self.onboardingWindowController = OnboardingWindowController()
+        self.fileDropDockController = MacFileDropDockController(
+            onSendFiles: { [weak self] urls in
+                self?.sendFilesToWindows(urls)
+            },
+            onChooseFiles: { [weak self] in
+                self?.chooseAndSendFilesToWindows()
+            },
+            onCancelTransfer: { [weak self] transferId in
+                self?.cancelOutgoingTransfer(transferId: transferId)
+            }
+        )
+        self.fileDropDockController?.setEnabled(model.fileDropDockEnabled)
 
         _ = interceptor.start()
         model.updateInputState(interceptor.currentSnapshot())
@@ -146,7 +167,13 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        startSyncServer(manager: manager, licenseManager: licenseMgr, logger: logger)
+        startSyncServer(
+            manager: manager,
+            interceptor: interceptor,
+            powerManager: powerMgr,
+            licenseManager: licenseMgr,
+            logger: logger
+        )
 
         if manager.persistentStandby {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -168,6 +195,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         logger?.info("app.terminating", "SunDeck Mac Companion shutting down gracefully.")
+        fileDropDockController?.shutdown()
         syncServer?.stop()
         inputInterceptor?.stop()
         ipcServer?.stop()
@@ -176,6 +204,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     private func startSyncServer(
         manager: VirtualDisplayManager,
+        interceptor: MacInputInterceptor,
+        powerManager: PowerAssertionManager,
         licenseManager: LicenseManager,
         logger: StructuredLogger
     ) {
@@ -187,10 +217,16 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 manager?.currentState().activeDisplayId.map { Int($0) }
             }
         )
+        let remoteBridge = SyncRemoteControlBridge.live(
+            displayManager: manager,
+            inputInterceptor: interceptor,
+            powerManager: powerManager
+        )
 
         do {
             let sync = try SyncServer(
                 displayStatusProvider: statusProvider,
+                remoteControlBridge: remoteBridge,
                 logger: logger,
                 licenseKeyProvider: { [weak licenseManager] in
                     licenseManager?.activeLicenseKeyForDistribution()
@@ -201,12 +237,19 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             )
             sync.onSnapshotChange = { [weak self] snapshot in
                 Task { @MainActor [weak self] in
-                    self?.model.updateSyncState(snapshot)
+                    guard let self else { return }
+                    self.model.updateSyncState(snapshot)
+                    self.fileDropDockController?.update(
+                        syncState: snapshot,
+                        licenseState: self.model.licenseState
+                    )
                 }
             }
             self.syncServer = sync
             try sync.start()
-            model.updateSyncState(sync.currentSnapshot())
+            let initialSnap = sync.currentSnapshot()
+            model.updateSyncState(initialSnap)
+            fileDropDockController?.update(syncState: initialSnap, licenseState: model.licenseState)
         } catch {
             logger.error("app.sync_start_failed", "Failed to start SyncServer: \(error.localizedDescription)")
             if let sync = self.syncServer {
@@ -252,6 +295,42 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     func revealReceivedFile(_ record: ReceivedFileRecord) {
         let fileURL = URL(fileURLWithPath: record.savedPath, isDirectory: false)
         NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    }
+
+    func chooseAndSendFilesToWindows() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "选择要发送到 Windows 的文件"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            sendFilesToWindows(panel.urls)
+        }
+    }
+
+    func sendFilesToWindows(_ urls: [URL]) {
+        guard let syncServer else { return }
+        for url in urls {
+            syncServer.offerFileToConnectedClients(fileURL: url) { [weak self] result in
+                if case .failure(let err) = result {
+                    Task { @MainActor [weak self] in
+                        self?.fileDropDockController?.showNotice(err.error.message, isError: true)
+                    }
+                }
+            }
+        }
+    }
+
+    func cancelOutgoingTransfer(transferId: String) {
+        syncServer?.cancelOutgoingTransfer(transferId: transferId)
+    }
+
+    func toggleFileDropDock() {
+        let next = !model.fileDropDockEnabled
+        model.fileDropDockEnabled = next
+        UserDefaults.standard.set(next, forKey: "SunDeckMacFileDropDockEnabled")
+        fileDropDockController?.setEnabled(next)
     }
 
     func setKeymapMode(_ mode: MacKeymapMode) {
@@ -575,6 +654,31 @@ private struct SunDeckMenuContent: View {
 
         Button("Open SunDeckInbox") {
             delegate.openInboxFolder()
+        }
+
+        let fileDownloadLocked = !model.licenseState.entitlements.fileDownload
+        Button("发送文件到 Windows..." + (fileDownloadLocked ? " (Pro)" : "")) {
+            delegate.chooseAndSendFilesToWindows()
+        }
+        .disabled(model.syncState.connectedClientCount == 0 || fileDownloadLocked)
+
+        Button((model.fileDropDockEnabled ? "✓ " : "   ") + "显示文件发送悬浮坞") {
+            delegate.toggleFileDropDock()
+        }
+
+        if !model.syncState.outgoingFiles.isEmpty {
+            Menu("最近发送文件 (\(model.syncState.outgoingFiles.count))") {
+                ForEach(model.syncState.outgoingFiles.prefix(5)) { record in
+                    let pct = Int((record.progressFraction * 100).rounded())
+                    if record.phase == .offered || record.phase == .streaming || record.phase == .hashing {
+                        Button("取消: \(record.fileName) (\(pct)%)") {
+                            delegate.cancelOutgoingTransfer(transferId: record.id)
+                        }
+                    } else {
+                        Text("\(record.fileName) · \(record.phase.rawValue)")
+                    }
+                }
+            }
         }
 
         if !model.syncState.recentFiles.isEmpty {

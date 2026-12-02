@@ -16,6 +16,21 @@ export interface UploadItem {
   sent_bytes: number;
   total_bytes: number;
   sha256?: string | null;
+  code?: string;
+  error?: string;
+}
+
+export interface DownloadItem {
+  id: string;
+  name: string;
+  saved_name?: string;
+  saved_path?: string;
+  state: 'downloading' | 'complete' | 'error' | 'cancelled';
+  received_bytes: number;
+  total_bytes: number;
+  started_at?: number;
+  sha256?: string;
+  code?: string;
   error?: string;
 }
 
@@ -31,6 +46,7 @@ export interface LicenseCapabilities {
   uu_office_keymap: boolean;
   clipboard_image: boolean;
   file_upload: boolean;
+  file_download: boolean;
 }
 
 export interface LicenseState {
@@ -50,6 +66,78 @@ export interface LicenseFeedback {
   message: string;
 }
 
+export type KeymapMode = 'uu_office' | 'mac_physical' | 'bypass';
+export type DisplayScaleMode =
+  | 'auto'
+  | 'hidpi_3x'
+  | 'hidpi_2x'
+  | 'hidpi_1_5x'
+  | 'hidpi_1_25x'
+  | 'native_1x';
+
+export interface VirtualDisplaySummary {
+  active: boolean;
+  is_standby: boolean;
+  display_id: number | null;
+  logical_width: number | null;
+  logical_height: number | null;
+  physical_width: number | null;
+  physical_height: number | null;
+  hidpi: boolean;
+  refresh_rate: number | null;
+  available_scale_modes: DisplayScaleMode[];
+  app_name?: string | null;
+}
+
+export interface RemoteCapabilities {
+  clipboard_text: boolean;
+  clipboard_image: boolean;
+  file_upload: boolean;
+  file_download: boolean;
+  remote_control: boolean;
+  dynamic_hidpi: boolean;
+  uu_office_keymap: boolean;
+  max_clipboard_image_bytes: number;
+  max_upload_file_bytes: number;
+  max_download_file_bytes: number;
+}
+
+export interface RemoteHostState {
+  keymap_mode: KeymapMode;
+  keymap_paused: boolean;
+  cursor_guard_enabled: boolean;
+  terminal_bypass_enabled: boolean;
+  input_engine_ready: boolean;
+  accessibility_granted: boolean;
+  prevent_sleep_enabled: boolean;
+  session_power_assertion_active: boolean;
+  clipboard_sync_enabled: boolean;
+  display_scale_mode: DisplayScaleMode;
+  virtual_display: VirtualDisplaySummary;
+  license_tier: 'free' | 'pro';
+  strict_gate_enforced: boolean;
+  capabilities: RemoteCapabilities;
+}
+
+export interface RemoteControlChanges {
+  keymap_mode?: KeymapMode;
+  keymap_paused?: boolean;
+  cursor_guard_enabled?: boolean;
+  terminal_bypass_enabled?: boolean;
+  prevent_sleep_enabled?: boolean;
+  display_scale_mode?: DisplayScaleMode;
+  clipboard_sync_enabled?: boolean;
+}
+
+export interface RemoteControlFeedback {
+  ok: boolean;
+  code: string;
+  message: string;
+  rejected_fields: string[];
+}
+
+export type DockModeName = 'hidden' | 'collapsed' | 'toast' | 'expanded' | 'panel';
+
 export interface SundeckState {
   paired: boolean;
   server_name: string;
@@ -58,16 +146,24 @@ export interface SundeckState {
   cert_sha256: string;
   client_id: string;
   sync_state: string;
+  rtt_ms: number | null;
   last_error: string;
   last_error_code: string;
   moonlight_focused: boolean;
+  moonlight_running: boolean;
+  moonlight_minimized: boolean;
   moonlight_installed: boolean;
   moonlight_path: string;
   moonlight_optimized: boolean;
   clipboard_paused: boolean;
   last_clipboard: ClipboardSummary | null;
   uploads: UploadItem[];
-  drop_pill_visible: boolean;
+  downloads: DownloadItem[];
+  inbox_path: string;
+  dock_enabled: boolean;
+  dock_top_offset: number;
+  remote_state: RemoteHostState | null;
+  remote_control_feedback: RemoteControlFeedback | null;
   hotkey: HotkeyState;
   license: LicenseState;
   license_feedback: LicenseFeedback | null;
@@ -97,8 +193,25 @@ export const unpair = (): void => post({ type: 'unpair' });
 export const setClipboardPaused = (paused: boolean): void =>
   post({ type: 'set_clipboard_paused', paused });
 export const chooseFiles = (): void => post({ type: 'choose_files' });
-export const setDropPill = (visible: boolean): void =>
-  post({ type: 'set_drop_pill', visible });
+export const setDockEnabled = (enabled: boolean): void =>
+  post({ type: 'set_dock_enabled', enabled });
+export const sendRemoteControlUpdate = (changes: RemoteControlChanges): void =>
+  post({ type: 'remote_control_update', changes });
+export const refreshRemoteControlState = (): void =>
+  post({ type: 'remote_control_refresh' });
+export const switchToWindows = (): void => post({ type: 'switch_to_windows' });
+export const returnToRemote = (): void => post({ type: 'return_to_remote' });
+export const disconnectRemote = (): void => post({ type: 'disconnect_remote' });
+export const openSettingsWindow = (): void => post({ type: 'open_settings' });
+export const cancelDownload = (id: string): void =>
+  post({ type: 'cancel_download', id });
+export const openReceivedFile = (path: string): void =>
+  post({ type: 'open_received_file', path });
+export const openInboxFolder = (): void => post({ type: 'open_inbox_folder' });
+export const dockResize = (mode: DockModeName, width: number, height: number): void =>
+  post({ type: 'dock_resize', mode, width: Math.round(width), height: Math.round(height) });
+export const dockSetTopOffset = (offset: { top_offset?: number; delta_y?: number }): void =>
+  post({ type: 'dock_set_top_offset', ...offset });
 export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
   post({ type: 'set_hotkey', ...hotkey });
 export const chooseMoonlightPath = (): void => post({ type: 'choose_moonlight' });
@@ -125,6 +238,18 @@ export function onState(callback: (state: SundeckState) => void): () => void {
   return () => current?.removeEventListener('message', handler);
 }
 
+export function onDockFileToast(callback: (item: DownloadItem) => void): () => void {
+  const handler = (event: { data: unknown }) => {
+    const envelope = event.data as { type?: string; item?: DownloadItem };
+    if (envelope?.type === 'dock_file_toast' && envelope.item) {
+      callback(envelope.item);
+    }
+  };
+  const current = host();
+  current?.addEventListener('message', handler);
+  return () => current?.removeEventListener('message', handler);
+}
+
 export const browserPreviewState: SundeckState = {
   paired: true,
   server_name: 'Mac mini',
@@ -133,16 +258,74 @@ export const browserPreviewState: SundeckState = {
   cert_sha256: 'a'.repeat(64),
   client_id: '550e8400-e29b-41d4-a716-446655440000',
   sync_state: 'connected',
+  rtt_ms: 4,
   last_error: '',
   last_error_code: '',
   moonlight_focused: true,
+  moonlight_running: true,
+  moonlight_minimized: false,
   moonlight_installed: true,
   moonlight_path: 'C:\\Program Files\\Moonlight Game Streaming Project\\Moonlight.exe',
   moonlight_optimized: true,
   clipboard_paused: false,
   last_clipboard: { direction: 'received', mime: 'image/png', size_bytes: 420150, timestamp: 1732500005 },
   uploads: [],
-  drop_pill_visible: false,
+  downloads: [
+    {
+      id: '550e8400-e29b-41d4-a716-446655440010',
+      name: '项目方案 v2.pdf',
+      saved_name: '项目方案 v2.pdf',
+      saved_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox\\项目方案 v2.pdf',
+      state: 'complete',
+      received_bytes: 5242880,
+      total_bytes: 5242880,
+      started_at: 1732500010,
+      sha256: 'b'.repeat(64),
+    },
+  ],
+  inbox_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox',
+  dock_enabled: true,
+  dock_top_offset: 44,
+  remote_state: {
+    keymap_mode: 'uu_office',
+    keymap_paused: false,
+    cursor_guard_enabled: true,
+    terminal_bypass_enabled: true,
+    input_engine_ready: true,
+    accessibility_granted: true,
+    prevent_sleep_enabled: true,
+    session_power_assertion_active: true,
+    clipboard_sync_enabled: true,
+    display_scale_mode: 'hidpi_2x',
+    virtual_display: {
+      active: true,
+      is_standby: false,
+      display_id: 42,
+      logical_width: 1280,
+      logical_height: 800,
+      physical_width: 2560,
+      physical_height: 1600,
+      hidpi: true,
+      refresh_rate: 120,
+      available_scale_modes: ['auto', 'hidpi_2x', 'hidpi_1_5x', 'native_1x'],
+      app_name: 'Desktop',
+    },
+    license_tier: 'pro',
+    strict_gate_enforced: false,
+    capabilities: {
+      clipboard_text: true,
+      clipboard_image: true,
+      file_upload: true,
+      file_download: true,
+      remote_control: true,
+      dynamic_hidpi: true,
+      uu_office_keymap: true,
+      max_clipboard_image_bytes: 10485760,
+      max_upload_file_bytes: 4294967296,
+      max_download_file_bytes: 4294967296,
+    },
+  },
+  remote_control_feedback: null,
   hotkey: { enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U', label: 'Ctrl+Alt+U' },
   license: {
     status: 'unlicensed',
@@ -153,7 +336,13 @@ export const browserPreviewState: SundeckState = {
     source: 'none',
     strict_gate_enforced: false,
     message: '',
-    capabilities: { dynamic_hidpi: true, uu_office_keymap: true, clipboard_image: true, file_upload: true },
+    capabilities: {
+      dynamic_hidpi: true,
+      uu_office_keymap: true,
+      clipboard_image: true,
+      file_upload: true,
+      file_download: true,
+    },
   },
   license_feedback: null,
 };

@@ -14,6 +14,7 @@
 #include <boost/beast/websocket/ssl.hpp>
 
 #include "logging/AsyncLogger.hpp"
+#include "sync/FileDownloadReceiver.hpp"
 #include "sync/ReconnectBackoff.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/SyncHttpClient.hpp"
@@ -77,6 +78,7 @@ public:
     struct Callbacks {
         std::function<void(const std::string& state, const std::string& code)> state;
         std::function<void(const nlohmann::json& message)> message;
+        std::function<void(int rttMs)> rtt;
         std::function<void()> revoked;
     };
 
@@ -169,8 +171,17 @@ private:
         }
         ws_->read_message_max(2 * 1024 * 1024);
         ws_->auto_fragment(true);
-        ws_->control_callback([self = shared_from_this()](websocket::frame_type, beast::string_view) {
-            self->lastActivity_ = steadyClock::now();
+        ws_->control_callback([self = shared_from_this()](websocket::frame_type kind, beast::string_view) {
+            const auto now = steadyClock::now();
+            self->lastActivity_ = now;
+            if (kind == websocket::frame_type::pong && self->pingPending_) {
+                self->pingPending_ = false;
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - self->pingSentAt_).count();
+                if (self->callbacks_.rtt) {
+                    self->callbacks_.rtt(static_cast<int>(std::max<long long>(1, ms)));
+                }
+            }
         });
         handshakeResponse_ = {};
         ws_->set_option(websocket::stream_base::decorator(
@@ -200,6 +211,7 @@ private:
         backoff_.Reset();
         lastActivity_ = steadyClock::now();
         State("connected");
+        SendPingNow();
         Read();
         Heartbeat();
         WriteNext();
@@ -263,12 +275,19 @@ private:
                 self->Retry();
                 return;
             }
-            self->ws_->async_ping(websocket::ping_data{},
-                [self](const boost::system::error_code& pingError) {
-                    if (pingError && !self->stopped_) self->Retry();
-                });
+            self->SendPingNow();
             self->Heartbeat();
         });
+    }
+
+    void SendPingNow() {
+        if (!connected_ || stopped_ || !ws_) return;
+        pingSentAt_ = steadyClock::now();
+        pingPending_ = true;
+        ws_->async_ping(websocket::ping_data{},
+            [self = shared_from_this()](const boost::system::error_code& pingError) {
+                if (pingError && !self->stopped_) self->Retry();
+            });
     }
 
     void Retry() {
@@ -306,6 +325,8 @@ private:
     std::deque<std::string> writes_;
     ReconnectBackoff backoff_;
     steadyClock::time_point lastActivity_ = steadyClock::now();
+    steadyClock::time_point pingSentAt_ = steadyClock::now();
+    bool pingPending_ = false;
     bool connected_ = false;
     bool writing_ = false;
     bool stopped_ = false;
@@ -335,8 +356,20 @@ SyncClientService::~SyncClientService() {
         jobsStopped_ = true;
     }
     jobsReady_.notify_all();
+    {
+        std::lock_guard lock(downloadJobsMutex_);
+        downloadJobsStopped_ = true;
+    }
+    downloadJobsReady_.notify_all();
+    {
+        std::lock_guard lock(activeDownloadsMutex_);
+        for (const auto& [_, flag] : activeDownloads_) {
+            if (flag) flag->store(true);
+        }
+    }
     if (ioThread_.joinable()) ioThread_.join();
     if (uploadThread_.joinable()) uploadThread_.join();
+    if (downloadThread_.joinable()) downloadThread_.join();
 }
 
 void SyncClientService::Start() {
@@ -365,6 +398,7 @@ void SyncClientService::Start() {
     }
 
     uploadThread_ = std::thread([this] { UploadLoop(); });
+    downloadThread_ = std::thread([this] { DownloadLoop(); });
     ioThread_ = std::thread([this] {
         if (credentials_) CreateSession();
         io_.run();
@@ -502,6 +536,9 @@ void SyncClientService::CreateSession() {
         }
     };
     callbacks.message = [this](const nlohmann::json& message) { HandleWsMessage(message); };
+    callbacks.rtt = [this](int rttMs) {
+        Emit("sync_rtt", {{"rtt_ms", rttMs}});
+    };
     callbacks.revoked = [this] {
         ResetSession();
         RevokeLocally();
@@ -559,6 +596,57 @@ void SyncClientService::SendAck(const std::string& id, const std::string& status
     SendJson(ToJson(ClipboardAck{id, status, std::move(error)}));
 }
 
+void SyncClientService::SendFileTransferAck(const std::string& transferId,
+                                            const std::string& status,
+                                            std::optional<std::uint64_t> transferredBytes,
+                                            std::optional<std::uint64_t> totalBytes,
+                                            std::optional<std::string> savedName,
+                                            std::optional<ErrorDetail> error) {
+    FileTransferAck ack;
+    ack.transfer_id = transferId;
+    ack.status = status;
+    ack.transferred_bytes = transferredBytes;
+    ack.total_bytes = totalBytes;
+    ack.saved_name = std::move(savedName);
+    ack.timestamp = Now();
+    ack.error = std::move(error);
+    SendJson(ToJson(ack));
+}
+
+void SyncClientService::RequestRemoteState() {
+    if (!Credentials()) return;
+    RemoteControlRequest req;
+    req.request_id = CredentialStore::NewUuid();
+    req.action = "get_state";
+    req.timestamp = Now();
+    SendJson(ToJson(req));
+}
+
+void SyncClientService::SendRemoteControlUpdate(RemoteControlChanges changes) {
+    if (!Credentials()) {
+        EmitError("AUTH_TOKEN_MISSING", "请先配对 Mac 后再调整远程控制设置。");
+        return;
+    }
+    if (changes.Empty()) return;
+    RemoteControlRequest req;
+    req.request_id = CredentialStore::NewUuid();
+    req.action = "update";
+    req.changes = std::move(changes);
+    req.timestamp = Now();
+    SendJson(ToJson(req));
+}
+
+void SyncClientService::CancelFileDownload(const std::string& transferId) {
+    {
+        std::lock_guard lock(activeDownloadsMutex_);
+        if (const auto it = activeDownloads_.find(transferId); it != activeDownloads_.end() && it->second) {
+            it->second->store(true);
+        }
+    }
+    SendFileTransferAck(transferId, "cancelled");
+    Emit("download_cancelled", {{"id", transferId}});
+}
+
 void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     const auto type = message.at("type").get<std::string>();
     if (type == "ping") {
@@ -570,6 +658,36 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     if (type == "error") {
         const auto error = ErrorDetailFromJson(message.at("error"));
         EmitError(error.code, error.message);
+        return;
+    }
+    if (type == "remote_state_sync") {
+        const auto sync = RemoteStateSyncFromJson(message);
+        nlohmann::json payload = {
+            {"status", sync.status},
+            {"reason", sync.reason},
+            {"request_id", sync.request_id ? nlohmann::json(*sync.request_id) : nlohmann::json(nullptr)},
+            {"state", message.at("state")},
+            {"rejected_fields", sync.rejected_fields},
+            {"error", sync.error ? ToJson(*sync.error) : nlohmann::json(nullptr)}
+        };
+        Emit("remote_state_sync", std::move(payload));
+        return;
+    }
+    if (type == "file_offer") {
+        const auto offer = FileOfferFromJson(message);
+        HandleFileOffer(offer);
+        return;
+    }
+    if (type == "file_transfer_ack") {
+        const auto ack = FileTransferAckFromJson(message);
+        if (ack.status == "cancelled") {
+            std::lock_guard lock(activeDownloadsMutex_);
+            if (const auto it = activeDownloads_.find(ack.transfer_id);
+                it != activeDownloads_.end() && it->second) {
+                it->second->store(true);
+            }
+            Emit("download_cancelled", {{"id", ack.transfer_id}});
+        }
         return;
     }
     if (type != "clipboard_sync") throw std::invalid_argument("unsupported WebSocket message type");
@@ -611,16 +729,165 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     });
 }
 
+void SyncClientService::HandleFileOffer(const FileOffer& offer) {
+    auto credentials = Credentials();
+    if (!credentials) {
+        SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt,
+                            ErrorDetail{"AUTH_TOKEN_MISSING", "Windows client is not paired.", false, std::nullopt});
+        return;
+    }
+    if (!CurrentEntitlements().file_download) {
+        const ErrorDetail err{"LICENSE_PRO_REQUIRED",
+                              "严格授权门控下接收来自 Mac 的文件需要 SunDeck Pro 授权。", false, std::nullopt};
+        SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt, err);
+        Emit("download_error", {{"id", offer.transfer_id}, {"name", offer.file_name},
+                                {"code", err.code}, {"message", err.message}});
+        return;
+    }
+
+    const auto inboxDir = DefaultInboxDirectory();
+    try {
+        (void)SanitizeWindowsFilename(offer.file_name);
+        if (offer.size_bytes > kMaxFileTransferBytes) {
+            throw SyncError("FILE_TOO_LARGE", "Offered file exceeds 4 GiB limit.", 413, false);
+        }
+        EnsureSufficientDiskSpace(inboxDir, offer.size_bytes);
+    } catch (const SyncError& err) {
+        SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt,
+                            ErrorDetail{err.code, err.what(), err.retryable, std::nullopt});
+        Emit("download_error", {{"id", offer.transfer_id}, {"name", offer.file_name},
+                                {"code", err.code}, {"message", err.what()}});
+        return;
+    }
+
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard lock(activeDownloadsMutex_);
+        activeDownloads_[offer.transfer_id] = cancelFlag;
+    }
+
+    SendFileTransferAck(offer.transfer_id, "accepted");
+    Emit("download_started", {
+        {"id", offer.transfer_id},
+        {"name", offer.file_name},
+        {"total_bytes", offer.size_bytes},
+        {"sha256", offer.sha256},
+        {"timestamp", Now()}
+    });
+
+    EnqueueDownloadJob([this, credentials = *credentials, offer, inboxDir, cancelFlag] {
+        struct CleanupGuard {
+            std::mutex& mtx;
+            std::map<std::string, std::shared_ptr<std::atomic<bool>>>& map;
+            std::string id;
+            ~CleanupGuard() {
+                std::lock_guard lock(mtx);
+                map.erase(id);
+            }
+        } guard{activeDownloadsMutex_, activeDownloads_, offer.transfer_id};
+
+        constexpr int kMaxAttempts = 3;
+        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (cancelFlag->load()) {
+                Emit("download_cancelled", {{"id", offer.transfer_id}});
+                return;
+            }
+            try {
+                SyncHttpClient client;
+                auto lastAckAt = steadyClock::now();
+                std::uint64_t lastAckBytes = 0;
+
+                const auto committed = client.DownloadFile(
+                    credentials, offer, inboxDir,
+                    [this, &offer, &lastAckAt, &lastAckBytes](std::uint64_t received, std::uint64_t total) {
+                        const auto now = steadyClock::now();
+                        const bool fivePercent = (total > 0 && received > lastAckBytes &&
+                                                  (received - lastAckBytes) * 20 >= total);
+                        const bool halfSecond = (now - lastAckAt >= std::chrono::milliseconds(500));
+                        if (received == total || fivePercent || halfSecond) {
+                            lastAckAt = now;
+                            lastAckBytes = received;
+                            SendFileTransferAck(offer.transfer_id, "downloading", received, total);
+                            Emit("download_progress", {
+                                {"id", offer.transfer_id},
+                                {"received_bytes", received},
+                                {"total_bytes", total}
+                            });
+                        }
+                    },
+                    cancelFlag.get());
+
+                // Only report saved_name over WebSocket (never leak Windows local directory path).
+                SendFileTransferAck(offer.transfer_id, "completed",
+                                    committed.size_bytes, committed.size_bytes,
+                                    committed.saved_name);
+                Emit("download_complete", {
+                    {"id", offer.transfer_id},
+                    {"name", offer.file_name},
+                    {"saved_name", committed.saved_name},
+                    {"saved_path", Utf8FromPath(committed.saved_path)},
+                    {"size_bytes", committed.size_bytes},
+                    {"sha256", committed.sha256},
+                    {"timestamp", Now()}
+                });
+                return;
+            } catch (const SyncError& err) {
+                if (err.code == "FILE_OFFER_CANCELLED" || cancelFlag->load()) {
+                    Emit("download_cancelled", {{"id", offer.transfer_id}});
+                    return;
+                }
+                const bool canRetry = err.retryable && attempt < kMaxAttempts && Now() < offer.expires_at;
+                if (canRetry) {
+                    sundeck::log::Log()->warn("download retry attempt={} code={}", attempt, err.code);
+                    continue;
+                }
+                SendFileTransferAck(offer.transfer_id, "failed", std::nullopt, std::nullopt, std::nullopt,
+                                    ErrorDetail{err.code, err.what(), false, std::nullopt});
+                Emit("download_error", {
+                    {"id", offer.transfer_id},
+                    {"name", offer.file_name},
+                    {"code", err.code},
+                    {"message", err.what()}
+                });
+                return;
+            } catch (const std::exception& err) {
+                SendFileTransferAck(offer.transfer_id, "failed", std::nullopt, std::nullopt, std::nullopt,
+                                    ErrorDetail{"FILE_IO_ERROR", err.what(), false, std::nullopt});
+                Emit("download_error", {
+                    {"id", offer.transfer_id},
+                    {"name", offer.file_name},
+                    {"code", "FILE_IO_ERROR"},
+                    {"message", err.what()}
+                });
+                return;
+            }
+        }
+    });
+}
+
 void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
     auto credentials = Credentials();
     if (!credentials) {
         EmitError("AUTH_TOKEN_MISSING", "Pair with a Mac before sending files.");
         return;
     }
+    const bool uploadAllowed = CurrentEntitlements().file_upload;
     for (const auto& file : files) {
         const auto id = CredentialStore::NewUuid();
         const auto name = FilenameUtf8(file);
+        if (!uploadAllowed) {
+            Emit("upload_error", {{"id", id}, {"name", name},
+                                  {"code", "LICENSE_PRO_REQUIRED"},
+                                  {"message", "严格授权门控下发送文件到 Mac 需要 SunDeck Pro 授权。"}});
+            continue;
+        }
         std::error_code ec;
+        if (std::filesystem::is_directory(file, ec)) {
+            Emit("upload_error", {{"id", id}, {"name", name},
+                                  {"code", "FILE_INVALID_FILENAME"},
+                                  {"message", "暂不支持直接发送文件夹，请先压缩为 ZIP 后发送。"}});
+            continue;
+        }
         const auto size = std::filesystem::file_size(file, ec);
         if (ec) {
             Emit("upload_error", {{"id", id}, {"name", name}, {"message", "File is unavailable."}});
@@ -640,6 +907,8 @@ void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
                     });
                 Emit("upload_complete", {{"id", id}, {"name", name}, {"saved_name", response.saved_name},
                                          {"size_bytes", response.size_bytes}, {"sha256", response.sha256}});
+            } catch (const SyncError& error) {
+                Emit("upload_error", {{"id", id}, {"name", name}, {"code", error.code}, {"message", error.what()}});
             } catch (const std::exception& error) {
                 Emit("upload_error", {{"id", id}, {"name", name}, {"message", error.what()}});
             }
@@ -654,6 +923,43 @@ void SyncClientService::EnqueueJob(std::function<void()> job) {
         jobs_.push_back(std::move(job));
     }
     jobsReady_.notify_one();
+}
+
+void SyncClientService::EnqueueDownloadJob(std::function<void()> job) {
+    {
+        std::lock_guard lock(downloadJobsMutex_);
+        if (downloadJobsStopped_) return;
+        downloadJobs_.push_back(std::move(job));
+    }
+    downloadJobsReady_.notify_one();
+}
+
+void SyncClientService::DownloadLoop() {
+    while (true) {
+        std::function<void()> job;
+        {
+            std::unique_lock lock(downloadJobsMutex_);
+            downloadJobsReady_.wait(lock, [this] { return downloadJobsStopped_ || !downloadJobs_.empty(); });
+            if (downloadJobsStopped_ && downloadJobs_.empty()) return;
+            job = std::move(downloadJobs_.front());
+            downloadJobs_.pop_front();
+        }
+        try {
+            job();
+        } catch (const std::exception& error) {
+            ReportException(error);
+        }
+    }
+}
+
+license::LicenseEntitlements SyncClientService::CurrentEntitlements() {
+    license::LicenseVerificationResult current;
+    {
+        std::lock_guard lock(licenseMutex_);
+        current = licenseResult_;
+    }
+    return license::LicenseEntitlements::Compute(
+        current, license::IsStrictLicenseEnforcementEnabled());
 }
 
 void SyncClientService::UploadLoop() {
@@ -797,7 +1103,8 @@ void SyncClientService::EmitLicenseState() {
             {"dynamic_hidpi", entitlements.dynamic_hidpi},
             {"uu_office_keymap", entitlements.uu_office_keymap},
             {"clipboard_image", entitlements.clipboard_image},
-            {"file_upload", entitlements.file_upload}
+            {"file_upload", entitlements.file_upload},
+            {"file_download", entitlements.file_download}
         }}
     };
     Emit("license", std::move(payload));

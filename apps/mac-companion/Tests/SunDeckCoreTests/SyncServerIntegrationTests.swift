@@ -110,6 +110,15 @@ final class SyncServerIntegrationTests: XCTestCase {
         )
         defer { wsClient.close() }
 
+        let initialSyncData = try wsClient.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let initialSync) = try ClipboardWSMessage.decodeStrict(from: initialSyncData) else {
+            XCTFail("Expected initial remote_state_sync frame upon WebSocket upgrade")
+            return
+        }
+        XCTAssertEqual(initialSync.status, .sync)
+        XCTAssertEqual(initialSync.reason, .initialSync)
+        XCTAssertNil(initialSync.requestId)
+
         let (normText, textSha) = ClipboardMonitor.normalizeTextAndHash("跨端同步测试 🚀")
         let textMsg = ClipboardTextSync(
             sha256: textSha,
@@ -317,6 +326,481 @@ final class SyncServerIntegrationTests: XCTestCase {
         let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
         XCTAssertEqual(statusResp.licenseTier, "pro")
         XCTAssertEqual(statusResp.licenseKey, testVectorPro)
+        XCTAssertTrue(statusResp.capabilities.fileDownload)
+        XCTAssertTrue(statusResp.capabilities.remoteControl)
+    }
+
+    func testRemoteControlGetStateUpdateAndBroadcastToSecondClient() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-rc-it-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let mockDisplayDriver = IntegrationMockDisplayDriver()
+        let powerMgr = PowerAssertionManager(driver: IntegrationNoOpPowerDriver())
+        let displayMgr = VirtualDisplayManager(
+            driver: mockDisplayDriver,
+            powerManager: powerMgr,
+            dynamicHiDPIAllowed: { true },
+            persistentStandby: true
+        )
+        displayMgr.ensureStandbyDisplay()
+        _ = displayMgr.sessionStart(
+            SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 120, scaleMode: .auto),
+            enableWatchdog: false
+        )
+        defer { displayMgr.shutdown() }
+
+        let inputInterceptor = MacInputInterceptor(
+            logger: StructuredLogger(logFileURL: tmpRoot.appendingPathComponent("test.log"), component: "test"),
+            store: MacInputPreferencesStore(fileURL: tmpRoot.appendingPathComponent("input_prefs.json")),
+            uuOfficeAllowed: true
+        )
+
+        let bridge = SyncRemoteControlBridge.live(
+            displayManager: displayMgr,
+            inputInterceptor: inputInterceptor,
+            powerManager: powerMgr
+        )
+        let server = try SyncServer(
+            config: SyncServerConfig(listenPort: 0, inboxPath: tmpRoot.appendingPathComponent("Inbox").path),
+            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
+            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
+            pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
+            remoteControlBridge: bridge
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+
+        // Pair client A and client B
+        let (pinA, _) = server.refreshPairingPin()
+        let pairA = try performPair(port: port, fp: fp, pin: pinA, clientId: "550e8400-e29b-41d4-a716-446655440010", name: "WinA")
+        let (pinB, _) = server.refreshPairingPin()
+        let pairB = try performPair(port: port, fp: fp, pin: pinB, clientId: "550e8400-e29b-41d4-a716-446655440011", name: "WinB")
+
+        let wsA = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairA.token, clientId: "550e8400-e29b-41d4-a716-446655440010")
+        defer { wsA.close() }
+        let wsB = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairB.token, clientId: "550e8400-e29b-41d4-a716-446655440011")
+        defer { wsB.close() }
+
+        // Drain initial_sync on both
+        _ = try wsA.receiveNextTextMessage(timeout: 3.0)
+        _ = try wsB.receiveNextTextMessage(timeout: 3.0)
+
+        // 1) get_state
+        let getReqId = "550e8400-e29b-41d4-a716-446655440100"
+        let getReq = RemoteControlRequest(requestId: getReqId, action: .getState)
+        try wsA.sendText(ClipboardWSMessage.remoteControlRequest(getReq).encode())
+        let queryRespData = try wsA.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let querySync) = try ClipboardWSMessage.decodeStrict(from: queryRespData) else {
+            return XCTFail("Expected remote_state_sync query response")
+        }
+        XCTAssertEqual(querySync.requestId, getReqId)
+        XCTAssertEqual(querySync.status, .sync)
+        XCTAssertEqual(querySync.reason, .query)
+        XCTAssertTrue(querySync.state.virtualDisplay.active)
+        XCTAssertEqual(querySync.state.virtualDisplay.logicalWidth, 1280)
+
+        // 2) update multiple fields from WinA -> applied to WinA + host_changed broadcast to WinB
+        let updReqId = "550e8400-e29b-41d4-a716-446655440101"
+        let updReq = RemoteControlRequest(
+            requestId: updReqId,
+            action: .update,
+            changes: RemoteControlChanges(
+                keymapMode: .macPhysical,
+                keymapPaused: true,
+                cursorGuardEnabled: false,
+                preventSleepEnabled: true,
+                displayScaleMode: .hidpi1_5x,
+                clipboardSyncEnabled: false
+            )
+        )
+        try wsA.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
+
+        let ackAData = try wsA.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let appliedA) = try ClipboardWSMessage.decodeStrict(from: ackAData) else {
+            return XCTFail("Expected applied remote_state_sync on WinA")
+        }
+        XCTAssertEqual(appliedA.requestId, updReqId)
+        XCTAssertEqual(appliedA.status, .applied)
+        XCTAssertEqual(appliedA.reason, .controlRequest)
+        XCTAssertEqual(appliedA.state.keymapMode, .macPhysical)
+        XCTAssertTrue(appliedA.state.keymapPaused)
+        XCTAssertFalse(appliedA.state.cursorGuardEnabled)
+        XCTAssertTrue(appliedA.state.preventSleepEnabled)
+        XCTAssertEqual(appliedA.state.displayScaleMode, .hidpi1_5x)
+        XCTAssertEqual(appliedA.state.virtualDisplay.logicalWidth, 1706)
+        XCTAssertFalse(appliedA.state.clipboardSyncEnabled)
+
+        let pushBData = try wsB.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let hostChangedB) = try ClipboardWSMessage.decodeStrict(from: pushBData) else {
+            return XCTFail("Expected host_changed broadcast on WinB")
+        }
+        XCTAssertNil(hostChangedB.requestId)
+        XCTAssertEqual(hostChangedB.status, .sync)
+        XCTAssertEqual(hostChangedB.reason, .hostChanged)
+        XCTAssertEqual(hostChangedB.state.displayScaleMode, .hidpi1_5x)
+        XCTAssertEqual(hostChangedB.state.keymapMode, .macPhysical)
+
+        // 3) Host-initiated change on Mac -> proactively broadcast to both WinA and WinB
+        inputInterceptor.setMode(.bypass)
+        server.broadcastHostState(reason: .hostChanged)
+        let hostPushA = try wsA.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let syncA) = try ClipboardWSMessage.decodeStrict(from: hostPushA) else {
+            return XCTFail("Expected proactive host_changed on WinA")
+        }
+        XCTAssertEqual(syncA.state.keymapMode, .bypass)
+    }
+
+    func testRemoteControlAtomicPreValidationAndStrictLicenseGate() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-rc-gate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let licenseManager = LicenseManager(
+            storageURL: tmpRoot.appendingPathComponent("license.key"),
+            strictGateEnforced: true
+        )
+        let mockDisplayDriver = IntegrationMockDisplayDriver()
+        let powerMgr = PowerAssertionManager(driver: IntegrationNoOpPowerDriver())
+        let displayMgr = VirtualDisplayManager(
+            driver: mockDisplayDriver,
+            powerManager: powerMgr,
+            dynamicHiDPIAllowed: { licenseManager.currentSnapshot().entitlements.dynamicHiDPI },
+            persistentStandby: true
+        )
+        displayMgr.ensureStandbyDisplay()
+        defer { displayMgr.shutdown() }
+
+        let inputInterceptor = MacInputInterceptor(
+            logger: StructuredLogger(logFileURL: tmpRoot.appendingPathComponent("test.log"), component: "test"),
+            store: MacInputPreferencesStore(fileURL: tmpRoot.appendingPathComponent("input_prefs.json")),
+            uuOfficeAllowed: licenseManager.currentSnapshot().entitlements.uuOfficeKeymap
+        )
+        let bridge = SyncRemoteControlBridge.live(
+            displayManager: displayMgr,
+            inputInterceptor: inputInterceptor,
+            powerManager: powerMgr
+        )
+        let server = try SyncServer(
+            config: SyncServerConfig(listenPort: 0, inboxPath: tmpRoot.appendingPathComponent("Inbox").path),
+            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
+            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
+            pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
+            remoteControlBridge: bridge,
+            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let (pin, _) = server.refreshPairingPin()
+        let pairResp = try performPair(port: port, fp: fp, pin: pin, clientId: "550e8400-e29b-41d4-a716-446655440020", name: "WinFree")
+
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: "550e8400-e29b-41d4-a716-446655440020")
+        defer { ws.close() }
+        _ = try ws.receiveNextTextMessage(timeout: 3.0)
+
+        // 1) Atomic All-or-Nothing rejection: {keymap_mode: "uu_office", prevent_sleep_enabled: true}
+        // Must reject entire request with LICENSE_PRO_REQUIRED AND NOT mutate prevent_sleep_enabled.
+        let reqId1 = "550e8400-e29b-41d4-a716-446655440201"
+        let req1 = RemoteControlRequest(
+            requestId: reqId1,
+            action: .update,
+            changes: RemoteControlChanges(keymapMode: .uuOffice, preventSleepEnabled: true)
+        )
+        try ws.sendText(ClipboardWSMessage.remoteControlRequest(req1).encode())
+        let resp1Data = try ws.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let rej1) = try ClipboardWSMessage.decodeStrict(from: resp1Data) else {
+            return XCTFail("Expected rejected remote_state_sync")
+        }
+        XCTAssertEqual(rej1.requestId, reqId1)
+        XCTAssertEqual(rej1.status, .rejected)
+        XCTAssertEqual(rej1.error?.code, .licenseProRequired)
+        XCTAssertEqual(rej1.rejectedFields, [.keymapMode])
+        XCTAssertFalse(rej1.state.preventSleepEnabled)
+        XCTAssertFalse(powerMgr.isIdleKeepAwakeEnabled)
+
+        // 2) Display scale change while standby -> CONTROL_DISPLAY_NOT_ACTIVE
+        let reqId2 = "550e8400-e29b-41d4-a716-446655440202"
+        let req2 = RemoteControlRequest(
+            requestId: reqId2,
+            action: .update,
+            changes: RemoteControlChanges(displayScaleMode: .native1x)
+        )
+        try ws.sendText(ClipboardWSMessage.remoteControlRequest(req2).encode())
+        let resp2Data = try ws.receiveNextTextMessage(timeout: 3.0)
+        guard case .remoteStateSync(let rej2) = try ClipboardWSMessage.decodeStrict(from: resp2Data) else {
+            return XCTFail("Expected rejected remote_state_sync")
+        }
+        XCTAssertEqual(rej2.status, .rejected)
+        XCTAssertEqual(rej2.error?.code, .controlDisplayNotActive)
+        XCTAssertEqual(rej2.rejectedFields, [.displayScaleMode])
+    }
+
+    func testMacToWinFileOfferStreamingDownloadAndOneTimeTokenCleanup() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-file-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let sourceFile = tmpRoot.appendingPathComponent("项目方案 v2.bin")
+        var rawBytes = [UInt8](repeating: 0, count: 5 * 1024 * 1024)
+        for i in 0..<rawBytes.count {
+            rawBytes[i] = UInt8((i * 17 + 3) & 0xFF)
+        }
+        let payload = Data(rawBytes)
+        try payload.write(to: sourceFile)
+        let expectedSha = ClipboardMonitor.sha256Hex(payload)
+
+        let server = try SyncServer(
+            config: SyncServerConfig(listenPort: 0, inboxPath: tmpRoot.appendingPathComponent("Inbox").path),
+            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
+            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
+            pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard())
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let clientId = "550e8400-e29b-41d4-a716-446655440030"
+        let (pin, _) = server.refreshPairingPin()
+        let pairResp = try performPair(port: port, fp: fp, pin: pin, clientId: clientId, name: "WinDL")
+
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: clientId)
+        defer { ws.close() }
+        _ = try ws.receiveNextTextMessage(timeout: 3.0) // initial_sync
+
+        let offeredSem = DispatchSemaphore(value: 0)
+        final class OfferResultBox: @unchecked Sendable {
+            var result: Result<FileOffer, IPCErrorResponse>?
+        }
+        let offeredBox = OfferResultBox()
+        server.offerFileToConnectedClients(fileURL: sourceFile) { res in
+            offeredBox.result = res
+            offeredSem.signal()
+        }
+        XCTAssertEqual(offeredSem.wait(timeout: .now() + 5.0), .success)
+        guard case .success(let preparedOffer) = offeredBox.result else {
+            return XCTFail("Expected file offer preparation to succeed")
+        }
+
+        let wsFrameData = try ws.receiveNextTextMessage(timeout: 3.0)
+        guard case .fileOffer(let offer) = try ClipboardWSMessage.decodeStrict(from: wsFrameData) else {
+            return XCTFail("Expected file_offer frame over WebSocket")
+        }
+        XCTAssertEqual(offer.transferId, preparedOffer.transferId)
+        XCTAssertEqual(offer.fileName, "项目方案 v2.bin")
+        XCTAssertEqual(offer.sizeBytes, UInt64(payload.count))
+        XCTAssertEqual(offer.sha256, expectedSha)
+        XCTAssertEqual(offer.downloadURL, "/api/v1/files/download/\(offer.transferId)")
+
+        // Send accepted + downloading acks
+        try ws.sendText(ClipboardWSMessage.fileTransferAck(FileTransferAck(
+            transferId: offer.transferId,
+            status: .accepted
+        )).encode())
+
+        // Stream download over TLS with Bearer token
+        let dlHTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "GET",
+                path: offer.downloadURL,
+                headers: ["Authorization": "Bearer \(pairResp.token)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(dlHTTP.statusCode, 200)
+        XCTAssertEqual(dlHTTP.headers["content-type"], "application/octet-stream")
+        XCTAssertEqual(dlHTTP.headers["content-length"], String(payload.count))
+        XCTAssertNotNil(dlHTTP.headers["content-disposition"])
+        XCTAssertEqual(dlHTTP.headers["x-transfer-id"], offer.transferId)
+        XCTAssertNotNil(dlHTTP.headers["x-file-name"])
+        XCTAssertEqual(dlHTTP.headers["x-file-sha256"], expectedSha)
+        XCTAssertEqual(dlHTTP.headers["x-file-size"], String(payload.count))
+        XCTAssertEqual(dlHTTP.headers["cache-control"], "no-store")
+        XCTAssertEqual(dlHTTP.headers["x-content-type-options"], "nosniff")
+        XCTAssertEqual(dlHTTP.body, payload)
+
+        // Second download of same transfer_id must return 404 FILE_OFFER_NOT_FOUND
+        let secondHTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "GET",
+                path: offer.downloadURL,
+                headers: ["Authorization": "Bearer \(pairResp.token)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(secondHTTP.statusCode, 404)
+        let notFoundErr = try JSONDecoder().decode(IPCErrorResponse.self, from: secondHTTP.body)
+        XCTAssertEqual(notFoundErr.error.code, .fileOfferNotFound)
+
+        // Completed ack updates outgoing record
+        try ws.sendText(ClipboardWSMessage.fileTransferAck(FileTransferAck(
+            transferId: offer.transferId,
+            status: .completed,
+            transferredBytes: UInt64(payload.count),
+            totalBytes: UInt64(payload.count),
+            savedName: "项目方案 v2 (1).bin"
+        )).encode())
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if let rec = server.currentSnapshot().outgoingFiles.first(where: { $0.id == offer.transferId }),
+               rec.phase == .completed,
+               rec.savedName == "项目方案 v2 (1).bin" {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTFail("Expected outgoing file record to reach completed state with savedName")
+    }
+
+    func testStrictLicenseGateReturnsLicenseProRequiredAcrossAllPaths() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-strict-pro-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let licenseManager = LicenseManager(
+            storageURL: tmpRoot.appendingPathComponent("license.key"),
+            strictGateEnforced: true
+        )
+        let server = try SyncServer(
+            config: SyncServerConfig(listenPort: 0, inboxPath: tmpRoot.appendingPathComponent("Inbox").path),
+            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
+            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
+            pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
+            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let (pin, _) = server.refreshPairingPin()
+        let pairResp = try performPair(port: port, fp: fp, pin: pin, clientId: "550e8400-e29b-41d4-a716-446655440040", name: "WinStrict1")
+
+        // Second controller pairing blocked with 403 LICENSE_PRO_REQUIRED
+        let (pin2, _) = server.refreshPairingPin()
+        let pair2Req = PairRequest(
+            pin: pin2,
+            clientId: "550e8400-e29b-41d4-a716-446655440041",
+            clientName: "WinStrict2",
+            clientOS: .windows,
+            clientVersion: "0.1.0"
+        )
+        let pair2HTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "POST",
+                path: "/api/v1/pair",
+                headers: ["Content-Type": "application/json"],
+                body: try JSONEncoder().encode(pair2Req)
+            )
+        )
+        XCTAssertEqual(pair2HTTP.statusCode, 403)
+        XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: pair2HTTP.body).error.code, .licenseProRequired)
+
+        // POST /api/v1/blobs -> 403 LICENSE_PRO_REQUIRED
+        let blobHTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "POST",
+                path: "/api/v1/blobs",
+                headers: ["Authorization": "Bearer \(pairResp.token)", "Content-Type": "image/png"],
+                body: Data([1, 2, 3, 4])
+            )
+        )
+        XCTAssertEqual(blobHTTP.statusCode, 403)
+        XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: blobHTTP.body).error.code, .licenseProRequired)
+
+        // POST /api/v1/files/upload -> 403 LICENSE_PRO_REQUIRED
+        let uploadHTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "POST",
+                path: "/api/v1/files/upload",
+                headers: ["Authorization": "Bearer \(pairResp.token)", "Content-Type": "multipart/form-data; boundary=abc"],
+                body: Data("--abc--\r\n".utf8)
+            )
+        )
+        XCTAssertEqual(uploadHTTP.statusCode, 403)
+        XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: uploadHTTP.body).error.code, .licenseProRequired)
+
+        // GET /api/v1/files/download/<id> -> 403 LICENSE_PRO_REQUIRED
+        let dlHTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "GET",
+                path: "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999",
+                headers: ["Authorization": "Bearer \(pairResp.token)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(dlHTTP.statusCode, 403)
+        XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: dlHTTP.body).error.code, .licenseProRequired)
+
+        // WS imageSync -> rejected LICENSE_PRO_REQUIRED
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: "550e8400-e29b-41d4-a716-446655440040")
+        defer { ws.close() }
+        _ = try ws.receiveNextTextMessage(timeout: 3.0)
+        let dummySha = String(repeating: "a", count: 64)
+        try ws.sendText(ClipboardWSMessage.imageSync(ClipboardImageRefSync(
+            mime: "image/png",
+            sha256: dummySha,
+            fileURL: "/api/v1/blobs/\(dummySha)",
+            sizeBytes: 128
+        )).encode())
+        let imgAckData = try ws.receiveNextTextMessage(timeout: 3.0)
+        guard case .ack(let imgAck) = try ClipboardWSMessage.decodeStrict(from: imgAckData) else {
+            return XCTFail("Expected clipboard_ack rejection")
+        }
+        XCTAssertEqual(imgAck.status, .rejected)
+        XCTAssertEqual(imgAck.error?.code, .licenseProRequired)
+    }
+
+    private func performPair(
+        port: UInt16,
+        fp: String,
+        pin: String,
+        clientId: String,
+        name: String
+    ) throws -> PairResponse {
+        let pairReq = PairRequest(
+            pin: pin,
+            clientId: clientId,
+            clientName: name,
+            clientOS: .windows,
+            clientVersion: "0.1.0"
+        )
+        let pairHTTP = try sendTLSHTTPRequestFull(
+            port: port,
+            expectedCertSHA256: fp,
+            rawRequest: buildHTTPRequest(
+                method: "POST",
+                path: "/api/v1/pair",
+                headers: ["Content-Type": "application/json"],
+                body: try JSONEncoder().encode(pairReq)
+            )
+        )
+        XCTAssertEqual(pairHTTP.statusCode, 200)
+        return try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
     }
 
     // MARK: - TLS Loopback Test Helpers
@@ -360,6 +844,15 @@ final class SyncServerIntegrationTests: XCTestCase {
         expectedCertSHA256: String,
         rawRequest: Data
     ) throws -> (statusCode: Int, body: Data) {
+        let full = try sendTLSHTTPRequestFull(port: port, expectedCertSHA256: expectedCertSHA256, rawRequest: rawRequest)
+        return (full.statusCode, full.body)
+    }
+
+    private func sendTLSHTTPRequestFull(
+        port: UInt16,
+        expectedCertSHA256: String,
+        rawRequest: Data
+    ) throws -> (statusCode: Int, headers: [String: String], body: Data) {
         let params = makePinnedTLSParameters(expectedCertSHA256: expectedCertSHA256)
         let conn = NWConnection(
             host: NWEndpoint.Host("127.0.0.1"),
@@ -407,11 +900,20 @@ final class SyncServerIntegrationTests: XCTestCase {
             throw NSError(domain: "SyncTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing HTTP response headers"])
         }
         let headText = String(data: accumulated.subdata(in: 0..<sep.lowerBound), encoding: .utf8) ?? ""
-        let firstLine = headText.components(separatedBy: "\r\n").first ?? ""
+        let lines = headText.components(separatedBy: "\r\n")
+        let firstLine = lines.first ?? ""
         let parts = firstLine.split(separator: " ")
         let statusCode = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() where !line.isEmpty {
+            if let colon = line.firstIndex(of: ":") {
+                let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
         let body = accumulated.subdata(in: sep.upperBound..<accumulated.endIndex)
-        return (statusCode, body)
+        return (statusCode, headers, body)
     }
 
     private final class LoopbackWSClient: @unchecked Sendable {
@@ -546,4 +1048,56 @@ final class SyncServerIntegrationTests: XCTestCase {
         let trailing = buf.subdata(in: sep.upperBound..<buf.endIndex)
         return LoopbackWSClient(conn: conn, initialBytes: trailing)
     }
+}
+
+private final class IntegrationNoOpPowerDriver: IOPMAssertionDriver, @unchecked Sendable {
+    private var nextID: UInt32 = 1
+    func createAssertion(kind: PowerAssertionKind, reason: String) throws -> UInt32 {
+        defer { nextID += 1 }
+        return nextID
+    }
+    func releaseAssertion(id: UInt32) -> Bool { true }
+}
+
+private final class IntegrationMockDisplayDriver: VirtualDisplayDriver, @unchecked Sendable {
+    var nextID: CGDirectDisplayID = 50
+    func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool { true }
+    func captureTopologySnapshot(excluding displayID: CGDirectDisplayID?) -> DisplaySnapshot? { nil }
+    func createAndActivateDisplay(
+        plan: VirtualDisplayPlan,
+        backingCanvasSize: (width: Int, height: Int)?,
+        makeMain: Bool,
+        onSystemTermination: @escaping @Sendable (CGDirectDisplayID) -> Void
+    ) throws -> CreatedVirtualDisplayResult {
+        let id = nextID
+        nextID += 1
+        let maxW = max(plan.maxPixelsWide, backingCanvasSize?.width ?? plan.maxPixelsWide)
+        let maxH = max(plan.maxPixelsHigh, backingCanvasSize?.height ?? plan.maxPixelsHigh)
+        return CreatedVirtualDisplayResult(
+            displayID: id,
+            appliedLogicalWidth: plan.targetLogicalWidth,
+            appliedLogicalHeight: plan.targetLogicalHeight,
+            hiDPI: plan.hiDPI,
+            appliedRefreshRate: plan.refreshRate,
+            maxPixelsWide: maxW,
+            maxPixelsHigh: maxH,
+            applyPlanInPlace: { newPlan, _ in
+                AppliedDisplayMode(
+                    logicalWidth: newPlan.targetLogicalWidth,
+                    logicalHeight: newPlan.targetLogicalHeight,
+                    pixelWidth: newPlan.targetLogicalWidth * (newPlan.hiDPI ? 2 : 1),
+                    pixelHeight: newPlan.targetLogicalHeight * (newPlan.hiDPI ? 2 : 1),
+                    hiDPI: newPlan.hiDPI,
+                    refreshRate: newPlan.refreshRate
+                )
+            },
+            invalidate: {}
+        )
+    }
+    @discardableResult
+    func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool
+    ) -> Bool { true }
 }

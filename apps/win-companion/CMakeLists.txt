@@ -23,11 +23,13 @@ add_library(sundeck_sync_core STATIC
     src/license/LicenseVerifier.cpp
     src/logging/Redactor.cpp
     src/sync/CertPinning.cpp
+    src/sync/FileDownloadReceiver.cpp
     src/sync/MultipartBuilder.cpp
     src/sync/PairingUri.cpp
     src/sync/ProtocolMessages.cpp
     src/sync/ReconnectBackoff.cpp
     src/sync/Sha256.cpp
+    src/ui/FloatingDockLayout.cpp
 )
 add_library(SunDeck::SyncCore ALIAS sundeck_sync_core)
 target_include_directories(sundeck_sync_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -49,6 +51,8 @@ endif()
 add_executable(sundeck_win_tests
     tests/CertPinningTests.cpp
     tests/ClipboardAntiLoopTests.cpp
+    tests/FileDownloadReceiverTests.cpp
+    tests/FloatingDockLayoutTests.cpp
     tests/LicenseVerifierTests.cpp
     tests/MultipartBuilderTests.cpp
     tests/PairingUriTests.cpp
@@ -110,6 +114,7 @@ if(WIN32)
         src/app.rc
         src/hook/FocusMonitor.cpp
         src/hook/MoonlightDetector.cpp
+        src/hook/MoonlightWindowController.cpp
         src/license/LicenseStore.cpp
         src/logging/AsyncLogger.cpp
         src/clipboard/ClipboardService.cpp
@@ -118,8 +123,8 @@ if(WIN32)
         src/sync/SyncClientService.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
-        src/ui/DropPillWindow.cpp
         src/ui/ExplorerSelection.cpp
+        src/ui/FloatingDockWindow.cpp
         src/ui/TrayController.cpp
         src/ui/SettingsWindow.cpp
     )

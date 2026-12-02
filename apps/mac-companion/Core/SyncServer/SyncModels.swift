@@ -12,6 +12,11 @@ public enum SyncProtocolConstants {
     public static let blobTTLSeconds: TimeInterval = 300
     public static let maxBlobStoreTotalBytes = 67_108_864
     public static let maxUploadFileBytes: UInt64 = 4_294_967_296
+    public static let maxDownloadFileBytes: UInt64 = 4_294_967_296
+    public static let fileOfferTTLSeconds: TimeInterval = 300
+    public static let fileDownloadChunkBytes = 65_536
+    public static let fileOfferSweepIntervalSeconds: TimeInterval = 60
+    public static let maxDownloadRetries = 2
     public static let wsPingIntervalSeconds: TimeInterval = 25
     public static let wsPongTimeoutSeconds: TimeInterval = 60
     public static let maxWebSocketFrameBytes = 2_097_152
@@ -132,29 +137,102 @@ public struct SyncCapabilities: Codable, Equatable, Sendable {
     public let clipboardText: Bool
     public let clipboardImage: Bool
     public let fileUpload: Bool
+    public let fileDownload: Bool
+    public let remoteControl: Bool
+    public let dynamicHiDPI: Bool
+    public let uuOfficeKeymap: Bool
     public let maxClipboardImageBytes: Int
     public let maxUploadFileBytes: UInt64
+    public let maxDownloadFileBytes: UInt64
 
     enum CodingKeys: String, CodingKey {
         case clipboardText = "clipboard_text"
         case clipboardImage = "clipboard_image"
         case fileUpload = "file_upload"
+        case fileDownload = "file_download"
+        case remoteControl = "remote_control"
+        case dynamicHiDPI = "dynamic_hidpi"
+        case uuOfficeKeymap = "uu_office_keymap"
         case maxClipboardImageBytes = "max_clipboard_image_bytes"
         case maxUploadFileBytes = "max_upload_file_bytes"
+        case maxDownloadFileBytes = "max_download_file_bytes"
     }
 
     public init(
         clipboardText: Bool = true,
         clipboardImage: Bool = true,
         fileUpload: Bool = true,
+        fileDownload: Bool = true,
+        remoteControl: Bool = true,
+        dynamicHiDPI: Bool = true,
+        uuOfficeKeymap: Bool = true,
         maxClipboardImageBytes: Int = SyncProtocolConstants.maxImageBlobBytes,
-        maxUploadFileBytes: UInt64 = SyncProtocolConstants.maxUploadFileBytes
+        maxUploadFileBytes: UInt64 = SyncProtocolConstants.maxUploadFileBytes,
+        maxDownloadFileBytes: UInt64 = SyncProtocolConstants.maxDownloadFileBytes
     ) {
         self.clipboardText = clipboardText
         self.clipboardImage = clipboardImage
         self.fileUpload = fileUpload
+        self.fileDownload = fileDownload
+        self.remoteControl = remoteControl
+        self.dynamicHiDPI = dynamicHiDPI
+        self.uuOfficeKeymap = uuOfficeKeymap
         self.maxClipboardImageBytes = maxClipboardImageBytes
         self.maxUploadFileBytes = maxUploadFileBytes
+        self.maxDownloadFileBytes = maxDownloadFileBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.clipboardText = try container.decode(Bool.self, forKey: .clipboardText)
+        self.clipboardImage = try container.decode(Bool.self, forKey: .clipboardImage)
+        self.fileUpload = try container.decode(Bool.self, forKey: .fileUpload)
+        self.fileDownload = try container.decodeIfPresent(Bool.self, forKey: .fileDownload) ?? true
+        self.remoteControl = try container.decodeIfPresent(Bool.self, forKey: .remoteControl) ?? true
+        self.dynamicHiDPI = try container.decodeIfPresent(Bool.self, forKey: .dynamicHiDPI) ?? true
+        self.uuOfficeKeymap = try container.decodeIfPresent(Bool.self, forKey: .uuOfficeKeymap) ?? true
+        self.maxClipboardImageBytes = try container.decode(Int.self, forKey: .maxClipboardImageBytes)
+        self.maxUploadFileBytes = try container.decode(UInt64.self, forKey: .maxUploadFileBytes)
+        self.maxDownloadFileBytes = try container.decodeIfPresent(UInt64.self, forKey: .maxDownloadFileBytes)
+            ?? SyncProtocolConstants.maxDownloadFileBytes
+    }
+}
+
+public struct NetworkProfile: Codable, Equatable, Sendable {
+    public let remoteAccessEnabled: Bool
+    public let tailscaleHost: String?
+    public let lanHosts: [String]
+    public let publicIPv6Hosts: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case remoteAccessEnabled = "remote_access_enabled"
+        case tailscaleHost = "tailscale_host"
+        case lanHosts = "lan_hosts"
+        case publicIPv6Hosts = "public_ipv6_hosts"
+    }
+
+    public init(
+        remoteAccessEnabled: Bool,
+        tailscaleHost: String? = nil,
+        lanHosts: [String] = [],
+        publicIPv6Hosts: [String] = []
+    ) {
+        self.remoteAccessEnabled = remoteAccessEnabled
+        self.tailscaleHost = tailscaleHost
+        self.lanHosts = lanHosts
+        self.publicIPv6Hosts = publicIPv6Hosts
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(remoteAccessEnabled, forKey: .remoteAccessEnabled)
+        if let tailscaleHost, !tailscaleHost.isEmpty {
+            try container.encode(tailscaleHost, forKey: .tailscaleHost)
+        } else {
+            try container.encodeNil(forKey: .tailscaleHost)
+        }
+        try container.encode(lanHosts, forKey: .lanHosts)
+        try container.encode(publicIPv6Hosts, forKey: .publicIPv6Hosts)
     }
 }
 
@@ -167,6 +245,7 @@ public struct PairResponse: Codable, Equatable, Sendable {
     public let protocolVersion: String
     public let licenseKey: String?
     public let capabilities: SyncCapabilities
+    public let networkProfile: NetworkProfile?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -177,6 +256,7 @@ public struct PairResponse: Codable, Equatable, Sendable {
         case protocolVersion = "protocol_version"
         case licenseKey = "license_key"
         case capabilities
+        case networkProfile = "network_profile"
     }
 
     public init(
@@ -186,7 +266,8 @@ public struct PairResponse: Codable, Equatable, Sendable {
         certSHA256: String,
         protocolVersion: String = SyncProtocolConstants.protocolVersion,
         licenseKey: String? = nil,
-        capabilities: SyncCapabilities = SyncCapabilities()
+        capabilities: SyncCapabilities = SyncCapabilities(),
+        networkProfile: NetworkProfile? = nil
     ) {
         self.ok = true
         self.token = token
@@ -196,6 +277,7 @@ public struct PairResponse: Codable, Equatable, Sendable {
         self.protocolVersion = protocolVersion
         self.licenseKey = licenseKey
         self.capabilities = capabilities
+        self.networkProfile = networkProfile
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -212,6 +294,7 @@ public struct PairResponse: Codable, Equatable, Sendable {
             try container.encodeNil(forKey: .licenseKey)
         }
         try container.encode(capabilities, forKey: .capabilities)
+        try container.encodeIfPresent(networkProfile, forKey: .networkProfile)
     }
 }
 
@@ -226,6 +309,7 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
     public let virtualDisplayActive: Bool
     public let activeDisplayId: Int?
     public let capabilities: SyncCapabilities
+    public let networkProfile: NetworkProfile?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -238,6 +322,7 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         case virtualDisplayActive = "virtual_display_active"
         case activeDisplayId = "active_display_id"
         case capabilities
+        case networkProfile = "network_profile"
     }
 
     public init(
@@ -249,7 +334,8 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         licenseKey: String? = nil,
         virtualDisplayActive: Bool,
         activeDisplayId: Int?,
-        capabilities: SyncCapabilities = SyncCapabilities()
+        capabilities: SyncCapabilities = SyncCapabilities(),
+        networkProfile: NetworkProfile? = nil
     ) {
         self.ok = true
         self.serverId = serverId
@@ -261,6 +347,7 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         self.virtualDisplayActive = virtualDisplayActive
         self.activeDisplayId = activeDisplayId
         self.capabilities = capabilities
+        self.networkProfile = networkProfile
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -283,6 +370,7 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
             try container.encodeNil(forKey: .activeDisplayId)
         }
         try container.encode(capabilities, forKey: .capabilities)
+        try container.encodeIfPresent(networkProfile, forKey: .networkProfile)
     }
 }
 
@@ -421,6 +509,526 @@ public struct WsErrorFrame: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - V1.0 Remote Control & Bidirectional File Delivery Models
+
+public enum RemoteControlField: String, Codable, CaseIterable, Sendable {
+    case keymapMode = "keymap_mode"
+    case keymapPaused = "keymap_paused"
+    case cursorGuardEnabled = "cursor_guard_enabled"
+    case terminalBypassEnabled = "terminal_bypass_enabled"
+    case preventSleepEnabled = "prevent_sleep_enabled"
+    case displayScaleMode = "display_scale_mode"
+    case clipboardSyncEnabled = "clipboard_sync_enabled"
+}
+
+public struct RemoteControlChanges: Codable, Equatable, Sendable {
+    public var keymapMode: MacKeymapMode?
+    public var keymapPaused: Bool?
+    public var cursorGuardEnabled: Bool?
+    public var terminalBypassEnabled: Bool?
+    public var preventSleepEnabled: Bool?
+    public var displayScaleMode: ScaleMode?
+    public var clipboardSyncEnabled: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case keymapMode = "keymap_mode"
+        case keymapPaused = "keymap_paused"
+        case cursorGuardEnabled = "cursor_guard_enabled"
+        case terminalBypassEnabled = "terminal_bypass_enabled"
+        case preventSleepEnabled = "prevent_sleep_enabled"
+        case displayScaleMode = "display_scale_mode"
+        case clipboardSyncEnabled = "clipboard_sync_enabled"
+    }
+
+    public init(
+        keymapMode: MacKeymapMode? = nil,
+        keymapPaused: Bool? = nil,
+        cursorGuardEnabled: Bool? = nil,
+        terminalBypassEnabled: Bool? = nil,
+        preventSleepEnabled: Bool? = nil,
+        displayScaleMode: ScaleMode? = nil,
+        clipboardSyncEnabled: Bool? = nil
+    ) {
+        self.keymapMode = keymapMode
+        self.keymapPaused = keymapPaused
+        self.cursorGuardEnabled = cursorGuardEnabled
+        self.terminalBypassEnabled = terminalBypassEnabled
+        self.preventSleepEnabled = preventSleepEnabled
+        self.displayScaleMode = displayScaleMode
+        self.clipboardSyncEnabled = clipboardSyncEnabled
+    }
+
+    public var isEmpty: Bool {
+        keymapMode == nil &&
+        keymapPaused == nil &&
+        cursorGuardEnabled == nil &&
+        terminalBypassEnabled == nil &&
+        preventSleepEnabled == nil &&
+        displayScaleMode == nil &&
+        clipboardSyncEnabled == nil
+    }
+}
+
+public enum RemoteControlAction: String, Codable, Sendable {
+    case getState = "get_state"
+    case update
+}
+
+public struct RemoteControlRequest: Codable, Equatable, Sendable {
+    public let type: String
+    public let requestId: String
+    public let action: RemoteControlAction
+    public let changes: RemoteControlChanges?
+    public let timestamp: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case requestId = "request_id"
+        case action
+        case changes
+        case timestamp
+    }
+
+    public init(
+        requestId: String = UUID().uuidString.lowercased(),
+        action: RemoteControlAction,
+        changes: RemoteControlChanges? = nil,
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970)
+    ) {
+        self.type = "remote_control_request"
+        self.requestId = requestId
+        self.action = action
+        self.changes = changes
+        self.timestamp = timestamp
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type, forKey: .type)
+        try container.encode(requestId, forKey: .requestId)
+        try container.encode(action, forKey: .action)
+        if action == .update {
+            try container.encodeIfPresent(changes, forKey: .changes)
+        }
+        try container.encode(timestamp, forKey: .timestamp)
+    }
+}
+
+public struct VirtualDisplaySummary: Codable, Equatable, Sendable {
+    public let active: Bool
+    public let isStandby: Bool
+    public let displayId: Int?
+    public let logicalWidth: Int?
+    public let logicalHeight: Int?
+    public let physicalWidth: Int?
+    public let physicalHeight: Int?
+    public let hidpi: Bool
+    public let refreshRate: Int?
+    public let availableScaleModes: [ScaleMode]
+    public let appName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case isStandby = "is_standby"
+        case displayId = "display_id"
+        case logicalWidth = "logical_width"
+        case logicalHeight = "logical_height"
+        case physicalWidth = "physical_width"
+        case physicalHeight = "physical_height"
+        case hidpi
+        case refreshRate = "refresh_rate"
+        case availableScaleModes = "available_scale_modes"
+        case appName = "app_name"
+    }
+
+    public init(
+        active: Bool = false,
+        isStandby: Bool = false,
+        displayId: Int? = nil,
+        logicalWidth: Int? = nil,
+        logicalHeight: Int? = nil,
+        physicalWidth: Int? = nil,
+        physicalHeight: Int? = nil,
+        hidpi: Bool = false,
+        refreshRate: Int? = nil,
+        availableScaleModes: [ScaleMode] = [],
+        appName: String? = nil
+    ) {
+        self.active = active
+        self.isStandby = isStandby
+        self.displayId = displayId
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.physicalWidth = physicalWidth
+        self.physicalHeight = physicalHeight
+        self.hidpi = hidpi
+        self.refreshRate = refreshRate
+        self.availableScaleModes = availableScaleModes
+        self.appName = appName
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(active, forKey: .active)
+        try container.encode(isStandby, forKey: .isStandby)
+        if let displayId { try container.encode(displayId, forKey: .displayId) } else { try container.encodeNil(forKey: .displayId) }
+        if let logicalWidth { try container.encode(logicalWidth, forKey: .logicalWidth) } else { try container.encodeNil(forKey: .logicalWidth) }
+        if let logicalHeight { try container.encode(logicalHeight, forKey: .logicalHeight) } else { try container.encodeNil(forKey: .logicalHeight) }
+        if let physicalWidth { try container.encode(physicalWidth, forKey: .physicalWidth) } else { try container.encodeNil(forKey: .physicalWidth) }
+        if let physicalHeight { try container.encode(physicalHeight, forKey: .physicalHeight) } else { try container.encodeNil(forKey: .physicalHeight) }
+        try container.encode(hidpi, forKey: .hidpi)
+        if let refreshRate { try container.encode(refreshRate, forKey: .refreshRate) } else { try container.encodeNil(forKey: .refreshRate) }
+        try container.encode(availableScaleModes, forKey: .availableScaleModes)
+        if let appName, !appName.isEmpty {
+            try container.encode(appName, forKey: .appName)
+        } else {
+            try container.encodeNil(forKey: .appName)
+        }
+    }
+}
+
+public struct RemoteHostState: Codable, Equatable, Sendable {
+    public let keymapMode: MacKeymapMode
+    public let keymapPaused: Bool
+    public let cursorGuardEnabled: Bool
+    public let terminalBypassEnabled: Bool
+    public let inputEngineReady: Bool
+    public let accessibilityGranted: Bool
+    public let preventSleepEnabled: Bool
+    public let sessionPowerAssertionActive: Bool
+    public let clipboardSyncEnabled: Bool
+    public let displayScaleMode: ScaleMode
+    public let virtualDisplay: VirtualDisplaySummary
+    public let licenseTier: String
+    public let strictGateEnforced: Bool
+    public let capabilities: SyncCapabilities
+
+    enum CodingKeys: String, CodingKey {
+        case keymapMode = "keymap_mode"
+        case keymapPaused = "keymap_paused"
+        case cursorGuardEnabled = "cursor_guard_enabled"
+        case terminalBypassEnabled = "terminal_bypass_enabled"
+        case inputEngineReady = "input_engine_ready"
+        case accessibilityGranted = "accessibility_granted"
+        case preventSleepEnabled = "prevent_sleep_enabled"
+        case sessionPowerAssertionActive = "session_power_assertion_active"
+        case clipboardSyncEnabled = "clipboard_sync_enabled"
+        case displayScaleMode = "display_scale_mode"
+        case virtualDisplay = "virtual_display"
+        case licenseTier = "license_tier"
+        case strictGateEnforced = "strict_gate_enforced"
+        case capabilities
+    }
+
+    public init(
+        keymapMode: MacKeymapMode = .uuOffice,
+        keymapPaused: Bool = false,
+        cursorGuardEnabled: Bool = true,
+        terminalBypassEnabled: Bool = true,
+        inputEngineReady: Bool = true,
+        accessibilityGranted: Bool = true,
+        preventSleepEnabled: Bool = false,
+        sessionPowerAssertionActive: Bool = false,
+        clipboardSyncEnabled: Bool = true,
+        displayScaleMode: ScaleMode = .auto,
+        virtualDisplay: VirtualDisplaySummary = VirtualDisplaySummary(),
+        licenseTier: String = "free",
+        strictGateEnforced: Bool = false,
+        capabilities: SyncCapabilities = SyncCapabilities()
+    ) {
+        self.keymapMode = keymapMode
+        self.keymapPaused = keymapPaused
+        self.cursorGuardEnabled = cursorGuardEnabled
+        self.terminalBypassEnabled = terminalBypassEnabled
+        self.inputEngineReady = inputEngineReady
+        self.accessibilityGranted = accessibilityGranted
+        self.preventSleepEnabled = preventSleepEnabled
+        self.sessionPowerAssertionActive = sessionPowerAssertionActive
+        self.clipboardSyncEnabled = clipboardSyncEnabled
+        self.displayScaleMode = displayScaleMode
+        self.virtualDisplay = virtualDisplay
+        self.licenseTier = licenseTier
+        self.strictGateEnforced = strictGateEnforced
+        self.capabilities = capabilities
+    }
+}
+
+public enum RemoteStateSyncStatus: String, Codable, Sendable {
+    case sync
+    case applied
+    case rejected
+}
+
+public enum RemoteStateSyncReason: String, Codable, Sendable {
+    case initialSync = "initial_sync"
+    case query
+    case controlRequest = "control_request"
+    case hostChanged = "host_changed"
+    case sessionChanged = "session_changed"
+    case licenseChanged = "license_changed"
+}
+
+public struct RemoteStateSync: Codable, Equatable, Sendable {
+    public let type: String
+    public let requestId: String?
+    public let status: RemoteStateSyncStatus
+    public let reason: RemoteStateSyncReason
+    public let timestamp: Int64
+    public let state: RemoteHostState
+    public let rejectedFields: [RemoteControlField]?
+    public let error: IPCErrorDetail?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case requestId = "request_id"
+        case status
+        case reason
+        case timestamp
+        case state
+        case rejectedFields = "rejected_fields"
+        case error
+    }
+
+    public init(
+        requestId: String? = nil,
+        status: RemoteStateSyncStatus,
+        reason: RemoteStateSyncReason,
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
+        state: RemoteHostState,
+        rejectedFields: [RemoteControlField]? = nil,
+        error: IPCErrorDetail? = nil
+    ) {
+        self.type = "remote_state_sync"
+        self.requestId = requestId
+        self.status = status
+        self.reason = reason
+        self.timestamp = timestamp
+        self.state = state
+        self.rejectedFields = rejectedFields
+        self.error = error
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type, forKey: .type)
+        if let requestId {
+            try container.encode(requestId, forKey: .requestId)
+        } else {
+            try container.encodeNil(forKey: .requestId)
+        }
+        try container.encode(status, forKey: .status)
+        try container.encode(reason, forKey: .reason)
+        try container.encode(timestamp, forKey: .timestamp)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(rejectedFields, forKey: .rejectedFields)
+        if let error {
+            try container.encode(error, forKey: .error)
+        } else {
+            try container.encodeNil(forKey: .error)
+        }
+    }
+}
+
+public struct FileOffer: Codable, Equatable, Sendable {
+    public let type: String
+    public let transferId: String
+    public let fileName: String
+    public let sizeBytes: UInt64
+    public let sha256: String
+    public let mime: String?
+    public let downloadURL: String
+    public let expiresAt: Int64
+    public let timestamp: Int64
+    public let originDeviceId: String?
+    public let autoAcceptHint: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case transferId = "transfer_id"
+        case fileName = "file_name"
+        case sizeBytes = "size_bytes"
+        case sha256
+        case mime
+        case downloadURL = "download_url"
+        case expiresAt = "expires_at"
+        case timestamp
+        case originDeviceId = "origin_device_id"
+        case autoAcceptHint = "auto_accept_hint"
+    }
+
+    public init(
+        transferId: String = UUID().uuidString.lowercased(),
+        fileName: String,
+        sizeBytes: UInt64,
+        sha256: String,
+        mime: String? = "application/octet-stream",
+        downloadURL: String? = nil,
+        expiresAt: Int64,
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
+        originDeviceId: String? = nil,
+        autoAcceptHint: Bool = true
+    ) {
+        let lowerId = transferId.lowercased()
+        self.type = "file_offer"
+        self.transferId = lowerId
+        self.fileName = fileName
+        self.sizeBytes = sizeBytes
+        self.sha256 = sha256.lowercased()
+        self.mime = mime
+        self.downloadURL = downloadURL ?? "/api/v1/files/download/\(lowerId)"
+        self.expiresAt = expiresAt
+        self.timestamp = timestamp
+        self.originDeviceId = originDeviceId
+        self.autoAcceptHint = autoAcceptHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decode(String.self, forKey: .type)
+        self.transferId = try container.decode(String.self, forKey: .transferId)
+        self.fileName = try container.decode(String.self, forKey: .fileName)
+        self.sizeBytes = try container.decode(UInt64.self, forKey: .sizeBytes)
+        self.sha256 = try container.decode(String.self, forKey: .sha256)
+        self.mime = try container.decodeIfPresent(String.self, forKey: .mime)
+        self.downloadURL = try container.decode(String.self, forKey: .downloadURL)
+        self.expiresAt = try container.decode(Int64.self, forKey: .expiresAt)
+        self.timestamp = try container.decode(Int64.self, forKey: .timestamp)
+        self.originDeviceId = try container.decodeIfPresent(String.self, forKey: .originDeviceId)
+        self.autoAcceptHint = try container.decodeIfPresent(Bool.self, forKey: .autoAcceptHint) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type, forKey: .type)
+        try container.encode(transferId, forKey: .transferId)
+        try container.encode(fileName, forKey: .fileName)
+        try container.encode(sizeBytes, forKey: .sizeBytes)
+        try container.encode(sha256, forKey: .sha256)
+        if let mime, !mime.isEmpty {
+            try container.encode(mime, forKey: .mime)
+        } else {
+            try container.encodeNil(forKey: .mime)
+        }
+        try container.encode(downloadURL, forKey: .downloadURL)
+        try container.encode(expiresAt, forKey: .expiresAt)
+        try container.encode(timestamp, forKey: .timestamp)
+        try container.encodeIfPresent(originDeviceId, forKey: .originDeviceId)
+        try container.encode(autoAcceptHint, forKey: .autoAcceptHint)
+    }
+}
+
+public enum FileTransferAckStatus: String, Codable, Sendable {
+    case accepted
+    case downloading
+    case completed
+    case rejected
+    case failed
+    case cancelled
+}
+
+public struct FileTransferAck: Codable, Equatable, Sendable {
+    public let type: String
+    public let transferId: String
+    public let status: FileTransferAckStatus
+    public let transferredBytes: UInt64?
+    public let totalBytes: UInt64?
+    public let savedName: String?
+    public let timestamp: Int64
+    public let error: IPCErrorDetail?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case transferId = "transfer_id"
+        case status
+        case transferredBytes = "transferred_bytes"
+        case totalBytes = "total_bytes"
+        case savedName = "saved_name"
+        case timestamp
+        case error
+    }
+
+    public init(
+        transferId: String,
+        status: FileTransferAckStatus,
+        transferredBytes: UInt64? = nil,
+        totalBytes: UInt64? = nil,
+        savedName: String? = nil,
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
+        error: IPCErrorDetail? = nil
+    ) {
+        self.type = "file_transfer_ack"
+        self.transferId = transferId
+        self.status = status
+        self.transferredBytes = transferredBytes
+        self.totalBytes = totalBytes
+        self.savedName = savedName
+        self.timestamp = timestamp
+        self.error = error
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type, forKey: .type)
+        try container.encode(transferId, forKey: .transferId)
+        try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(transferredBytes, forKey: .transferredBytes)
+        try container.encodeIfPresent(totalBytes, forKey: .totalBytes)
+        try container.encodeIfPresent(savedName, forKey: .savedName)
+        try container.encode(timestamp, forKey: .timestamp)
+        if let error {
+            try container.encode(error, forKey: .error)
+        } else {
+            try container.encodeNil(forKey: .error)
+        }
+    }
+}
+
+public enum OutgoingFileTransferPhase: String, Codable, Equatable, Sendable {
+    case hashing
+    case offered
+    case streaming
+    case completed
+    case cancelled
+    case expired
+    case failed
+}
+
+public struct OutgoingFileTransferRecord: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let fileName: String
+    public let sizeBytes: UInt64
+    public var transferredBytes: UInt64
+    public var phase: OutgoingFileTransferPhase
+    public var savedName: String?
+    public var errorMessage: String?
+    public let createdAt: Date
+
+    public init(
+        id: String,
+        fileName: String,
+        sizeBytes: UInt64,
+        transferredBytes: UInt64 = 0,
+        phase: OutgoingFileTransferPhase,
+        savedName: String? = nil,
+        errorMessage: String? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.sizeBytes = sizeBytes
+        self.transferredBytes = transferredBytes
+        self.phase = phase
+        self.savedName = savedName
+        self.errorMessage = errorMessage
+        self.createdAt = createdAt
+    }
+
+    public var progressFraction: Double {
+        guard sizeBytes > 0 else { return phase == .completed ? 1.0 : 0.0 }
+        return min(1.0, Double(transferredBytes) / Double(sizeBytes))
+    }
+}
+
 public enum ClipboardWSMessage: Equatable, Sendable {
     case textSync(ClipboardTextSync)
     case imageSync(ClipboardImageRefSync)
@@ -428,6 +1036,10 @@ public enum ClipboardWSMessage: Equatable, Sendable {
     case ping(WsPingFrame)
     case pong(WsPongFrame)
     case error(WsErrorFrame)
+    case remoteControlRequest(RemoteControlRequest)
+    case remoteStateSync(RemoteStateSync)
+    case fileOffer(FileOffer)
+    case fileTransferAck(FileTransferAck)
 
     public func encode() throws -> Data {
         let encoder = JSONEncoder()
@@ -439,6 +1051,10 @@ public enum ClipboardWSMessage: Equatable, Sendable {
         case .ping(let msg): return try encoder.encode(msg)
         case .pong(let msg): return try encoder.encode(msg)
         case .error(let msg): return try encoder.encode(msg)
+        case .remoteControlRequest(let msg): return try encoder.encode(msg)
+        case .remoteStateSync(let msg): return try encoder.encode(msg)
+        case .fileOffer(let msg): return try encoder.encode(msg)
+        case .fileTransferAck(let msg): return try encoder.encode(msg)
         }
     }
 
@@ -534,6 +1150,171 @@ public enum ClipboardWSMessage: Equatable, Sendable {
             let decoded = try JSONDecoder().decode(WsErrorFrame.self, from: data)
             return .error(decoded)
 
+        case "remote_control_request":
+            guard let actionRaw = dict["action"] as? String,
+                  let action = RemoteControlAction(rawValue: actionRaw) else {
+                throw SyncProtocolError(code: .protoBadRequest, message: "Invalid 'action' in remote_control_request.")
+            }
+            let requestId = try requireUUID(dict, key: "request_id")
+            let ts = try requireNonNegativeInt64(dict, key: "timestamp")
+            switch action {
+            case .getState:
+                try rejectUnknownKeys(dict, allowed: ["type", "request_id", "action", "timestamp"])
+                return .remoteControlRequest(RemoteControlRequest(
+                    requestId: requestId,
+                    action: .getState,
+                    changes: nil,
+                    timestamp: ts
+                ))
+            case .update:
+                try rejectUnknownKeys(dict, allowed: ["type", "request_id", "action", "changes", "timestamp"])
+                guard let rawChanges = dict["changes"] as? [String: Any], !rawChanges.isEmpty else {
+                    throw SyncProtocolError(code: .protoBadRequest, message: "'changes' must be a non-empty JSON object.")
+                }
+                let allowedChangeKeys: Set<String> = Set(RemoteControlField.allCases.map(\.rawValue))
+                let extraChangeKeys = Set(rawChanges.keys).subtracting(allowedChangeKeys)
+                if !extraChangeKeys.isEmpty {
+                    throw SyncProtocolError(
+                        code: .controlUnsupportedField,
+                        message: "Unsupported remote control field(s): \(extraChangeKeys.sorted().joined(separator: ", "))."
+                    )
+                }
+                for (k, v) in rawChanges where v is NSNull {
+                    throw SyncProtocolError(
+                        code: .controlUnsupportedField,
+                        message: "Remote control field '\(k)' cannot be null."
+                    )
+                }
+                let changesData = try JSONSerialization.data(withJSONObject: rawChanges, options: [])
+                let changes: RemoteControlChanges
+                do {
+                    changes = try JSONDecoder().decode(RemoteControlChanges.self, from: changesData)
+                } catch {
+                    throw SyncProtocolError(
+                        code: .controlUnsupportedField,
+                        message: "Invalid remote control field value: \(error.localizedDescription)"
+                    )
+                }
+                guard !changes.isEmpty else {
+                    throw SyncProtocolError(code: .protoBadRequest, message: "'changes' must contain at least one field.")
+                }
+                return .remoteControlRequest(RemoteControlRequest(
+                    requestId: requestId,
+                    action: .update,
+                    changes: changes,
+                    timestamp: ts
+                ))
+            }
+
+        case "remote_state_sync":
+            try rejectUnknownKeys(dict, allowed: ["type", "request_id", "status", "reason", "timestamp", "state", "rejected_fields", "error"])
+            let decoded = try JSONDecoder().decode(RemoteStateSync.self, from: data)
+            if let reqId = decoded.requestId, !SyncValidation.isValidUUID(reqId) {
+                throw SyncProtocolError(code: .protoBadRequest, message: "Field 'request_id' must be a valid UUID.")
+            }
+            if decoded.status == .rejected {
+                guard decoded.requestId != nil,
+                      let fields = decoded.rejectedFields, !fields.isEmpty,
+                      decoded.error != nil else {
+                    throw SyncProtocolError(code: .protoBadRequest, message: "Rejected remote_state_sync must include request_id, rejected_fields, and error.")
+                }
+            } else if decoded.status == .applied {
+                guard decoded.requestId != nil, decoded.error == nil else {
+                    throw SyncProtocolError(code: .protoBadRequest, message: "Applied remote_state_sync must include request_id and null error.")
+                }
+            }
+            return .remoteStateSync(decoded)
+
+        case "file_offer":
+            try rejectUnknownKeys(dict, allowed: [
+                "type", "transfer_id", "file_name", "size_bytes", "sha256",
+                "mime", "download_url", "expires_at", "timestamp", "origin_device_id", "auto_accept_hint"
+            ])
+            let transferId = try requireUUID(dict, key: "transfer_id")
+            guard let fileName = dict["file_name"] as? String, (1...255).contains(fileName.utf8.count) else {
+                throw SyncProtocolError(code: .fileInvalidFilename, message: "Field 'file_name' must be 1..255 UTF-8 bytes.")
+            }
+            let sizeBytes = try requireUInt64(dict, key: "size_bytes", min: 0, max: SyncProtocolConstants.maxDownloadFileBytes)
+            let sha = try requireSHA256(dict, key: "sha256")
+            guard let downloadURL = dict["download_url"] as? String,
+                  downloadURL.hasPrefix("/api/v1/files/download/"),
+                  SyncValidation.isValidUUID(String(downloadURL.dropFirst("/api/v1/files/download/".count))) else {
+                throw SyncProtocolError(code: .protoBadRequest, message: "Invalid 'download_url' format.")
+            }
+            let expiresAt = try requireNonNegativeInt64(dict, key: "expires_at")
+            let ts = try requireNonNegativeInt64(dict, key: "timestamp")
+            let origin = try optionalUUID(dict, key: "origin_device_id")
+            var mime: String? = nil
+            if let rawMime = dict["mime"], !(rawMime is NSNull) {
+                guard let m = rawMime as? String, (1...128).contains(m.count) else {
+                    throw SyncProtocolError(code: .protoBadRequest, message: "Field 'mime' must be 1..128 characters.")
+                }
+                mime = m
+            }
+            let autoAccept = (dict["auto_accept_hint"] as? Bool) ?? true
+            return .fileOffer(FileOffer(
+                transferId: transferId,
+                fileName: fileName,
+                sizeBytes: sizeBytes,
+                sha256: sha,
+                mime: mime,
+                downloadURL: downloadURL,
+                expiresAt: expiresAt,
+                timestamp: ts,
+                originDeviceId: origin,
+                autoAcceptHint: autoAccept
+            ))
+
+        case "file_transfer_ack":
+            try rejectUnknownKeys(dict, allowed: [
+                "type", "transfer_id", "status", "transferred_bytes", "total_bytes",
+                "saved_name", "timestamp", "error"
+            ])
+            let transferId = try requireUUID(dict, key: "transfer_id")
+            guard let statusRaw = dict["status"] as? String,
+                  let status = FileTransferAckStatus(rawValue: statusRaw) else {
+                throw SyncProtocolError(code: .protoBadRequest, message: "Invalid 'status' in file_transfer_ack.")
+            }
+            let ts = try requireNonNegativeInt64(dict, key: "timestamp")
+            var transferred: UInt64? = nil
+            if dict["transferred_bytes"] != nil {
+                transferred = try requireUInt64(dict, key: "transferred_bytes", min: 0, max: SyncProtocolConstants.maxDownloadFileBytes)
+            }
+            var total: UInt64? = nil
+            if dict["total_bytes"] != nil {
+                total = try requireUInt64(dict, key: "total_bytes", min: 0, max: SyncProtocolConstants.maxDownloadFileBytes)
+            }
+            var savedName: String? = nil
+            if let rawSaved = dict["saved_name"], !(rawSaved is NSNull) {
+                guard let s = rawSaved as? String, (1...255).contains(s.utf8.count) else {
+                    throw SyncProtocolError(code: .fileInvalidFilename, message: "Field 'saved_name' must be 1..255 UTF-8 bytes.")
+                }
+                savedName = s
+            }
+            var detail: IPCErrorDetail? = nil
+            if let rawError = dict["error"], !(rawError is NSNull) {
+                let errData = try JSONSerialization.data(withJSONObject: rawError, options: [])
+                detail = try JSONDecoder().decode(IPCErrorDetail.self, from: errData)
+            }
+            if (status == .rejected || status == .failed) && detail == nil {
+                throw SyncProtocolError(code: .protoBadRequest, message: "file_transfer_ack '\(status.rawValue)' requires 'error'.")
+            }
+            if status == .downloading && (transferred == nil || total == nil) {
+                throw SyncProtocolError(code: .protoBadRequest, message: "file_transfer_ack 'downloading' requires 'transferred_bytes' and 'total_bytes'.")
+            }
+            if status == .completed && (savedName == nil || detail != nil) {
+                throw SyncProtocolError(code: .protoBadRequest, message: "file_transfer_ack 'completed' requires 'saved_name' and null 'error'.")
+            }
+            return .fileTransferAck(FileTransferAck(
+                transferId: transferId,
+                status: status,
+                transferredBytes: transferred,
+                totalBytes: total,
+                savedName: savedName,
+                timestamp: ts,
+                error: detail
+            ))
+
         default:
             throw SyncProtocolError(code: .protoBadRequest, message: "Unsupported WebSocket frame type '\(type)'.")
         }
@@ -590,6 +1371,24 @@ public enum ClipboardWSMessage: Equatable, Sendable {
         guard val >= min && val <= max else {
             if key == "size_bytes" && val > max {
                 throw SyncProtocolError(code: .clipboardPayloadTooLarge, message: "Blob exceeds 10 MiB limit.")
+            }
+            throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' out of range [\(min), \(max)].")
+        }
+        return val
+    }
+
+    private static func requireUInt64(_ dict: [String: Any], key: String, min: UInt64, max: UInt64) throws -> UInt64 {
+        guard let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' must be an unsigned integer.")
+        }
+        let signed = num.int64Value
+        guard signed >= 0 else {
+            throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' must be >= 0.")
+        }
+        let val = num.uint64Value
+        guard val >= min && val <= max else {
+            if key == "size_bytes" && val > max {
+                throw SyncProtocolError(code: .fileTooLarge, message: "File exceeds 4 GiB limit.")
             }
             throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' out of range [\(min), \(max)].")
         }
@@ -681,7 +1480,7 @@ public extension IPCErrorCode {
         switch self {
         case .authPinInvalid, .authTokenMissing, .authTokenInvalid, .authTokenRevoked:
             return 401
-        case .authPinExpired:
+        case .authPinExpired, .fileOfferExpired, .fileOfferCancelled:
             return 410
         case .authRateLimited:
             return 429
@@ -691,17 +1490,19 @@ public extension IPCErrorCode {
             return 415
         case .clipboardHashMismatch, .fileHashMismatch:
             return 422
-        case .clipboardBlobNotFound:
+        case .clipboardBlobNotFound, .fileOfferNotFound:
             return 404
         case .fileInsufficientSpace:
             return 507
-        case .fileInvalidFilename, .fileMissingHeader, .protoBadRequest, .protoUnsupportedVersion:
+        case .fileInvalidFilename, .fileMissingHeader, .controlUnsupportedField, .protoBadRequest, .protoUnsupportedVersion:
             return 400
-        case .fileIOError, .protoInternalError, .ipcInvalidRequest, .ipcMissingEnv,
+        case .controlDisplayNotActive:
+            return 409
+        case .fileIOError, .fileSourceUnreadable, .controlApplyFailed, .protoInternalError, .ipcInvalidRequest, .ipcMissingEnv,
              .ipcDisplayCreateFailed, .ipcDisplayNotActive,
              .ipcTimeout, .authTLSFingerprintMismatch, .clipboardWriteFailed:
             return 500
-        case .ipcPermissionDenied:
+        case .ipcPermissionDenied, .licenseProRequired:
             return 403
         }
     }
@@ -712,17 +1513,20 @@ public struct SyncLicenseInfo: Equatable, Sendable {
     public let licenseKey: String?
     public let capabilities: SyncCapabilities
     public let maxControllers: Int?
+    public let strictGateEnforced: Bool
 
     public init(
         tier: String = "free",
         licenseKey: String? = nil,
         capabilities: SyncCapabilities = SyncCapabilities(),
-        maxControllers: Int? = nil
+        maxControllers: Int? = nil,
+        strictGateEnforced: Bool = false
     ) {
         self.tier = tier
         self.licenseKey = licenseKey
         self.capabilities = capabilities
         self.maxControllers = maxControllers
+        self.strictGateEnforced = strictGateEnforced
     }
 }
 
@@ -920,6 +1724,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
     public var pairingLockedUntil: Date?
     public var candidateAddresses: [CandidateNetworkAddress]
     public var recentFiles: [ReceivedFileRecord]
+    public var outgoingFiles: [OutgoingFileTransferRecord]
     public var inboxPath: String
 
     public init(
@@ -935,6 +1740,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         pairingLockedUntil: Date? = nil,
         candidateAddresses: [CandidateNetworkAddress] = [],
         recentFiles: [ReceivedFileRecord] = [],
+        outgoingFiles: [OutgoingFileTransferRecord] = [],
         inboxPath: String = SyncServerConfig.defaultInboxURL().path
     ) {
         self.isListening = isListening
@@ -949,6 +1755,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         self.pairingLockedUntil = pairingLockedUntil
         self.candidateAddresses = candidateAddresses
         self.recentFiles = recentFiles
+        self.outgoingFiles = outgoingFiles
         self.inboxPath = inboxPath
     }
 }

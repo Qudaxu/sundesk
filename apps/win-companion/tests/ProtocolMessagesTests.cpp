@@ -99,3 +99,189 @@ TEST_CASE("unknown fields malformed UUIDs and invalid enums are rejected") {
     REQUIRE_THROWS(PingPongFromJson(json{{"type", "ping"}, {"timestamp", 0}, {"x", 1}}));
     REQUIRE_THROWS(ErrorDetailFromJson(json{{"code", "MADE_UP"}, {"message", "bad"}, {"retryable", false}}));
 }
+
+TEST_CASE("v1.0 capabilities and network profile parse backward-compatibly and strictly") {
+    const json legacyCaps = {
+        {"clipboard_text", true},
+        {"clipboard_image", true},
+        {"file_upload", true},
+        {"max_clipboard_image_bytes", 10485760},
+        {"max_upload_file_bytes", 4294967296ULL}
+    };
+    const json fullCaps = {
+        {"clipboard_text", true},
+        {"clipboard_image", true},
+        {"file_upload", false},
+        {"file_download", false},
+        {"remote_control", true},
+        {"dynamic_hidpi", false},
+        {"uu_office_keymap", false},
+        {"max_clipboard_image_bytes", 10485760},
+        {"max_upload_file_bytes", 4294967296ULL},
+        {"max_download_file_bytes", 4294967296ULL}
+    };
+    NetworkProfile profile;
+    profile.remote_access_enabled = true;
+    profile.tailscale_host = "100.100.1.2";
+    profile.lan_hosts = {"192.168.1.20"};
+    profile.public_ipv6_hosts = {"2408:8207::1"};
+
+    const json pairLegacy = {
+        {"ok", true},
+        {"token", std::string(64, 'b')},
+        {"server_id", kOtherId},
+        {"server_name", "Mac-mini"},
+        {"cert_sha256", kDigest},
+        {"protocol_version", "v1"},
+        {"license_key", nullptr},
+        {"capabilities", legacyCaps}
+    };
+    const auto parsedLegacy = PairResponseFromJson(pairLegacy);
+    REQUIRE(parsedLegacy.capabilities.file_download == true);
+    REQUIRE(parsedLegacy.capabilities.remote_control == true);
+    REQUIRE_FALSE(parsedLegacy.network_profile.has_value());
+
+    json pairWithProfile = pairLegacy;
+    pairWithProfile["capabilities"] = fullCaps;
+    pairWithProfile["network_profile"] = ToJson(profile);
+    const auto parsedFull = PairResponseFromJson(pairWithProfile);
+    REQUIRE_FALSE(parsedFull.capabilities.file_download);
+    REQUIRE_FALSE(parsedFull.capabilities.dynamic_hidpi);
+    REQUIRE(parsedFull.network_profile.has_value());
+    REQUIRE(parsedFull.network_profile->tailscale_host == "100.100.1.2");
+    REQUIRE(parsedFull.network_profile->lan_hosts == std::vector<std::string>{"192.168.1.20"});
+
+    json invalidProfile = ToJson(profile);
+    invalidProfile["unexpected"] = 1;
+    REQUIRE_THROWS(NetworkProfileFromJson(invalidProfile));
+}
+
+TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shapes") {
+    RemoteControlRequest queryReq;
+    queryReq.request_id = kId;
+    queryReq.action = "get_state";
+    queryReq.timestamp = 1732500100;
+    const auto queryDecoded = RemoteControlRequestFromJson(ToJson(queryReq));
+    REQUIRE(queryDecoded.action == "get_state");
+    REQUIRE_FALSE(queryDecoded.changes.has_value());
+
+    RemoteControlRequest updateReq;
+    updateReq.request_id = kId;
+    updateReq.action = "update";
+    RemoteControlChanges changes;
+    changes.keymap_mode = "uu_office";
+    changes.display_scale_mode = "hidpi_2x";
+    changes.prevent_sleep_enabled = true;
+    updateReq.changes = changes;
+    updateReq.timestamp = 1732500101;
+    const auto updateDecoded = RemoteControlRequestFromJson(ToJson(updateReq));
+    REQUIRE(updateDecoded.changes->keymap_mode == "uu_office");
+    REQUIRE(updateDecoded.changes->display_scale_mode == "hidpi_2x");
+
+    REQUIRE_THROWS(RemoteControlRequestFromJson(json{
+        {"type", "remote_control_request"},
+        {"request_id", kId},
+        {"action", "update"},
+        {"changes", json::object()},
+        {"timestamp", 1732500102}
+    }));
+    REQUIRE_THROWS(RemoteControlRequestFromJson(json{
+        {"type", "remote_control_request"},
+        {"request_id", kId},
+        {"action", "update"},
+        {"changes", {{"unknown_field", true}}},
+        {"timestamp", 1732500102}
+    }));
+
+    RemoteStateSync stateSync;
+    stateSync.request_id = kId;
+    stateSync.status = "applied";
+    stateSync.reason = "control_request";
+    stateSync.timestamp = 1732500103;
+    stateSync.state.keymap_mode = "uu_office";
+    stateSync.state.display_scale_mode = "hidpi_2x";
+    stateSync.state.virtual_display.active = true;
+    stateSync.state.virtual_display.display_id = 42;
+    stateSync.state.virtual_display.logical_width = 1280;
+    stateSync.state.virtual_display.logical_height = 800;
+    stateSync.state.virtual_display.physical_width = 2560;
+    stateSync.state.virtual_display.physical_height = 1600;
+    stateSync.state.virtual_display.hidpi = true;
+    stateSync.state.virtual_display.refresh_rate = 120;
+    stateSync.state.virtual_display.available_scale_modes = {"auto", "hidpi_2x", "native_1x"};
+    stateSync.state.capabilities = Caps();
+    const auto stateSyncJson = ToJson(stateSync);
+    REQUIRE(RemoteStateSyncFromJson(stateSyncJson).state.virtual_display.refresh_rate == 120);
+
+    json rejected = stateSyncJson;
+    rejected["status"] = "rejected";
+    rejected["rejected_fields"] = {"display_scale_mode"};
+    rejected["error"] = {{"code", "LICENSE_PRO_REQUIRED"},
+                         {"message", "Pro license required."},
+                         {"retryable", false}};
+    REQUIRE(RemoteStateSyncFromJson(rejected).error->code == "LICENSE_PRO_REQUIRED");
+
+    rejected["error"] = nullptr;
+    REQUIRE_THROWS(RemoteStateSyncFromJson(rejected));
+}
+
+TEST_CASE("file_offer file_transfer_ack and v1.0 error codes validate strictly") {
+    FileOffer offer;
+    offer.transfer_id = kId;
+    offer.file_name = "设计稿 v2.pdf";
+    offer.size_bytes = 52428800;
+    offer.sha256 = kDigest;
+    offer.mime = "application/pdf";
+    offer.download_url = "/api/v1/files/download/" + kId;
+    offer.expires_at = 1732500600;
+    offer.timestamp = 1732500000;
+    offer.auto_accept_hint = true;
+    const auto offerJson = ToJson(offer);
+    REQUIRE(FileOfferFromJson(offerJson).file_name == "设计稿 v2.pdf");
+
+    json externalUrl = offerJson;
+    externalUrl["download_url"] = "https://evil.example.com/payload.exe";
+    REQUIRE_THROWS(FileOfferFromJson(externalUrl));
+
+    json wrongUuidUrl = offerJson;
+    wrongUuidUrl["download_url"] = "/api/v1/files/download/" + kOtherId;
+    REQUIRE_THROWS(FileOfferFromJson(wrongUuidUrl));
+
+    json oversize = offerJson;
+    oversize["size_bytes"] = kMaxFileTransferBytes + 1ULL;
+    REQUIRE_THROWS(FileOfferFromJson(oversize));
+
+    FileTransferAck ack;
+    ack.transfer_id = kId;
+    ack.status = "downloading";
+    ack.transferred_bytes = 65536;
+    ack.total_bytes = 52428800;
+    ack.timestamp = 1732500002;
+    REQUIRE(FileTransferAckFromJson(ToJson(ack)).status == "downloading");
+
+    FileTransferAck completed;
+    completed.transfer_id = kId;
+    completed.status = "completed";
+    completed.transferred_bytes = 52428800;
+    completed.total_bytes = 52428800;
+    completed.saved_name = "设计稿 v2 (1).pdf";
+    completed.timestamp = 1732500005;
+    REQUIRE(FileTransferAckFromJson(ToJson(completed)).saved_name == "设计稿 v2 (1).pdf");
+
+    REQUIRE_THROWS(FileTransferAckFromJson(json{
+        {"type", "file_transfer_ack"},
+        {"transfer_id", kId},
+        {"status", "failed"},
+        {"timestamp", 1732500006}
+    }));
+
+    const std::vector<std::string> v1Codes = {
+        "FILE_OFFER_NOT_FOUND", "FILE_OFFER_EXPIRED", "FILE_OFFER_CANCELLED",
+        "FILE_SOURCE_UNREADABLE", "LICENSE_PRO_REQUIRED",
+        "CONTROL_UNSUPPORTED_FIELD", "CONTROL_DISPLAY_NOT_ACTIVE", "CONTROL_APPLY_FAILED"
+    };
+    for (const auto& code : v1Codes) {
+        const auto err = ErrorDetailFromJson(json{{"code", code}, {"message", "ok"}, {"retryable", false}});
+        REQUIRE(err.code == code);
+    }
+}
