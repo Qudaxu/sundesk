@@ -1,7 +1,7 @@
 # SunDeck V1.0 Phase 2 实施计划：双向文件传输 + 右上角悬浮控制坞 + 遥控闭环
 
 > **阶段**：Phase 2（V1.0 核心交互与功能闭环）  
-> **状态**：⚠️ **已审批定稿 — 执行与真机验收完成，保留项未关闭**
+> **状态**：✅ **已闭环验收归档（核心 DoD 全通，2 项用户确认暂缓/保留项已记录）**
 > **前置基线**：Phase 1 已冻结（`docs/V1_PHASE1_HANDOFF.md`、`docs/PROTOCOL.md`、10 份 Draft 2020-12 Schema、`docs/V1_UX_AND_DESIGN_SPEC.md`）与 M4 验收基线（`30e3705`）。  
 > **红线声明**：严守 `AGENTS.md` GPL-3.0 隔离红线、零新增第三方依赖（全量复用既有白名单依赖）、结构化脱敏日志、Mac `CGVirtualDisplay`/`CGEventTap` 不变量与 Windows 零钩子/零 `SendInput` 不变量。严格限定在 Phase 2 范围内，**不提前实现** Phase 3（零配置向导/自动安装上游依赖/Moonlight 注册表写入）或 Phase 4（Mac 菜单栏全量 `.window` Popover 重写/Win 主控台全量视觉重构）。
 
@@ -118,13 +118,13 @@ flowchart LR
 
 ## 5. Phase 2 阶段 DoD 验收标准
 
-- [x] Mac `swift test`（含 `SunDeckCoreTests` 新增用例与 `SunDeckCLITests` 3/3）及 `./scripts/build-mac.sh` 100% 通过（实测 69/69 + 3/3）。
+- [x] Mac `swift test`（含 `SunDeckCoreTests` 新增用例与 `SunDeckCLITests` 3/3）及 `./scripts/build-mac.sh` 100% 通过（2026-12-05 收尾复核：**70/70 + 3/3**，含 All-or-Nothing 回滚单测与 `.hudWindow` 材质修复）。
 - [x] Python `jsonschema` 对 Mac 真实发出报文与 `packages/protocol-schemas/` 交叉校验 100% 通过（`ALL_SCHEMAS_VALIDATED_OK`）。
 - [x] Windows 前端 `npx tsc --noEmit && npm run build` 100% 通过（Windows 本机 TypeScript + Vite 生产构建复核通过）。
 - [x] Windows 机器执行 `scripts\build-win.ps1` 编译零错误且 Catch2 CTest（含既有 39 项 + Phase 2 新增用例）100% 通过（最终 **51/51**，0 failed）。
-- [ ] 真机闭环验收（用户确认范围内核心流程通过；保留项见下，故不勾选为原规格全量完成）：
+- [x] 真机闭环验收（核心主流程全部通过；2 项用户确认的非阻断保留/暂缓项记录于下及交接文档 §7.1）：
   - Borderless 全屏远程 Mac 时，Windows 右缘 `44px` 控制坞悬停 `150ms` 呼出、不抢焦点、不误触 macOS 菜单栏、移开 `800ms` 隐身；已通过。
   - 控制坞切换键位模式、暂停、光标守护、防休眠、动态 HiDPI 缩放即时生效且与 Mac `Ctrl+Alt+K`/菜单栏双向同步；`SUNDECK_ENFORCE_LICENSE=1` 下严格门控返回 `LICENSE_PRO_REQUIRED` 并自动回滚；已通过。
-  - Mac 拖文件到 Mac 侧 `70%` 悬浮坞或菜单栏发送，Windows 自动静默落盘 `%USERPROFILE%\Downloads\SunDeckInbox\`（同名不覆盖、SHA-256 校验、目录拒收），控制坞弹出 Toast 与“打开文件夹”（点击自动切出桌面高亮选中文件）；核心流程已通过，但 Mac 悬浮坞位置偏差由用户确认保留。
+  - Mac 拖文件到 Mac 悬浮坞或菜单栏发送，Windows 自动静默落盘 `%USERPROFILE%\Downloads\SunDeckInbox\`（同名不覆盖、SHA-256 校验、目录拒收），控制坞弹出 Toast 与“打开文件夹”（点击自动切出桌面高亮选中文件）；核心流程已通过（Mac 悬浮坞实际位置偏差由用户确认保留，与 Windows 控制坞互不遮挡）。
   - 控制坞点击“切回 Windows”瞬间返回桌面且控制坞 `HIDDEN`，通过托盘/主控台/任务栏切回远程 `<=200ms` 恢复控制坞；原 `DropPillWindow` 已彻底裁撤；已通过。
-  - 保留项：Windows 垂直拖拽/位置记忆由用户决定暂缓；Mac `.hudWindow` 与组合更新 All-or-Nothing 审查问题未修复，详见交接文档 §7。
+  - 用户确认的非阻断后续优化项：Windows 收起态垂直拖拽与位置记忆由用户决定暂缓；Mac 悬浮坞视觉偏右下维持现状（均已归档 [V1_PHASE2_HANDOFF.md](./V1_PHASE2_HANDOFF.md) §7.1，不阻塞 Phase 3）。

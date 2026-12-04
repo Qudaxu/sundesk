@@ -489,7 +489,10 @@ private struct MacFileDropDockView: View {
         }
         .padding(12)
         .frame(width: 244, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            MacDockHUDMaterialView()
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
@@ -498,5 +501,21 @@ private struct MacFileDropDockView: View {
                 )
         )
         .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 4)
+    }
+}
+
+private struct MacDockHUDMaterialView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .hudWindow
+        nsView.blendingMode = .behindWindow
+        nsView.state = .active
     }
 }

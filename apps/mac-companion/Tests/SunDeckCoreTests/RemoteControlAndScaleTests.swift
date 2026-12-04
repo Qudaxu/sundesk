@@ -4,7 +4,11 @@ import XCTest
 
 private final class RCNoOpPowerDriver: IOPMAssertionDriver, @unchecked Sendable {
     private var nextID: UInt32 = 1
+    var failCreate = false
     func createAssertion(kind: PowerAssertionKind, reason: String) throws -> UInt32 {
+        if failCreate {
+            throw PowerAssertionError.createFailed(kind: kind, code: -1)
+        }
         defer { nextID += 1 }
         return nextID
     }
@@ -157,5 +161,92 @@ final class RemoteControlAndScaleTests: XCTestCase {
         // External download_url rejected
         let badOffer = #"{"type":"file_offer","transfer_id":"550e8400-e29b-41d4-a716-446655440201","file_name":"a.pdf","size_bytes":100,"sha256":"\#(String(repeating: "a", count: 64))","download_url":"https://evil.example/a.pdf","expires_at":1733100300,"timestamp":1733100000}"#
         XCTAssertThrowsError(try ClipboardWSMessage.decodeStrict(from: Data(badOffer.utf8)))
+    }
+
+    func testLiveRemoteControlBridgeCombinedUpdateIsAllOrNothingOnFallibleErrors() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-rc-atomic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let powerDriver = RCNoOpPowerDriver()
+        let powerManager = PowerAssertionManager(driver: powerDriver)
+        let displayDriver = RCMockDisplayDriver()
+        let displayManager = VirtualDisplayManager(
+            driver: displayDriver,
+            powerManager: powerManager,
+            persistentStandby: true
+        )
+        displayManager.ensureStandbyDisplay()
+        _ = displayManager.sessionStart(
+            SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 120, scaleMode: .auto),
+            enableWatchdog: false
+        )
+        defer { displayManager.shutdown() }
+
+        let logger = StructuredLogger(logFileURL: tmpRoot.appendingPathComponent("companion.log"))
+        let prefsStore = MacInputPreferencesStore(fileURL: tmpRoot.appendingPathComponent("mac_input_config.json"))
+        let inputInterceptor = MacInputInterceptor(logger: logger, store: prefsStore)
+        inputInterceptor.setMode(.uuOffice)
+
+        let bridge = SyncRemoteControlBridge.live(
+            displayManager: displayManager,
+            inputInterceptor: inputInterceptor,
+            powerManager: powerManager
+        )
+
+        final class BoolBox: @unchecked Sendable {
+            var value = true
+            var changed = false
+        }
+        let clipBox = BoolBox()
+        let license = SyncLicenseInfo(
+            tier: "pro",
+            licenseKey: nil,
+            capabilities: SyncCapabilities(),
+            strictGateEnforced: true
+        )
+        let combined = RemoteControlChanges(
+            keymapMode: .bypass,
+            keymapPaused: true,
+            preventSleepEnabled: true,
+            displayScaleMode: .hidpi1_5x,
+            clipboardSyncEnabled: false
+        )
+
+        // Case A: prevent_sleep_enabled fails -> display, keymap, power, clipboard remain untouched
+        powerDriver.failCreate = true
+        let resA = bridge.applyChanges(combined, clipBox.value, license) { enabled in
+            clipBox.value = enabled
+            clipBox.changed = true
+        }
+        guard case .failure(let failA) = resA else {
+            return XCTFail("Expected combined update to fail when idle keep-awake fails")
+        }
+        XCTAssertEqual(failA.rejectedFields, [.preventSleepEnabled])
+        XCTAssertEqual(failA.error.code, .controlApplyFailed)
+        XCTAssertEqual(displayManager.currentState().scaleMode, .auto)
+        XCTAssertEqual(inputInterceptor.currentSnapshot().activeMode, .uuOffice)
+        XCTAssertFalse(inputInterceptor.currentSnapshot().isPaused)
+        XCTAssertFalse(powerManager.currentSnapshot().idleKeepAwakeEnabled)
+        XCTAssertFalse(clipBox.changed)
+
+        // Case B: prevent_sleep_enabled succeeds then display_scale_mode fails -> prevent_sleep rolls back
+        powerDriver.failCreate = false
+        displayDriver.failInPlace = true
+        let resB = bridge.applyChanges(combined, clipBox.value, license) { enabled in
+            clipBox.value = enabled
+            clipBox.changed = true
+        }
+        guard case .failure(let failB) = resB else {
+            return XCTFail("Expected combined update to fail when display scaling fails")
+        }
+        XCTAssertEqual(failB.rejectedFields, [.displayScaleMode])
+        XCTAssertEqual(failB.error.code, .controlApplyFailed)
+        XCTAssertFalse(powerManager.currentSnapshot().idleKeepAwakeEnabled)
+        XCTAssertEqual(displayManager.currentState().scaleMode, .auto)
+        XCTAssertEqual(inputInterceptor.currentSnapshot().activeMode, .uuOffice)
+        XCTAssertFalse(inputInterceptor.currentSnapshot().isPaused)
+        XCTAssertFalse(clipBox.changed)
     }
 }

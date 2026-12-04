@@ -139,9 +139,28 @@ public struct SyncRemoteControlBridge: Sendable {
                     return .failure(RemoteControlApplyFailure(rejectedFields: rejected, error: err))
                 }
 
-                // Apply fallible display scale change before mutating other subsystems (All-or-Nothing).
+                // Apply fallible operations first and roll back if a later fallible step fails (All-or-Nothing).
+                var previousPreventSleep: Bool?
+                if let preventSleep = changes.preventSleepEnabled {
+                    let prev = powerManager.currentSnapshot().idleKeepAwakeEnabled
+                    guard powerManager.setIdleKeepAwake(preventSleep) else {
+                        return .failure(RemoteControlApplyFailure(
+                            rejectedFields: [.preventSleepEnabled],
+                            error: IPCErrorDetail(
+                                code: .controlApplyFailed,
+                                message: "Failed to update macOS idle sleep prevention assertion.",
+                                retryable: true
+                            )
+                        ))
+                    }
+                    previousPreventSleep = prev
+                }
+
                 if let requestedScale = changes.displayScaleMode {
                     if case .failure(let errResp) = displayManager.applyScaleMode(requestedScale) {
+                        if let previousPreventSleep {
+                            _ = powerManager.setIdleKeepAwake(previousPreventSleep)
+                        }
                         return .failure(RemoteControlApplyFailure(
                             rejectedFields: [.displayScaleMode],
                             error: errResp.error
@@ -160,18 +179,6 @@ public struct SyncRemoteControlBridge: Sendable {
                 }
                 if let terminalBypass = changes.terminalBypassEnabled {
                     inputInterceptor.setTerminalBypass(terminalBypass)
-                }
-                if let preventSleep = changes.preventSleepEnabled {
-                    if !powerManager.setIdleKeepAwake(preventSleep) {
-                        return .failure(RemoteControlApplyFailure(
-                            rejectedFields: [.preventSleepEnabled],
-                            error: IPCErrorDetail(
-                                code: .controlApplyFailed,
-                                message: "Failed to update macOS idle sleep prevention assertion.",
-                                retryable: true
-                            )
-                        ))
-                    }
                 }
                 if let clipEnabled = changes.clipboardSyncEnabled {
                     setClipboardSyncEnabled(clipEnabled)

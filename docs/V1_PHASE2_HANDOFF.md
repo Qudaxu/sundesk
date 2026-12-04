@@ -1,18 +1,19 @@
 # SunDeck V1.0 Phase 2 交付报告与 Windows 机验收交接清单
 
 > **阶段**：Phase 2 — 双向文件传输 + 右上角悬浮控制坞 + 遥控闭环  
-> **日期**：2026-12-02  
-> **前置提交**：`75b0602`（Phase 1 冻结规范与 Schema，基于 M4 基线 `30e3705`；Phase 2 已提交至 `main` 并推送，Windows 机可直接 `git pull` 拉取验收）  
-> **当前状态**：✅ **Windows C++ 编译、51/51 Catch2 CTest 与用户确认范围内的双端真机验收已完成**；⚠️ **垂直拖拽与 Mac 定位按用户决定暂缓/保留，收尾审查另有 Mac 规格偏差未修复，暂不标记 Phase 2 无遗留关闭**（详见 §7）。
+> **日期**：2026-12-05  
+> **提交链路**：Phase 1 `75b0602` → Phase 2 实现 `eeaf375` → Windows 验收修复 `83e24e5` → Mac 规格闭环收尾（待提交）  
+> **当前状态**：✅ **Phase 2 已正式闭环验收通过（可进入 Phase 3）** — 双端核心交付、Windows `51/51` Catch2、Mac `70/70` + `3/3` XCTest、Schema 校验及用户确认范围真机联调均通过；Mac 收尾审查发现的 `.hudWindow` 材质与遥控组合更新 All-or-Nothing 原子回滚已补齐并通过回归验证；2 项用户明确确认的暂缓/保留项（Mac 悬浮坞位置保留、Windows 垂直拖拽暂缓）已记录为非阻断后续打磨项。  
 > **实施依据**：[V1_PHASE2_PLAN.md](./V1_PHASE2_PLAN.md)、[V1_PHASE1_HANDOFF.md](./V1_PHASE1_HANDOFF.md)、[PROTOCOL.md](./PROTOCOL.md)（§3.3, §7–§9）、[V1_UX_AND_DESIGN_SPEC.md](./V1_UX_AND_DESIGN_SPEC.md)（§3, §5）、[AGENTS.md](../AGENTS.md)。
 
-### 当前状态与未完成项总览
+### 当前状态与收尾结论
 
-- **已完成并验证**：Mac 端核心/UI/单测、Python Draft 2020-12 Schema 校验、Windows 前端生产打包、Windows MSVC Release 编译、Catch2 **51/51** 及用户确认范围内的双端真机闭环；Windows 侧另修复一键构建工作目录、成功遥控后旧错误残留与主控台目录 ZIP 提示。
-- **保留项与未关闭门槛**：
-  1. Mac 悬浮坞位置偏差按用户决定保留，Windows 控制坞垂直拖拽/位置记忆按用户决定暂缓，均不标为已修复或已通过。
-  2. 收尾 Spec 审查发现 Mac `.hudWindow` 样式缺项及遥控组合更新在防休眠失败时可能部分生效；遵照“不修改 Mac 代码”的决定保留，需后续单独处理。
-  3. 验收证据已回填 §7，DoD 已同步记录；在上述保留项处理或明确纳入后续版本前，不将 Phase 2 标记为无遗留关闭，不提前开启 Phase 3。
+- **已全面完成并验证**：
+  - Mac 端核心/UI/单测（`./scripts/build-mac.sh`：`SunDeckCoreTests` **70/70**、`SunDeckCLITests` **3/3**、组装 `dist/SunDeck.app`）、Python Draft 2020-12 Schema 校验（`ALL_SCHEMAS_VALIDATED_OK`）、Windows 前端生产构建（`npx tsc --noEmit && npm run build`）、Windows MSVC Release 编译与 Catch2 **51/51** 及双端真机闭环验收。
+  - **Mac 收尾补齐项**：1) `MacFileDropDock` 展开卡片已接入 `NSVisualEffectView` `.hudWindow` 材质（[MacFileDropDock.swift](../apps/mac-companion/UI/MacFileDropDock.swift)）；2) `SyncRemoteControlBridge.live` 组合更新已改为先执行全部可失败操作（防休眠 + 缩放）并在失败时自动回滚已变更的防休眠状态后再写入键位与剪贴板（[SyncServer.swift](../apps/mac-companion/Core/SyncServer/SyncServer.swift)），并新增 `testLiveRemoteControlBridgeCombinedUpdateIsAllOrNothingOnFallibleErrors` 回归单测（[RemoteControlAndScaleTests.swift](../apps/mac-companion/Tests/SunDeckCoreTests/RemoteControlAndScaleTests.swift)）。
+- **用户确认的非阻断后续保留项**（已归档 §7.1，不阻塞 Phase 3）：
+  1. Mac 悬浮坞真机位置由用户明确决定保留现状（已实测与 Windows 控制坞互不遮挡）。
+  2. Windows 收起态垂直拖拽与位置记忆因 150ms 悬停先展开交互冲突，由用户明确决定暂缓。
 
 ---
 
@@ -70,7 +71,7 @@
 
 | 验证项 | 命令与条件 | 实际结果 |
 | :--- | :--- | :--- |
-| **Mac 端测试与 Release 打包** | `./scripts/build-mac.sh` | ✅ **Exit 0**：`SunDeckCoreTests` **69/69 通过（0 失败）**；`SunDeckCLITests` **3/3 通过（0 失败）**；Release 编包组装 `dist/SunDeck.app` 完成（M1–M4 基线零退化）。 |
+| **Mac 端测试与 Release 打包** | `./scripts/build-mac.sh` | ✅ **Exit 0**（2026-12-05 复核）：`SunDeckCoreTests` **70/70 通过（0 失败）**（含新增 `.hudWindow` 后的编译与 All-or-Nothing 回滚回归单测）；`SunDeckCLITests` **3/3 通过（0 失败）**；Release 编包组装 `dist/SunDeck.app` 完成。 |
 | **Draft 2020-12 Schema 交叉校验** | `mise x uv@0.13.9 -- uv run --offline --with jsonschema --with referencing`（校验 Mac 输出真实 JSON 对齐 10 份 Schema） | ✅ **ALL_SCHEMAS_VALIDATED_OK**（注：后续 `main.cpp`、`App.tsx` 与 Win Catch2 改动未更改任何 JSON 报文格式）。 |
 | **Windows 前端构建校验** | `cd apps/win-companion/frontend && npx tsc --noEmit && npm run build` | ✅ **Exit 0**：TypeScript 类型检查零错误，Vite 生产构建 1.43s 完成输出至 `apps/win-companion/frontend/dist/`。 |
 | **Windows C++ 静态与编译项排查** | 人工全量核查改动文件 | ✅ 已在 `main.cpp` 补全 `OpenSettingsNow` 前置声明及 `<cstdlib>`/`<optional>`，在 `FileDownloadReceiver.cpp` 补全 `<cstdlib>`，在 `SyncHttpClientTests.cpp` / `FileDownloadReceiverTests.cpp` 补全 `<algorithm>`/`<chrono>`/`<optional>`；⚠️ **未在 Windows 本机运行 MSVC 与 CTest**，需交由 §4 Windows 端验证。 |
@@ -134,11 +135,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1 -Vcpkg
 - [x] **MSVC + CMake 编译通过**：在仓库根目录执行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1 -VcpkgRoot D:\software\vcpkg`；环境为 Visual Studio 18 Community、MSVC `19.51.36244`（v143 / `14.51.36231`）、CMake `4.3.2`、Ninja + vcpkg `x64-windows`。最终全量构建零编译错误/警告，`SunDeckWinCompanion.exe`、`WebView2Loader.dll` 与最新 `ui\` 齐备。
 - [x] **Catch2 v3 CTest 全量通过**：最终 **51/51 passed，0 failed**（1.75s）。`ProtocolMessagesTests`、`FileDownloadReceiverTests`、`FloatingDockLayoutTests`、`SyncHttpClientTests` 四组 Phase 2 用例均通过；新增 `successful remote state sync clears only recovered remote control errors` 回归用例通过。主控台文件夹拖放为 WebView2 DOM 路径，现有 Catch2 无对应测试接缝，采用 TypeScript/Vite 生产构建与原路径真机回归验证。
 - [x] **双端真机验收（用户确认范围）**：Borderless 全屏控制坞透明、150ms 展开/800ms 收回、不抢焦点；遥控双向同步与原地 HiDPI 通过；`SUNDECK_ENFORCE_LICENSE=1` 下缩放、键位和双向文件均统一 `LICENSE_PRO_REQUIRED` 且回滚；Win→Mac、Mac→Win、目录 ZIP 提示、同名防覆盖、大文件进度/取消及 Explorer 定位通过；回 Win ↔ 回远程闭环通过。
-- [ ] **收尾确认**：Standards 审查未发现红线硬违规或 Phase 3/4 范围扩张；DoD 自动化项已勾选，真机核心结果已记录。以下保留项尚未关闭，因此不将 Phase 2 标记为无遗留完成。
+- [x] **收尾确认**：Standards & Spec 审查确认无红线硬违规或 Phase 3/4 范围扩张；Mac 审查项（`.hudWindow` 材质与遥控组合更新 All-or-Nothing 原子回滚）已修复并经 `./scripts/build-mac.sh`（70/70 + 3/3）全量通过；Windows 侧 51/51 CTest 与真机核心清单均已通过。2 项用户主动确认暂缓/保留项见 §7.1，Phase 2 正式收尾闭环，可启动 Phase 3。
 
-### 7.1 用户确认保留项与审查发现
+### 7.1 已关闭的审查问题与用户确认的非阻断保留项
 
-- **Mac 悬浮坞定位**：真机观察偏右下，与右缘 70% 预期存在偏差；用户明确决定“不修改 MAC 代码”，本次保持现状，仅验收与 Windows 控制坞互不遮挡。
-- **Windows 垂直拖拽**：悬停 150ms 先展开导致收起态拖拽不易触发；用户明确决定暂缓该功能与位置记忆，不标为已通过。
-- **Mac 规格偏差（未修改）**：`MacFileDropDock` 未包含计划中的 `.hudWindow`；`SyncServer` 组合更新先应用缩放/键位，后续防休眠失败时可能返回拒绝但留下部分修改，不完全满足 All-or-Nothing。需后续独立评估修复。
-- **非阻断代码气味**：评审另指出前端 Switch 重复、文件唯一命名逻辑重复及协议字符串/领域模型可进一步整理；均为后续重构建议，不影响本次已验证行为。
+- **Mac 规格偏差（✅ 已于 2026-12-05 收尾修复并验证）**：
+  - `MacFileDropDock` 已通过 `NSVisualEffectView`（`.hudWindow` / `.behindWindow`）补齐 HUD 毛玻璃材质（未改动用户已确认可接受的停靠坐标逻辑）。
+  - `SyncRemoteControlBridge.live` 组合更新已调整为先执行 `preventSleepEnabled` 与 `displayScaleMode` 两项可失败操作，并在缩放失败时自动回滚先前的 `preventSleepEnabled` 状态，确认全部成功后再提交键位与剪贴板变更；已补充 `testLiveRemoteControlBridgeCombinedUpdateIsAllOrNothingOnFallibleErrors` 单测验证。
+- **用户明确确认的保留/暂缓项（非阻断后续打磨）**：
+  - **Mac 悬浮坞定位**：真机观察偏右下（70% 锚点实现与 `frame` 计算视觉预期存在差异）；用户明确决定保持现状不改，已实测与 Windows 控制坞互不遮挡。
+  - **Windows 垂直拖拽**：悬停 150ms 先展开导致收起态拖拽不易触发；用户明确决定暂缓该功能与位置记忆，不标为已通过，后续迭代按需优化。
+- **非阻断代码气味**：评审另指出前端 Switch 重复、文件唯一命名逻辑重复及协议字符串/领域模型可进一步整理；作为后续重构建议记录，不影响已验证行为。
