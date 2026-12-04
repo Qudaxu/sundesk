@@ -11,7 +11,7 @@
 
 | 编号 | 决策主题 | 已确认方案（Option A） |
 | :---: | :--- | :--- |
-| **Q1** | Moonlight ↔ Sunshine 4 位 PIN 代配对 | 在 Mac `SyncServer` 增量新增 Bearer 鉴权端点 `POST /api/v1/sunshine/pair`（`{"pin":"^[0-9]{4}$","client_name":"..."}`），仅转发本机 `https://127.0.0.1:47990/api/pin`；在 `docs/PROTOCOL.md` 增量补充 §3.4 并新增 `packages/protocol-schemas/sunshine-pair.schema.json`，不修改既有 10 份冻结 Schema。Windows 首次“连接我的 Mac”若未配对则通过 `Moonlight.exe pair` 抓 4 位 PIN 经加密通道代提交，异常时优雅降级。 |
+| **Q1** | Moonlight ↔ Sunshine 4 位 PIN 代配对 | 在 Mac `SyncServer` 增量新增 Bearer 鉴权端点 `POST /api/v1/sunshine/pair`（`{"pin":"^[0-9]{4}$","client_name":"..."}`），仅转发本机 `https://127.0.0.1:47990/api/pin`；在 `docs/PROTOCOL.md` 增量补充 §3.4 并新增 `packages/protocol-schemas/sunshine-pair.schema.json`，不修改既有 10 份冻结 Schema。Windows 先用官方 `list` 预检已配对主机；未配对时以 CSPRNG 生成 4 位 PIN，通过 Moonlight v6 官方 `pair --pin` 启动配对，并在配对请求发起后经加密通道代提交同一 PIN，异常时优雅降级。 |
 | **Q2** | Mac 官方 Sunshine 自动装配优先级 | 三级官方链路：① 复用 `/Applications/Sunshine.app`、Homebrew 或 PATH 已有安装 → ② 查询官方 GitHub Release API 匹配当前架构原版 `.pkg`/`.dmg` 拉起系统安装器 → ③ 有 `brew` 时受控执行 `brew tap LizardByte/homebrew && brew install sunshine`，失败则打开官方下载页并每 1.5s 轮询就绪。 |
 | **Q3** | Windows 局域网发现与 `network_profile` 漫游 | Windows 使用系统原生 Win32 DNS-SD（`windns.h` + `dnsapi.lib`，零新增依赖）并行配合 `tailscale status --json`；Mac 仅在用户显式选择“外出/跨网远程”时才将 `network_profile.remote_access_enabled` 置为 `true`（避免国内宽带公网 IPv6 误触发）；Windows 重连与拉起 Moonlight 优先 800ms 探测 `lan_hosts`，不可达自动切换 `tailscale_host`。 |
 | **Q4** | Windows GPU HEVC YUV 4:4:4 硬解检测与降级 | 使用零依赖 `d3d11.lib` + `dxgi.lib` 查询 `ID3D11VideoDevice` 对 `HEVC_VLD_MAIN` 及 4:4:4 输出格式支持；不支持或不确定时安全降级为高码率 YUV 4:2:0 硬解（界面去术语化提示），折叠“高级与诊断”保留手动开关与 `Ctrl+Alt+Shift+S` 自检指引。 |

@@ -47,6 +47,8 @@ TEST_CASE("MoonlightConfigurator backs up, writes QSettings types, and restores 
     REQUIRE(std::holds_alternative<std::uint32_t>(afterApply.at("fps")));
     CHECK(std::get<std::uint32_t>(afterApply.at("fps")) == 120);
     CHECK(std::get<std::string>(afterApply.at("yuv444")) == "true");
+    CHECK(std::get<std::string>(afterApply.at("mouseacceleration")) == "false");
+    CHECK_FALSE(afterApply.contains("absmousemode"));
     CHECK(std::get<std::string>(afterApply.at("custom_keep")) == "keep_me");
 
     REQUIRE(cfg.RestoreBackup());
@@ -55,6 +57,7 @@ TEST_CASE("MoonlightConfigurator backs up, writes QSettings types, and restores 
     CHECK(std::get<std::string>(afterRestore.at("vsync")) == "true");
     CHECK(std::get<std::string>(afterRestore.at("custom_keep")) == "keep_me");
     CHECK_FALSE(afterRestore.contains("yuv444"));
+    CHECK_FALSE(afterRestore.contains("mouseacceleration"));
 
     ::RegDeleteTreeW(HKEY_CURRENT_USER, testSubkey.c_str());
     std::filesystem::remove_all(tempRoot, ec);

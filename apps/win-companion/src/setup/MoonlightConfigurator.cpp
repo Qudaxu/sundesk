@@ -1,8 +1,10 @@
 #include "setup/MoonlightConfigurator.hpp"
 
 #include <windows.h>
+#include <bcrypt.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -98,6 +100,57 @@ std::wstring BuildCommandLine(const std::filesystem::path& exe, const std::vecto
         cmd += QuoteCommandLineArg(Utf8ToWide(arg));
     }
     return cmd;
+}
+
+std::string GenerateFourDigitPin() {
+    std::array<unsigned char, 4> random{};
+    const auto status = ::BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()),
+                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status < 0) throw std::runtime_error("failed to generate Moonlight pairing PIN");
+    std::uint32_t value = 0;
+    std::memcpy(&value, random.data(), sizeof(value));
+    std::string pin = std::to_string(value % 10000);
+    pin.insert(pin.begin(), 4 - pin.size(), '0');
+    return pin;
+}
+
+bool MoonlightListSucceeds(const std::filesystem::path& moonlightExe, const std::string& host) {
+    const auto args = BuildMoonlightListArgs(host);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE nullHandle = ::CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nullHandle == INVALID_HANDLE_VALUE) return false;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nullHandle;
+    si.hStdOutput = nullHandle;
+    si.hStdError = nullHandle;
+
+    PROCESS_INFORMATION pi{};
+    auto cmdLine = BuildCommandLine(moonlightExe, args);
+    const BOOL started = ::CreateProcessW(
+        moonlightExe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, moonlightExe.parent_path().c_str(), &si, &pi);
+    ::CloseHandle(nullHandle);
+    if (!started) return false;
+
+    const DWORD waitResult = ::WaitForSingleObject(pi.hProcess, 5000);
+    DWORD exitCode = 1;
+    if (waitResult == WAIT_TIMEOUT) {
+        ::TerminateProcess(pi.hProcess, 1);
+        ::WaitForSingleObject(pi.hProcess, 1000);
+    } else if (waitResult == WAIT_OBJECT_0) {
+        ::GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return waitResult == WAIT_OBJECT_0 && exitCode == 0;
 }
 
 }  // namespace
@@ -300,8 +353,16 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
     }
 
     std::vector<std::string> args;
+    std::string pin;
     try {
-        args = BuildMoonlightPairArgs(host);
+        if (MoonlightListSucceeds(moonlightExe, host)) {
+            outcome.ok = true;
+            outcome.already_paired = true;
+            outcome.message = "Moonlight 已配对就绪";
+            return outcome;
+        }
+        pin = GenerateFourDigitPin();
+        args = BuildMoonlightPairArgs(host, pin);
     } catch (const std::exception& err) {
         outcome.message = err.what();
         return outcome;
@@ -349,13 +410,11 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
             DWORD bytesRead = 0;
             if (::ReadFile(readPipe, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
                 collected.append(buf, bytesRead);
-                if (!submitted) {
-                    if (const auto pin = ExtractMoonlightFourDigitPin(collected)) {
-                        submitted = true;
-                        if (!submitPin(*pin, submitError)) {
-                            ::TerminateProcess(pi.hProcess, 1);
-                            break;
-                        }
+                if (!submitted && collected.find("phrase=getservercert") != std::string::npos) {
+                    submitted = true;
+                    if (!submitPin(pin, submitError)) {
+                        ::TerminateProcess(pi.hProcess, 1);
+                        break;
                     }
                 }
             }
@@ -389,10 +448,9 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
         outcome.message = submitError;
         return outcome;
     }
-    if (exitCode == 0) {
+    if (exitCode == 0 && submitted) {
         outcome.ok = true;
-        outcome.already_paired = !submitted;
-        outcome.message = submitted ? "Moonlight 配对成功" : "Moonlight 已配对就绪";
+        outcome.message = "Moonlight 配对成功";
         return outcome;
     }
     outcome.ok = false;

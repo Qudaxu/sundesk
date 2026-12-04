@@ -60,7 +60,15 @@ TEST_CASE("Registry diff and JSON backup serialization round-trip cleanly") {
     CHECK(restored == existing);
 }
 
-TEST_CASE("CLI arg builder rejects shell metacharacters and extracts 4-digit PIN") {
+TEST_CASE("Moonlight v6 registry model disables mouse acceleration for remote desktop") {
+    const MoonlightTargetSettings target;
+    const auto snap = TargetRegistryValues(target);
+    REQUIRE(std::holds_alternative<std::string>(snap.at("mouseacceleration")));
+    CHECK(std::get<std::string>(snap.at("mouseacceleration")) == "false");
+    CHECK_FALSE(snap.contains("absmousemode"));
+}
+
+TEST_CASE("CLI arg builder rejects shell metacharacters and builds Moonlight v6 actions") {
     MoonlightTargetSettings s;
     s.fps = 120;
     s.bitrate_kbps = 50000;
@@ -72,10 +80,20 @@ TEST_CASE("CLI arg builder rejects shell metacharacters and extracts 4-digit PIN
     CHECK(args[3] == "--fps");
     CHECK(args[4] == "120");
 
-    REQUIRE_THROWS(BuildMoonlightStreamArgs("192.168.1.20;calc.exe", "Desktop", s));
-    REQUIRE_THROWS(BuildMoonlightPairArgs("bad\"host"));
+    const auto listArgs = BuildMoonlightListArgs("192.168.1.20");
+    REQUIRE(listArgs.size() == 2);
+    CHECK(listArgs[0] == "list");
+    CHECK(listArgs[1] == "192.168.1.20");
 
-    const auto pin = ExtractMoonlightFourDigitPin("Please enter PIN: 4829 in Sunshine Web UI");
-    REQUIRE(pin.has_value());
-    CHECK(*pin == "4829");
+    REQUIRE_THROWS(BuildMoonlightStreamArgs("192.168.1.20;calc.exe", "Desktop", s));
+    REQUIRE_THROWS(BuildMoonlightPairArgs("bad\"host", "4829"));
+    REQUIRE_THROWS(BuildMoonlightPairArgs("192.168.1.20", "48x9"));
+    REQUIRE_THROWS(BuildMoonlightListArgs("bad\"host"));
+
+    const auto pairArgs = BuildMoonlightPairArgs("192.168.1.20", "4829");
+    REQUIRE(pairArgs.size() == 4);
+    CHECK(pairArgs[0] == "pair");
+    CHECK(pairArgs[1] == "--pin");
+    CHECK(pairArgs[2] == "4829");
+    CHECK(pairArgs[3] == "192.168.1.20");
 }

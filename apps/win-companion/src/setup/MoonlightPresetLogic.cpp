@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 #include <stdexcept>
 
 #include <nlohmann/json.hpp>
@@ -85,7 +84,7 @@ RegistrySnapshot TargetRegistryValues(const MoonlightTargetSettings& settings) {
     RegistrySnapshot snap;
     snap["windowmode"] = static_cast<std::uint32_t>(settings.window_mode);
     snap["capturesyskeys"] = static_cast<std::uint32_t>(settings.capture_sys_keys);
-    snap["absmousemode"] = std::string(BoolText(settings.abs_mouse_mode));
+    snap["mouseacceleration"] = std::string(BoolText(!settings.abs_mouse_mode));
     snap["vsync"] = std::string(BoolText(settings.vsync));
     snap["framepacing"] = std::string(BoolText(settings.frame_pacing));
     snap["fps"] = static_cast<std::uint32_t>(settings.fps);
@@ -194,27 +193,21 @@ std::vector<std::string> BuildMoonlightStreamArgs(
     };
 }
 
-std::vector<std::string> BuildMoonlightPairArgs(const std::string& host) {
+std::vector<std::string> BuildMoonlightPairArgs(const std::string& host, const std::string& pin) {
     if (!IsSafeCliHost(host)) {
         throw std::invalid_argument("unsafe host for Moonlight pair CLI");
     }
-    return {"pair", host};
+    if (pin.size() != 4 || !std::all_of(pin.begin(), pin.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        throw std::invalid_argument("invalid PIN for Moonlight pair CLI");
+    }
+    return {"pair", "--pin", pin, host};
 }
 
-std::optional<std::string> ExtractMoonlightFourDigitPin(std::string_view output) {
-    const std::string text(output);
-    static const std::regex pinContextRegex(
-        R"((?:pin|PIN)[^\d]{0,24}(\d{4})\b)",
-        std::regex_constants::optimize);
-    std::smatch match;
-    if (std::regex_search(text, match, pinContextRegex) && match.size() >= 2) {
-        return match[1].str();
+std::vector<std::string> BuildMoonlightListArgs(const std::string& host) {
+    if (!IsSafeCliHost(host)) {
+        throw std::invalid_argument("unsafe host for Moonlight list CLI");
     }
-    static const std::regex standaloneRegex(R"(\b(\d{4})\b)", std::regex_constants::optimize);
-    if (std::regex_search(text, match, standaloneRegex) && match.size() >= 2) {
-        return match[1].str();
-    }
-    return std::nullopt;
+    return {"list", host};
 }
 
 }  // namespace sundeck::setup

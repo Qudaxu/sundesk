@@ -129,7 +129,7 @@ bool HttpGetBytes(const std::wstring& host,
     DWORD statusSize = sizeof(statusCode);
     if (ok) {
         ::WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                              WINHTTP_HEADER_NAME_BY_DEFAULT, &statusCode, &statusSize,
+                              nullptr, &statusCode, &statusSize,
                               WINHTTP_NO_HEADER_INDEX);
     }
     if (ok && statusCode >= 200 && statusCode < 300) {

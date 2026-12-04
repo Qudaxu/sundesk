@@ -90,8 +90,8 @@ struct RegistryChange {
     const std::string& appName,
     const MoonlightTargetSettings& settings);
 
-[[nodiscard]] std::vector<std::string> BuildMoonlightPairArgs(const std::string& host);
-
-[[nodiscard]] std::optional<std::string> ExtractMoonlightFourDigitPin(std::string_view output);
+[[nodiscard]] std::vector<std::string> BuildMoonlightPairArgs(
+    const std::string& host, const std::string& pin);
+[[nodiscard]] std::vector<std::string> BuildMoonlightListArgs(const std::string& host);
 
 }  // namespace sundeck::setup
