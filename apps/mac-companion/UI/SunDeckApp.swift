@@ -58,11 +58,17 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var syncServer: SyncServer?
     private var licenseManager: LicenseManager?
     private var sunshineConfigManager: SunshineConfigManager?
+    private(set) var dependencyInstaller = DependencyInstaller()
+    private(set) var sunshineAPIClient = SunshineAPIClient()
     private var pairingWindowController: PairingWindowController?
     private var onboardingWindowController: OnboardingWindowController?
     private var fileDropDockController: MacFileDropDockController?
     private var signalSources: [DispatchSourceSignal] = []
     private var wasStreamingSession = false
+
+    var sunshineConfigManagerInstance: SunshineConfigManager {
+        sunshineConfigManager ?? SunshineConfigManager(logger: logger)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -137,6 +143,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.ipcServer = server
         self.licenseManager = licenseMgr
         self.sunshineConfigManager = sunshineMgr
+        self.dependencyInstaller = DependencyInstaller(logger: logger)
+        self.sunshineAPIClient = SunshineAPIClient(logger: logger)
         self.pairingWindowController = PairingWindowController()
         self.onboardingWindowController = OnboardingWindowController()
         self.fileDropDockController = MacFileDropDockController(
@@ -224,6 +232,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         )
 
         do {
+            let apiClient = self.sunshineAPIClient
             let sync = try SyncServer(
                 displayStatusProvider: statusProvider,
                 remoteControlBridge: remoteBridge,
@@ -233,6 +242,15 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 },
                 licenseInfoProvider: { [weak licenseManager] in
                     licenseManager?.syncLicenseInfo() ?? SyncLicenseInfo()
+                },
+                remoteAccessIntentProvider: {
+                    SunDeckMacPreferences.remoteAccessIntent()
+                },
+                sunshinePinSubmitter: { pin, clientName, completion in
+                    Task {
+                        let result = await apiClient.submitPairingPin(pin: pin, clientName: clientName)
+                        completion(result)
+                    }
                 }
             )
             sync.onSnapshotChange = { [weak self] snapshot in
@@ -360,8 +378,21 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         SystemDiagnostics.openScreenRecordingSettings()
     }
 
-    func openOnboardingWindow(initialStep: OnboardingStep = .environment) {
+    func openOnboardingWindow(initialStep: OnboardingStep = .intent) {
         onboardingWindowController?.show(model: model, delegate: self, initialStep: initialStep)
+    }
+
+    func openLicenseWindow() {
+        onboardingWindowController?.showLicenseWindow(model: model, delegate: self)
+    }
+
+    func applySunshinePreset(_ preset: MacQualityPreset) throws -> SunshineConfigApplyResult {
+        guard let sunshineConfigManager else {
+            throw SunshineConfigError.atomicWriteFailed("Config manager unavailable.")
+        }
+        let result = try sunshineConfigManager.applyPreset(preset)
+        refreshDiagnostics()
+        return result
     }
 
     func markOnboardingCompleted() {
@@ -431,7 +462,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             disableAutoEnv: ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] == "1"
         )
         if shouldShow {
-            openOnboardingWindow(initialStep: .environment)
+            openOnboardingWindow(initialStep: .intent)
         }
     }
 
@@ -554,11 +585,11 @@ private struct SunDeckMenuContent: View {
         Divider()
 
         Button("Setup Wizard & Diagnostics...") {
-            delegate.openOnboardingWindow(initialStep: .environment)
+            delegate.openOnboardingWindow(initialStep: .intent)
         }
 
         Button("License & Pro Activation...") {
-            delegate.openOnboardingWindow(initialStep: .license)
+            delegate.openLicenseWindow()
         }
 
         Button((model.powerState.idleKeepAwakeEnabled ? "✓ " : "   ") + "Prevent System Idle Sleep") {

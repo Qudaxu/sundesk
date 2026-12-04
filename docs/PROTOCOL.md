@@ -231,6 +231,30 @@ Schema 定义见 [`pairing.schema.json`](../packages/protocol-schemas/pairing.sc
 #### (3) `GET /api/v1/status`（需要 `Authorization: Bearer <token>`）
 - 响应（HTTP `200 OK`）：返回服务端版本、配对状态、虚拟屏是否激活、已签名 `license_key` 原件（未激活为 `null`）及授权能力摘要（见 `pairing.schema.json#/$defs/ServerStatusResponse`）。
 
+### 3.4 Sunshine 4 位 PIN 代配对代理接口（Phase 3 增量）
+
+Schema 定义见 [`sunshine-pair.schema.json`](../packages/protocol-schemas/sunshine-pair.schema.json)。
+
+#### `POST /api/v1/sunshine/pair`（需要 `Authorization: Bearer <token>`）
+- 语义：由已配对的 Windows 控制端在首次发起 Moonlight 串流配对时，将 `Moonlight.exe pair` 输出的 4 位 PIN 通过已加密 TLS + Bearer 通道提交至 Mac 端，由 Mac SunDeck 代为调用本机官方 Sunshine REST API（`POST https://127.0.0.1:47990/api/pin`），全程不暴露 Sunshine 管理凭据给远端，也不需要用户手动打开 Sunshine Web UI。
+- 请求体：
+```json
+{
+  "pin": "1234",
+  "client_name": "DESKTOP-WORK"
+}
+```
+- 成功响应（HTTP `200 OK`）：
+```json
+{
+  "ok": true
+}
+```
+- 失败响应（遵循 `common-error.schema.json#/$defs/ErrorResponse`）：
+  - `400 Bad Request`（`PROTO_BAD_REQUEST`）：PIN 非 4 位数字或 `client_name` 为空；
+  - `401 Unauthorized`（`AUTH_TOKEN_MISSING` / `AUTH_TOKEN_INVALID` / `AUTH_TOKEN_REVOKED`）：Bearer 鉴权失败；
+  - `502 Bad Gateway` / `503 Service Unavailable`（`CONTROL_APPLY_FAILED`）：本机 Keychain 尚无 Sunshine 凭据、Sunshine 未运行或 Sunshine `/api/pin` 拒绝该 PIN（`retryable` 按场景置位，错误信息严禁泄露凭据或 PIN）。
+
 ---
 
 ## 4. WebSocket 双向剪贴板同步与防死循环协议

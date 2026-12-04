@@ -22,6 +22,9 @@ add_library(sundeck_sync_core STATIC
     src/clipboard/ClipboardAntiLoop.cpp
     src/license/LicenseVerifier.cpp
     src/logging/Redactor.cpp
+    src/setup/EndpointSelector.cpp
+    src/setup/MoonlightPresetLogic.cpp
+    src/setup/TailscaleStatusParser.cpp
     src/sync/CertPinning.cpp
     src/sync/FileDownloadReceiver.cpp
     src/sync/MultipartBuilder.cpp
@@ -51,15 +54,18 @@ endif()
 add_executable(sundeck_win_tests
     tests/CertPinningTests.cpp
     tests/ClipboardAntiLoopTests.cpp
+    tests/EndpointSelectorTests.cpp
     tests/FileDownloadReceiverTests.cpp
     tests/FloatingDockLayoutTests.cpp
     tests/LicenseVerifierTests.cpp
+    tests/MoonlightPresetLogicTests.cpp
     tests/MultipartBuilderTests.cpp
     tests/PairingUriTests.cpp
     tests/ProtocolMessagesTests.cpp
     tests/ReconnectBackoffTests.cpp
     tests/RedactorTests.cpp
     tests/Sha256Tests.cpp
+    tests/TailscaleStatusParserTests.cpp
 )
 target_link_libraries(sundeck_win_tests PRIVATE
     SunDeck::SyncCore
@@ -77,10 +83,12 @@ if(WIN32)
     find_package(wil CONFIG REQUIRED)
     find_package(boost_beast CONFIG REQUIRED)
     target_sources(sundeck_win_tests PRIVATE
+        tests/MoonlightConfiguratorTests.cpp
         tests/MoonlightDetectorTests.cpp
         tests/SyncHttpClientTests.cpp
         src/hook/MoonlightDetector.cpp
         src/license/LicenseStore.cpp
+        src/setup/MoonlightConfigurator.cpp
         src/sync/CredentialStore.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
@@ -88,9 +96,10 @@ if(WIN32)
     target_link_libraries(sundeck_win_tests PRIVATE
         Boost::beast
         OpenSSL::SSL
-        ws2_32 crypt32 bcrypt psapi
+        ws2_32 crypt32 bcrypt psapi advapi32 user32
     )
-    target_compile_definitions(sundeck_win_tests PRIVATE _WIN32_WINNT=0x0A00)
+    target_compile_definitions(sundeck_win_tests PRIVATE
+        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     find_package(unofficial-webview2 CONFIG QUIET)
     if(TARGET unofficial::webview2)
         set(SUNDECK_WEBVIEW2_TARGET unofficial::webview2)
@@ -117,6 +126,10 @@ if(WIN32)
         src/hook/MoonlightWindowController.cpp
         src/license/LicenseStore.cpp
         src/logging/AsyncLogger.cpp
+        src/setup/DependencyInstaller.cpp
+        src/setup/GpuCapabilityDetector.cpp
+        src/setup/LanDiscovery.cpp
+        src/setup/MoonlightConfigurator.cpp
         src/clipboard/ClipboardService.cpp
         src/clipboard/ImageCodecWic.cpp
         src/sync/CredentialStore.cpp
@@ -140,6 +153,7 @@ if(WIN32)
         nlohmann_json::nlohmann_json
         user32 shell32 ole32 shlwapi advapi32 dwmapi
         ws2_32 crypt32 windowscodecs bcrypt oleaut32 psapi
+        dnsapi d3d11 dxgi winhttp
     )
     if(NOT "${WEBVIEW2_INCLUDE_DIR}" STREQUAL "")
         target_include_directories(SunDeckWinCompanion PRIVATE ${WEBVIEW2_INCLUDE_DIR})

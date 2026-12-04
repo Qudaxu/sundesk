@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { Lock, Monitor } from 'lucide-react';
-import type { DisplayScaleMode, SundeckState } from '../bridge';
-import { openSettingsWindow, sendRemoteControlUpdate } from '../bridge';
+import { Lock, Monitor, RefreshCw } from 'lucide-react';
+import type { DisplayScaleMode, QualityPreset, SundeckState } from '../bridge';
+import {
+  openSettingsWindow, reconnectRemoteStream, sendRemoteControlUpdate, setQualityPreset,
+} from '../bridge';
 import { friendlyTransferError, scaleModeLabel } from './dockHelpers';
 
 interface DisplayPanelProps {
@@ -44,6 +46,11 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
     sendRemoteControlUpdate({ display_scale_mode: mode });
   };
 
+  const handleQualityPreset = (preset: QualityPreset) => {
+    if (state.quality_preset === preset) return;
+    setQualityPreset(preset);
+  };
+
   return (
     <div className="sd-dock-surface w-[328px] rounded-[12px] p-3.5 text-[12px]">
       <div className="flex items-center gap-2 pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
@@ -79,6 +86,61 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
             );
           })}
         </div>
+      </div>
+
+      <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
+        <div className="mb-2 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
+          <span>画质场景预设</span>
+          <span>{state.quality_preset === 'office' ? '办公清晰' : '影音流畅'}</span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          {([
+            { id: 'office', label: '办公清晰', desc: '文字锐利' },
+            { id: 'smooth', label: '影音流畅', desc: '更省流量' },
+          ] as const).map((item) => {
+            const active = state.quality_preset === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleQualityPreset(item.id)}
+                className="flex flex-col items-start rounded-[6px] px-2.5 py-1.5 text-left transition-colors duration-100"
+                style={{
+                  background: active ? 'var(--sd-accent)' : 'var(--sd-bg-subtle)',
+                  color: active ? '#FFFFFF' : 'var(--sd-text-primary)',
+                }}
+              >
+                <span className="text-[12px] font-medium">{item.label}</span>
+                <span className="text-[10px]" style={{ opacity: active ? 0.88 : 0.72 }}>{item.desc}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {state.quality_preset === 'office' && state.setup_status.yuv444_degraded_to_420 && (
+          <p className="mt-2 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
+            当前显卡自动采用流畅高清模式以保证低延迟。
+          </p>
+        )}
+
+        {state.setup_status.reconnect_pending && (
+          <div
+            className="mt-2.5 flex items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
+            style={{ background: 'var(--sd-bg-subtle)', color: 'var(--sd-text-primary)' }}
+          >
+            <span className="truncate">已保存，重新连接画面后生效</span>
+            <button
+              type="button"
+              disabled={state.setup_status.stream_launching}
+              onClick={reconnectRemoteStream}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 font-medium text-white disabled:opacity-50"
+              style={{ background: 'var(--sd-accent)' }}
+            >
+              <RefreshCw size={10} />立即重连
+            </button>
+          </div>
+        )}
       </div>
 
       {(localProHint || displayFeedback) && (

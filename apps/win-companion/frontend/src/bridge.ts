@@ -136,6 +136,54 @@ export interface RemoteControlFeedback {
   rejected_fields: string[];
 }
 
+export type QualityPreset = 'office' | 'smooth';
+export type RefreshPolicy = 'auto_high' | 'lock_60';
+export type ConnectionRoute = 'lan' | 'remote' | 'unknown';
+export type TailscaleThreeState =
+  | 'not_installed'
+  | 'needs_login'
+  | 'found_online'
+  | 'mac_offline'
+  | 'no_mac';
+
+export interface NetworkProfile {
+  remote_access_enabled: boolean;
+  tailscale_host?: string | null;
+  lan_hosts?: string[];
+  public_ipv6_hosts?: string[];
+}
+
+export interface GpuCapabilitySummary {
+  hevc_hw_decode: boolean;
+  hevc_444_hw_decode: boolean;
+  adapter_name: string;
+  detail: string;
+}
+
+export interface DiscoveredLanMac {
+  server_name: string;
+  host: string;
+  port: number;
+  fp_prefix: string;
+}
+
+export interface SetupStatusSummary {
+  moonlight_backup_exists: boolean;
+  moonlight_preset_applied: boolean;
+  yuv444_degraded_to_420: boolean;
+  reconnect_pending: boolean;
+  moonlight_install_status: 'idle' | 'installing' | 'waiting_browser' | 'ready' | 'error';
+  moonlight_install_message: string;
+  tailscale_install_status: 'idle' | 'installing' | 'ready' | 'error';
+  tailscale_three_state: TailscaleThreeState;
+  tailscale_matched_host: string;
+  tailscale_matched_name: string;
+  tailscale_install_message: string;
+  stream_launching: boolean;
+  stream_status_message: string;
+  discovered_lan_macs: DiscoveredLanMac[];
+}
+
 export type DockModeName = 'hidden' | 'collapsed' | 'toast' | 'expanded' | 'panel';
 
 export interface SundeckState {
@@ -167,6 +215,16 @@ export interface SundeckState {
   hotkey: HotkeyState;
   license: LicenseState;
   license_feedback: LicenseFeedback | null;
+  onboarding_completed: boolean;
+  quality_preset: QualityPreset;
+  refresh_policy: RefreshPolicy;
+  vsync_override: boolean;
+  frame_pacing_override: boolean;
+  connection_route: ConnectionRoute;
+  network_profile: NetworkProfile | null;
+  monitor_refresh_hz: number;
+  gpu_capability: GpuCapabilitySummary;
+  setup_status: SetupStatusSummary;
 }
 
 interface WebView2Host {
@@ -220,6 +278,24 @@ export const setMoonlightOptimized = (confirmed: boolean): void =>
 export const importLicense = (key: string): void => post({ type: 'import_license', key });
 export const clearLicense = (): void => post({ type: 'clear_license' });
 export const refreshStatus = (): void => post({ type: 'refresh_status' });
+export const startMoonlightInstall = (): void => post({ type: 'start_moonlight_install' });
+export const applyMoonlightPreset = (): void => post({ type: 'apply_moonlight_preset' });
+export const restoreMoonlightBackup = (): void => post({ type: 'restore_moonlight_backup' });
+export const scanMacs = (): void => post({ type: 'scan_macs' });
+export const startTailscaleInstall = (): void => post({ type: 'start_tailscale_install' });
+export const launchRemoteStream = (): void => post({ type: 'launch_remote_stream' });
+export const reconnectRemoteStream = (): void => post({ type: 'reconnect_remote_stream' });
+export const setQualityPreset = (preset: QualityPreset, refreshPolicy?: RefreshPolicy): void =>
+  post({ type: 'set_quality_preset', preset, ...(refreshPolicy ? { refresh_policy: refreshPolicy } : {}) });
+export const setAdvancedStreamOptions = (options: {
+  vsync_override: boolean;
+  frame_pacing_override: boolean;
+  refresh_policy: RefreshPolicy;
+}): void => post({ type: 'set_advanced_stream_options', ...options });
+export const completeOnboarding = (): void => post({ type: 'complete_onboarding' });
+export const skipOnboardingForNow = (): void => post({ type: 'skip_onboarding_for_now' });
+export const reopenOnboarding = (): void => post({ type: 'reopen_onboarding' });
+export const openExternalUrl = (url: string): void => post({ type: 'open_external_url', url });
 
 export function sendDroppedFiles(files: File[]): boolean {
   const current = host();
@@ -345,4 +421,39 @@ export const browserPreviewState: SundeckState = {
     },
   },
   license_feedback: null,
+  onboarding_completed: true,
+  quality_preset: 'office',
+  refresh_policy: 'auto_high',
+  vsync_override: false,
+  frame_pacing_override: false,
+  connection_route: 'lan',
+  network_profile: {
+    remote_access_enabled: false,
+    tailscale_host: null,
+    lan_hosts: ['192.168.1.50'],
+    public_ipv6_hosts: [],
+  },
+  monitor_refresh_hz: 120,
+  gpu_capability: {
+    hevc_hw_decode: true,
+    hevc_444_hw_decode: true,
+    adapter_name: 'Preview GPU',
+    detail: 'HEVC 4:4:4 hardware decode supported',
+  },
+  setup_status: {
+    moonlight_backup_exists: true,
+    moonlight_preset_applied: true,
+    yuv444_degraded_to_420: false,
+    reconnect_pending: false,
+    moonlight_install_status: 'ready',
+    moonlight_install_message: 'Moonlight 已就绪并完成低延迟优化',
+    tailscale_install_status: 'idle',
+    tailscale_three_state: 'not_installed',
+    tailscale_matched_host: '',
+    tailscale_matched_name: '',
+    tailscale_install_message: '',
+    stream_launching: false,
+    stream_status_message: '',
+    discovered_lan_macs: [],
+  },
 };

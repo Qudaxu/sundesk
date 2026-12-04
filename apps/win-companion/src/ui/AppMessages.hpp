@@ -9,6 +9,7 @@ constexpr UINT WM_SUNDECK_STATE_CHANGED = WM_APP + 2;
 constexpr UINT WM_SUNDECK_SYNC_EVENT = WM_APP + 3;
 constexpr UINT WM_SUNDECK_REMOTE_TEXT = WM_APP + 4;
 constexpr UINT WM_SUNDECK_REMOTE_IMAGE = WM_APP + 5;
+constexpr UINT WM_SUNDECK_ASYNC_TASK = WM_APP + 6;
 
 constexpr int kTrayCmdSettings = 110;
 constexpr int kTrayCmdSendFiles = 111;

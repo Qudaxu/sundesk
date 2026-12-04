@@ -382,6 +382,29 @@ public struct SimpleOKResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct SunshinePairRequest: Codable, Equatable, Sendable {
+    public let pin: String
+    public let clientName: String
+
+    enum CodingKeys: String, CodingKey {
+        case pin
+        case clientName = "client_name"
+    }
+
+    public init(pin: String, clientName: String) {
+        self.pin = pin
+        self.clientName = clientName
+    }
+}
+
+public struct SunshinePairResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+
+    public init(ok: Bool = true) {
+        self.ok = ok
+    }
+}
+
 public struct ClipboardTextSync: Codable, Equatable, Sendable {
     public let type: String
     public let id: String

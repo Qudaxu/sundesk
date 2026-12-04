@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/sunshine-pair.schema.json",
+  "title": "SunDeck Sunshine PIN Proxy",
+  "description": "Bearer-authenticated endpoint to proxy Moonlight 4-digit pairing PIN submission to local Sunshine REST /api/pin.",
+  "$defs": {
+    "SunshinePairRequest": {
+      "type": "object",
+      "required": ["pin", "client_name"],
+      "additionalProperties": false,
+      "properties": {
+        "pin": {
+          "type": "string",
+          "pattern": "^[0-9]{4}$"
+        },
+        "client_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "SunshinePairResponse": {
+      "type": "object",
+      "required": ["ok"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/SunshinePairRequest" },
+    { "$ref": "#/$defs/SunshinePairResponse" },
+    { "$ref": "common-error.schema.json#/$defs/ErrorResponse" }
+  ]
+}

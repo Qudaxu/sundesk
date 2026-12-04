@@ -199,12 +199,21 @@ public final class SyncServer: @unchecked Sendable {
     public let fileDownloadSender: FileDownloadSender
     public let clipboardMonitor: ClipboardMonitor
 
+    public typealias SunshinePinSubmitter = @Sendable (
+        _ pin: String,
+        _ clientName: String,
+        _ completion: @escaping @Sendable (Result<Void, IPCErrorResponse>) -> Void
+    ) -> Void
+
     private let configURL: URL
     private let logger: StructuredLogger?
     private let displayStatusProvider: SyncDisplayStatusProvider
     private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
     private let legacyLicenseKeyProvider: (@Sendable () -> String?)?
     private let remoteControlBridge: SyncRemoteControlBridge?
+    private let remoteAccessIntentProvider: (@Sendable () -> Bool)?
+    fileprivate let sunshinePinSubmitter: SunshinePinSubmitter?
+    private let advertiseBonjour: Bool
     private let queue = DispatchQueue(label: "com.sundeck.sync.server", qos: .userInitiated)
     private let lock = NSLock()
 
@@ -232,7 +241,10 @@ public final class SyncServer: @unchecked Sendable {
         remoteControlBridge: SyncRemoteControlBridge? = nil,
         logger: StructuredLogger? = nil,
         licenseKeyProvider: (@Sendable () -> String?)? = nil,
-        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil
+        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil,
+        remoteAccessIntentProvider: (@Sendable () -> Bool)? = nil,
+        sunshinePinSubmitter: SunshinePinSubmitter? = nil,
+        advertiseBonjour: Bool = true
     ) throws {
         self.configURL = configURL
         let resolvedConfig = config ?? SyncServerConfigStore.loadOrCreate(at: configURL)
@@ -243,6 +255,9 @@ public final class SyncServer: @unchecked Sendable {
         self.remoteControlBridge = remoteControlBridge
         self.legacyLicenseKeyProvider = licenseKeyProvider
         self.licenseInfoProvider = licenseInfoProvider
+        self.remoteAccessIntentProvider = remoteAccessIntentProvider
+        self.sunshinePinSubmitter = sunshinePinSubmitter
+        self.advertiseBonjour = advertiseBonjour
         self.blobStore = blobStore
         self.fileDownloadSender = fileDownloadSender ?? FileDownloadSender(logger: logger)
 
@@ -255,7 +270,8 @@ public final class SyncServer: @unchecked Sendable {
             certSHA256: identityBundle.certSHA256,
             logger: logger,
             licenseKeyProvider: licenseKeyProvider,
-            licenseInfoProvider: licenseInfoProvider
+            licenseInfoProvider: licenseInfoProvider,
+            remoteAccessIntentProvider: remoteAccessIntentProvider
         )
         self.fileReceiver = FileUploadReceiver(
             inboxDirectory: URL(fileURLWithPath: resolvedConfig.inboxPath, isDirectory: true)
@@ -399,6 +415,19 @@ public final class SyncServer: @unchecked Sendable {
                 throw SyncProtocolError(code: .protoBadRequest, message: "Invalid port \(port).")
             }
             nwListener = try NWListener(using: params, on: nwPort)
+            if advertiseBonjour {
+                var txt = NWTXTRecord()
+                txt["v"] = SyncProtocolConstants.protocolVersion
+                txt["sid"] = config.serverId
+                txt["fp"] = String(identityBundle.certSHA256.prefix(16))
+                let serviceName = Host.current().localizedName ?? "SunDeck-Mac"
+                nwListener.service = NWListener.Service(
+                    name: serviceName,
+                    type: "_sundeck._tcp",
+                    domain: nil,
+                    txtRecord: txt
+                )
+            }
         }
 
         let readySemaphore = DispatchSemaphore(value: 0)
@@ -922,7 +951,9 @@ public final class SyncServer: @unchecked Sendable {
             virtualDisplayActive: displayStatusProvider.virtualDisplayActive(),
             activeDisplayId: displayStatusProvider.activeDisplayId(),
             capabilities: info.capabilities,
-            networkProfile: NetworkAddressDiscovery.buildNetworkProfile()
+            networkProfile: NetworkAddressDiscovery.buildNetworkProfile(
+                remoteAccessIntent: remoteAccessIntentProvider?()
+            )
         )
     }
 
@@ -1339,6 +1370,47 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 sendHTTPAndClose(HTTPResponseBuilder.error(err))
             case .authorized:
                 sendHTTPAndClose(HTTPResponseBuilder.json(server.buildStatusResponse(), statusCode: 200))
+            }
+
+        case ("POST", "/api/v1/sunshine/pair"):
+            switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+            case .error(let err):
+                sendHTTPAndClose(HTTPResponseBuilder.error(err))
+            case .authorized(let client):
+                authenticatedClientId = client.id
+                guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      Set(obj.keys).isSubset(of: ["pin", "client_name"]),
+                      let pin = obj["pin"] as? String,
+                      pin.count == 4,
+                      pin.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                      let clientName = obj["client_name"] as? String,
+                      (1...128).contains(clientName.count) else {
+                    sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                        code: .protoBadRequest,
+                        message: "Sunshine pair payload requires a 4-digit 'pin' and 1..128 char 'client_name'."
+                    )))
+                    return
+                }
+                guard let submitter = server.sunshinePinSubmitter else {
+                    sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                        code: .controlApplyFailed,
+                        message: "Sunshine PIN proxy is not configured on this Mac."
+                    ), statusCode: 503))
+                    return
+                }
+                mode = .closing
+                submitter(pin, clientName) { [weak self] result in
+                    guard let self else { return }
+                    self.queue.async {
+                        switch result {
+                        case .success:
+                            self.sendHTTPAndClose(HTTPResponseBuilder.json(SunshinePairResponse(ok: true), statusCode: 200))
+                        case .failure(let err):
+                            let status = err.error.code == .protoBadRequest ? 400 : 502
+                            self.sendHTTPAndClose(HTTPResponseBuilder.error(err, statusCode: status))
+                        }
+                    }
+                }
             }
 
         case ("POST", "/api/v1/blobs"):

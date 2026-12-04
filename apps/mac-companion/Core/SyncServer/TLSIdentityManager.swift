@@ -100,7 +100,9 @@ public final class TLSIdentityManager: @unchecked Sendable {
         tcpOptions.enableKeepalive = true
         tcpOptions.noDelay = true
 
-        return NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        params.allowLocalEndpointReuse = true
+        return params
     }
 
     public static func sha256Hex(of data: Data) -> String {

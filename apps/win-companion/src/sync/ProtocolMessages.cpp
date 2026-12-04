@@ -417,6 +417,19 @@ Json ToJson(const ServerStatusResponse& value) {
     return result;
 }
 
+Json ToJson(const SunshinePairRequest& value) {
+    Json result = {{"pin", value.pin}, {"client_name", value.client_name}};
+    (void)SunshinePairRequestFromJson(result);
+    return result;
+}
+
+Json ToJson(const SunshinePairResponse& value) {
+    if (!value.ok) BadMessage("invalid sunshine pair response");
+    Json result = {{"ok", true}};
+    (void)SunshinePairResponseFromJson(result);
+    return result;
+}
+
 Json ToJson(const ClipboardSync& value) {
     Json result = {{"type", "clipboard_sync"}, {"id", value.id}, {"mime", value.mime},
                    {"sha256", value.sha256}, {"timestamp", value.timestamp}};
@@ -512,6 +525,21 @@ PairResponse PairResponseFromJson(const Json& value) {
     return result;
 }
 
+SunshinePairRequest SunshinePairRequestFromJson(const Json& value) {
+    KeysExactly(value, {"pin", "client_name"});
+    SunshinePairRequest result{String(value, "pin", 4, 4), String(value, "client_name", 1, 128)};
+    if (!std::all_of(result.pin.begin(), result.pin.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        BadMessage("invalid sunshine pairing PIN");
+    }
+    return result;
+}
+
+SunshinePairResponse SunshinePairResponseFromJson(const Json& value) {
+    KeysExactly(value, {"ok"});
+    if (!Boolean(value, "ok")) BadMessage("invalid sunshine pair response");
+    return SunshinePairResponse{true};
+}
+
 ServerStatusResponse ServerStatusResponseFromJson(const Json& value) {
     KeysExactly(value, {"ok", "server_id", "server_name", "server_version", "protocol_version",
                         "license_tier", "virtual_display_active", "capabilities"},
@@ -533,6 +561,21 @@ ServerStatusResponse ServerStatusResponseFromJson(const Json& value) {
         result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
     }
     return result;
+}
+
+SunshinePairRequest SunshinePairRequestFromJson(const Json& value) {
+    KeysExactly(value, {"pin", "client_name"});
+    SunshinePairRequest result{String(value, "pin", 4, 4), String(value, "client_name", 1, 128)};
+    if (!std::all_of(result.pin.begin(), result.pin.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        BadMessage("invalid sunshine pairing PIN");
+    }
+    return result;
+}
+
+SunshinePairResponse SunshinePairResponseFromJson(const Json& value) {
+    KeysExactly(value, {"ok"});
+    if (!Boolean(value, "ok")) BadMessage("invalid sunshine pair response");
+    return SunshinePairResponse{true};
 }
 
 ClipboardSync ClipboardSyncFromJson(const Json& value) {

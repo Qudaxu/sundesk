@@ -14,6 +14,8 @@
 #include <boost/beast/websocket/ssl.hpp>
 
 #include "logging/AsyncLogger.hpp"
+#include "setup/EndpointSelector.hpp"
+#include "setup/LanDiscovery.hpp"
 #include "sync/FileDownloadReceiver.hpp"
 #include "sync/ReconnectBackoff.hpp"
 #include "sync/Sha256.hpp"
@@ -76,14 +78,21 @@ std::string LicenseStatusString(sundeck::license::LicenseValidationStatus status
 class SyncClientService::WebSocketSession : public std::enable_shared_from_this<WebSocketSession> {
 public:
     struct Callbacks {
+        Event onEvent;
+        RemoteText onRemoteText;
+        RemoteImage onRemoteImage;
+    };
+
+    struct SessionCallbacks {
         std::function<void(const std::string& state, const std::string& code)> state;
         std::function<void(const nlohmann::json& message)> message;
         std::function<void(int rttMs)> rtt;
         std::function<void()> revoked;
+        std::function<void(const std::string& host, const std::string& route)> routeSelected;
     };
 
-    WebSocketSession(asio::io_context& io, SyncCredentials credentials, Callbacks callbacks)
-        : io_(io), resolver_(io), retryTimer_(io), heartbeatTimer_(io),
+    WebSocketSession(asio::io_context& io, SyncCredentials credentials, SessionCallbacks callbacks)
+        : io_(io), resolver_(io), connectTimer_(io), retryTimer_(io), heartbeatTimer_(io),
           credentials_(std::move(credentials)), callbacks_(std::move(callbacks)) {}
 
     void Start() {
@@ -91,10 +100,18 @@ public:
         asio::post(io_, [self] { self->Connect(); });
     }
 
+    void UpdateNetworkProfile(const NetworkProfile& profile) {
+        auto self = shared_from_this();
+        asio::post(io_, [self, profile] {
+            self->credentials_.network_profile = profile;
+        });
+    }
+
     void Stop() {
         auto self = shared_from_this();
         asio::post(io_, [self] {
             self->stopped_ = true;
+            self->connectTimer_.cancel();
             self->retryTimer_.cancel();
             self->heartbeatTimer_.cancel();
             self->resolver_.cancel();
@@ -119,54 +136,96 @@ private:
     void Connect() {
         if (stopped_ || authFailed_) return;
         State("connecting");
+        candidates_ = sundeck::setup::OrderEndpointCandidates(credentials_);
+        if (candidates_.empty()) {
+            candidates_.push_back({credentials_.host, "remote"});
+        }
+        candidateIndex_ = 0;
+        ConnectCurrentCandidate();
+    }
+
+    void ConnectCurrentCandidate() {
+        if (stopped_ || authFailed_) return;
+        if (candidateIndex_ >= candidates_.size()) {
+            Retry();
+            return;
+        }
         CloseTransport();
         ws_.reset();
+        const auto& current = candidates_[candidateIndex_];
+        credentials_.host = current.host;
         tls_ = std::make_unique<TlsContext>(CertPinning::Pinned(credentials_.cert_sha256));
+
+        const auto attemptId = ++attemptSerial_;
+        const auto timeoutMs = (current.route == "lan" && candidates_.size() > 1) ? 800 : 5000;
+        connectTimer_.expires_after(std::chrono::milliseconds(timeoutMs));
+        connectTimer_.async_wait([self = shared_from_this(), attemptId](const boost::system::error_code& ec) {
+            if (ec || self->stopped_ || self->connected_ || self->attemptSerial_ != attemptId) return;
+            self->resolver_.cancel();
+            self->CloseTransport();
+            ++self->candidateIndex_;
+            self->ConnectCurrentCandidate();
+        });
+
         resolver_.async_resolve(
-            credentials_.host, credentials_.Target().PortString(),
-            [self = shared_from_this()](const boost::system::error_code& error,
-                                        const tcp::resolver::results_type& endpoints) {
-                self->OnResolved(error, endpoints);
+            current.host, credentials_.Target().PortString(),
+            [self = shared_from_this(), attemptId](const boost::system::error_code& error,
+                                                   const tcp::resolver::results_type& endpoints) {
+                if (self->attemptSerial_ != attemptId) return;
+                self->OnResolved(error, endpoints, attemptId);
             });
     }
 
-    void OnResolved(const boost::system::error_code& error,
-                    const tcp::resolver::results_type& endpoints) {
-        if (stopped_) return;
-        if (error) {
+    void AdvanceOrRetry() {
+        connectTimer_.cancel();
+        if (candidateIndex_ + 1 < candidates_.size()) {
+            ++candidateIndex_;
+            ConnectCurrentCandidate();
+        } else {
             Retry();
+        }
+    }
+
+    void OnResolved(const boost::system::error_code& error,
+                    const tcp::resolver::results_type& endpoints,
+                    std::uint64_t attemptId) {
+        if (stopped_ || attemptSerial_ != attemptId) return;
+        if (error) {
+            AdvanceOrRetry();
             return;
         }
         try {
             ws_ = std::make_unique<websocket::stream<sslStream>>(io_, tls_->nativeContext());
             tls_->Configure(ws_->next_layer(), credentials_.host);
             asio::async_connect(ws_->next_layer().next_layer(), endpoints,
-                [self = shared_from_this()](const boost::system::error_code& connectError,
-                                            const tcp::endpoint&) {
-                    self->OnConnected(connectError);
+                [self = shared_from_this(), attemptId](const boost::system::error_code& connectError,
+                                                       const tcp::endpoint&) {
+                    if (self->attemptSerial_ != attemptId) return;
+                    self->OnConnected(connectError, attemptId);
                 });
         } catch (const std::exception&) {
-            Retry();
+            AdvanceOrRetry();
         }
     }
 
-    void OnConnected(const boost::system::error_code& error) {
-        if (stopped_) return;
+    void OnConnected(const boost::system::error_code& error, std::uint64_t attemptId) {
+        if (stopped_ || attemptSerial_ != attemptId) return;
         if (error) {
-            Retry();
+            AdvanceOrRetry();
             return;
         }
         ws_->next_layer().async_handshake(asio::ssl::stream_base::client,
-            [self = shared_from_this()](const boost::system::error_code& tlsError) {
-                self->OnTlsHandshake(tlsError);
+            [self = shared_from_this(), attemptId](const boost::system::error_code& tlsError) {
+                if (self->attemptSerial_ != attemptId) return;
+                self->OnTlsHandshake(tlsError, attemptId);
             });
     }
 
-    void OnTlsHandshake(const boost::system::error_code& error) {
-        if (stopped_) return;
+    void OnTlsHandshake(const boost::system::error_code& error, std::uint64_t attemptId) {
+        if (stopped_ || attemptSerial_ != attemptId) return;
         if (error) {
             if (tls_->fingerprintMismatch()) State("error", std::string(kFingerprintMismatchError));
-            Retry();
+            AdvanceOrRetry();
             return;
         }
         ws_->read_message_max(2 * 1024 * 1024);
@@ -191,12 +250,14 @@ private:
                 request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
             }));
         ws_->async_handshake(handshakeResponse_, credentials_.Target().HostHeader(), "/api/v1/ws",
-            [self = shared_from_this()](const boost::system::error_code& wsError) {
+            [self = shared_from_this(), attemptId](const boost::system::error_code& wsError) {
+                if (self->attemptSerial_ != attemptId) return;
                 self->OnWsHandshake(wsError);
             });
     }
 
     void OnWsHandshake(const boost::system::error_code& error) {
+        connectTimer_.cancel();
         if (stopped_) return;
         if (error) {
             if (handshakeResponse_.result_int() == 401) {
@@ -204,12 +265,16 @@ private:
                 if (callbacks_.revoked) callbacks_.revoked();
                 return;
             }
-            Retry();
+            AdvanceOrRetry();
             return;
         }
         connected_ = true;
         backoff_.Reset();
         lastActivity_ = steadyClock::now();
+        if (callbacks_.routeSelected && candidateIndex_ < candidates_.size()) {
+            callbacks_.routeSelected(candidates_[candidateIndex_].host,
+                                     candidates_[candidateIndex_].route);
+        }
         State("connected");
         SendPingNow();
         Read();
@@ -294,6 +359,7 @@ private:
         if (stopped_ || authFailed_) return;
         connected_ = false;
         writing_ = false;
+        connectTimer_.cancel();
         heartbeatTimer_.cancel();
         CloseTransport();
         State("reconnecting");
@@ -314,10 +380,14 @@ private:
 
     asio::io_context& io_;
     tcp::resolver resolver_;
+    asio::steady_timer connectTimer_;
     asio::steady_timer retryTimer_;
     asio::steady_timer heartbeatTimer_;
     SyncCredentials credentials_;
-    Callbacks callbacks_;
+    SessionCallbacks callbacks_;
+    std::vector<sundeck::setup::EndpointCandidate> candidates_;
+    std::size_t candidateIndex_ = 0;
+    std::uint64_t attemptSerial_ = 0;
     std::unique_ptr<TlsContext> tls_;
     std::unique_ptr<websocket::stream<sslStream>> ws_;
     http::response<http::string_body> handshakeResponse_;
@@ -376,10 +446,18 @@ void SyncClientService::Start() {
     try {
         credentials_ = store_.Load();
         if (credentials_) {
-            Emit("credentials", {{"paired", true}, {"server_name", credentials_->server_name},
-                                 {"host", credentials_->host}, {"port", credentials_->port},
-                                 {"cert_sha256", credentials_->cert_sha256},
-                                 {"client_id", credentials_->client_id}});
+            nlohmann::json credEvent = {
+                {"paired", true},
+                {"server_name", credentials_->server_name},
+                {"host", credentials_->host},
+                {"port", credentials_->port},
+                {"cert_sha256", credentials_->cert_sha256},
+                {"client_id", credentials_->client_id}
+            };
+            if (credentials_->network_profile) {
+                credEvent["network_profile"] = ToJson(*credentials_->network_profile);
+            }
+            Emit("credentials", std::move(credEvent));
         }
     } catch (const std::exception& error) {
         ReportException(error);
@@ -461,7 +539,8 @@ void SyncClientService::DoPair(PairingTarget target, std::string pin,
         SyncHttpClient client;
         const auto response = client.Pair(target, pin, request, tls);
         SyncCredentials credentials{response.token, response.server_id, response.server_name,
-                                    target.host, target.port, response.cert_sha256, request.client_id};
+                                    target.host, target.port, response.cert_sha256, request.client_id,
+                                    response.network_profile};
         store_.Save(credentials);
         SetCredentials(std::move(credentials));
         if (response.license_key.has_value() && !response.license_key->empty()) {
@@ -500,15 +579,94 @@ std::optional<SyncCredentials> SyncClientService::Credentials() {
     return credentials_;
 }
 
+std::optional<SyncCredentials> SyncClientService::CurrentCredentialsCopy() {
+    return Credentials();
+}
+
+std::optional<sundeck::setup::EndpointCandidate> SyncClientService::ResolveActiveStreamEndpoint() {
+    auto creds = Credentials();
+    if (!creds) return std::nullopt;
+    const auto candidates = sundeck::setup::OrderEndpointCandidates(*creds);
+    for (const auto& cand : candidates) {
+        if (sundeck::setup::LanDiscovery::ProbeHostPort(cand.host, creds->port, 600)) {
+            return cand;
+        }
+    }
+    if (!candidates.empty()) return candidates.front();
+    return sundeck::setup::EndpointCandidate{
+        creds->host,
+        sundeck::setup::IsLanIPv4Address(creds->host) ? "lan" : "remote"
+    };
+}
+
+bool SyncClientService::SubmitSunshinePin(const std::string& pin, std::string& errorOut) {
+    auto creds = Credentials();
+    if (!creds) {
+        errorOut = "尚未配对 Mac。";
+        return false;
+    }
+    if (const auto endpoint = ResolveActiveStreamEndpoint()) {
+        creds->host = endpoint->host;
+    }
+    try {
+        SyncHttpClient client;
+        const auto res = client.SubmitSunshinePin(*creds, pin, MachineName());
+        return res.ok;
+    } catch (const std::exception& err) {
+        errorOut = err.what();
+        return false;
+    }
+}
+
 void SyncClientService::SetCredentials(SyncCredentials credentials) {
     {
         std::lock_guard lock(credentialsMutex_);
         credentials_ = std::move(credentials);
     }
     const auto current = Credentials();
-    Emit("credentials", {{"paired", true}, {"server_name", current->server_name},
-                         {"host", current->host}, {"port", current->port},
-                         {"cert_sha256", current->cert_sha256}, {"client_id", current->client_id}});
+    nlohmann::json payload = {
+        {"paired", true},
+        {"server_name", current->server_name},
+        {"host", current->host},
+        {"port", current->port},
+        {"cert_sha256", current->cert_sha256},
+        {"client_id", current->client_id}
+    };
+    if (current->network_profile) {
+        payload["network_profile"] = ToJson(*current->network_profile);
+    }
+    Emit("credentials", std::move(payload));
+}
+
+void SyncClientService::UpdateNetworkProfile(NetworkProfile profile) {
+    std::optional<SyncCredentials> updated;
+    {
+        std::lock_guard lock(credentialsMutex_);
+        if (!credentials_) return;
+        credentials_->network_profile = profile;
+        updated = credentials_;
+    }
+    if (updated) {
+        try {
+            store_.Save(*updated);
+        } catch (const std::exception& error) {
+            sundeck::log::Log()->warn("failed to persist network_profile: {}", error.what());
+        }
+        if (session_) {
+            session_->UpdateNetworkProfile(profile);
+        }
+        Emit("network_profile", {{"network_profile", ToJson(profile)}});
+    }
+}
+
+void SyncClientService::UpdateActiveRoute(const std::string& host, const std::string& route) {
+    {
+        std::lock_guard lock(credentialsMutex_);
+        if (credentials_) {
+            credentials_->host = host;
+        }
+    }
+    Emit("connection_route", {{"host", host}, {"route", route}});
 }
 
 void SyncClientService::RevokeLocally() {
@@ -528,7 +686,7 @@ void SyncClientService::RevokeLocally() {
 void SyncClientService::CreateSession() {
     auto credentials = Credentials();
     if (!credentials || stopped_ || session_) return;
-    WebSocketSession::Callbacks callbacks;
+    WebSocketSession::SessionCallbacks callbacks;
     callbacks.state = [this](const std::string& state, const std::string& code) {
         Emit("sync_state", {{"state", state}, {"code", code}});
         if (state == "connected") {
@@ -543,6 +701,9 @@ void SyncClientService::CreateSession() {
         ResetSession();
         RevokeLocally();
         EmitError("AUTH_TOKEN_REVOKED", "Mac revoked this device. Pair again to reconnect.");
+    };
+    callbacks.routeSelected = [this](const std::string& host, const std::string& route) {
+        UpdateActiveRoute(host, route);
     };
     session_ = std::make_shared<WebSocketSession>(io_, *credentials, std::move(callbacks));
     session_->Start();
@@ -1013,6 +1174,9 @@ void SyncClientService::RefreshServerStatus() {
             const auto status = client.Status(credentials);
             if (status.license_key.has_value() && !status.license_key->empty()) {
                 ApplyLicenseKey(*status.license_key, "mac_sync", true, false);
+            }
+            if (status.network_profile.has_value()) {
+                UpdateNetworkProfile(*status.network_profile);
             }
         } catch (const std::exception& error) {
             sundeck::log::Log()->warn("status license sync failed: {}", error.what());

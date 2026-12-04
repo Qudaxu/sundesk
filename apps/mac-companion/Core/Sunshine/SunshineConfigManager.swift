@@ -1,5 +1,51 @@
+import AppKit
 import Darwin
 import Foundation
+import Security
+
+public enum MacQualityPreset: String, Codable, CaseIterable, Sendable {
+    case office
+    case smooth
+
+    public var displayTitle: String {
+        switch self {
+        case .office: return "办公 / 写代码（文字超清晰）"
+        case .smooth: return "影音 / 省流量（更流畅）"
+        }
+    }
+}
+
+public enum SunDeckMacPreferences {
+    public static let remoteAccessIntentKey = "SunDeckRemoteAccessIntent"
+    public static let qualityPresetKey = "SunDeckQualityPreset"
+
+    public static func remoteAccessIntent(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: remoteAccessIntentKey)
+    }
+
+    public static func setRemoteAccessIntent(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: remoteAccessIntentKey)
+    }
+
+    public static func qualityPreset(defaults: UserDefaults = .standard) -> MacQualityPreset {
+        if let raw = defaults.string(forKey: qualityPresetKey),
+           let parsed = MacQualityPreset(rawValue: raw) {
+            return parsed
+        }
+        return .office
+    }
+
+    public static func setQualityPreset(_ preset: MacQualityPreset, defaults: UserDefaults = .standard) {
+        defaults.set(preset.rawValue, forKey: qualityPresetKey)
+    }
+}
+
+public enum SunshineCredentialInitResult: Equatable, Sendable {
+    case alreadyConfigured
+    case initialized(username: String)
+    case existingUserCredentialsRequired
+    case failed(String)
+}
 
 public struct SunshineConfigPresetItem: Equatable, Sendable {
     public let key: String
@@ -127,6 +173,10 @@ public final class SunshineConfigManager: @unchecked Sendable {
         Self.backupURL(for: configURL)
     }
 
+    public var stateFileURL: URL {
+        configURL.deletingLastPathComponent().appendingPathComponent("sunshine_state.json", isDirectory: false)
+    }
+
     public var targetGlobalPrepEntry: [String: String] {
         [
             "do": "\(cliExecutablePath) session start",
@@ -134,18 +184,36 @@ public final class SunshineConfigManager: @unchecked Sendable {
         ]
     }
 
+    /// Official Sunshine macOS office/smooth preset keys verified against LizardByte docs.
+    public func desiredSettings(preset: MacQualityPreset, existingPrepRaw: String?) -> [(key: String, value: String)] {
+        let mergedPrep = mergeGlobalPrepCmd(existingRaw: existingPrepRaw)
+        switch preset {
+        case .office:
+            return [
+                ("address_family", "both"),
+                ("encoder", "videotoolbox"),
+                ("vt_coder", "auto"),
+                ("vt_software", "auto"),
+                ("vt_realtime", "enabled"),
+                ("hevc_mode", "3"),
+                ("global_prep_cmd", mergedPrep.jsonString)
+            ]
+        case .smooth:
+            return [
+                ("address_family", "both"),
+                ("encoder", "videotoolbox"),
+                ("vt_coder", "auto"),
+                ("vt_software", "auto"),
+                ("vt_realtime", "enabled"),
+                ("hevc_mode", "3"),
+                ("global_prep_cmd", mergedPrep.jsonString)
+            ]
+        }
+    }
+
     /// Official Sunshine macOS office preset keys verified against LizardByte docs.
     public func desiredOfficeSettings(existingPrepRaw: String?) -> [(key: String, value: String)] {
-        let mergedPrep = mergeGlobalPrepCmd(existingRaw: existingPrepRaw)
-        return [
-            ("address_family", "both"),
-            ("encoder", "videotoolbox"),
-            ("vt_coder", "auto"),
-            ("vt_software", "auto"),
-            ("vt_realtime", "enabled"),
-            ("hevc_mode", "3"),
-            ("global_prep_cmd", mergedPrep.jsonString)
-        ]
+        desiredSettings(preset: .office, existingPrepRaw: existingPrepRaw)
     }
 
     public func auditCurrentConfig() -> SunshineConfigAudit {
@@ -187,9 +255,9 @@ public final class SunshineConfigManager: @unchecked Sendable {
     }
 
     /// Atomically backs up `sunshine.conf` to `sunshine.conf.bak`, then atomically writes the
-    /// office preset + idempotent `global_prep_cmd` preserving all comments and unrelated keys.
+    /// selected preset + idempotent `global_prep_cmd` preserving all comments and unrelated keys.
     @discardableResult
-    public func applyOfficePreset() throws -> SunshineConfigApplyResult {
+    public func applyPreset(_ preset: MacQualityPreset) throws -> SunshineConfigApplyResult {
         let fm = FileManager.default
         let dir = configURL.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
@@ -208,7 +276,7 @@ public final class SunshineConfigManager: @unchecked Sendable {
             originalContent = String(data: originalData, encoding: .utf8) ?? ""
         }
 
-        let (updatedContent, changedKeys) = renderUpdatedConfig(originalContent: originalContent)
+        let (updatedContent, changedKeys) = renderUpdatedConfig(originalContent: originalContent, preset: preset)
         if !originalExists || !changedKeys.isEmpty {
             if originalExists {
                 // Iron Law #2: always atomic-backup before modifying an existing sunshine.conf.
@@ -221,7 +289,8 @@ public final class SunshineConfigManager: @unchecked Sendable {
         }
 
         let excludedApps = inspectAppsExcludingGlobalPrep()
-        logger?.info("sunshine.office_preset_applied", "Applied Sunshine office preset atomically.", fields: [
+        logger?.info("sunshine.preset_applied", "Applied Sunshine preset atomically.", fields: [
+            "preset": .string(preset.rawValue),
             "config_path": .string(configURL.path),
             "backup_created": .bool(originalExists),
             "changed_key_count": .int(changedKeys.count)
@@ -234,6 +303,128 @@ public final class SunshineConfigManager: @unchecked Sendable {
             changedKeys: changedKeys,
             appsExcludingGlobalPrep: excludedApps
         )
+    }
+
+    @discardableResult
+    public func applyOfficePreset() throws -> SunshineConfigApplyResult {
+        try applyPreset(.office)
+    }
+
+    // MARK: - Silent Credential Initialization & Process Control
+
+    public static func hasExistingCredentialsInStateFile(at stateURL: URL) -> Bool {
+        guard let data = try? Data(contentsOf: stateURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let rootDict = root["root"] as? [String: Any],
+           let user = rootDict["username"] as? String,
+           !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let user = root["username"] as? String,
+           !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    public static func generateSecureRandomCredentials() -> SunshineCredentials {
+        let userSuffix = randomHexString(byteCount: 4)
+        let password = randomBase64URLString(byteCount: 18)
+        return SunshineCredentials(username: "sundeck_\(userSuffix)", password: password)
+    }
+
+    /// Initializes local Sunshine credentials via `sunshine --creds` ONLY when Sunshine has not
+    /// been configured yet. Never overwrites existing user-configured credentials.
+    public func initializeCredentialsIfNeeded(
+        sunshineBinaryPath: String?,
+        stateURL: URL? = nil,
+        credentialStore: SunshineCredentialStoring = KeychainSunshineCredentialStore(),
+        commandRunner: CommandRunning = DefaultCommandRunner()
+    ) async -> SunshineCredentialInitResult {
+        if credentialStore.loadCredentials() != nil {
+            return .alreadyConfigured
+        }
+
+        let resolvedStateURL = stateURL ?? stateFileURL
+        if Self.hasExistingCredentialsInStateFile(at: resolvedStateURL) {
+            logger?.info("sunshine.creds_existing_detected", "Detected pre-existing Sunshine user credentials; skipping auto-creds to avoid overwrite.")
+            return .existingUserCredentialsRequired
+        }
+
+        guard let binary = sunshineBinaryPath, !binary.isEmpty else {
+            return .failed("未找到 Sunshine 可执行文件路径，无法初始化本地凭据。")
+        }
+
+        let executable = binary.hasSuffix(".app")
+            ? URL(fileURLWithPath: binary).appendingPathComponent("Contents/MacOS/sunshine").path
+            : binary
+
+        let generated = Self.generateSecureRandomCredentials()
+        do {
+            let res = try await commandRunner.run(
+                executablePath: executable,
+                arguments: ["--creds", generated.username, generated.password],
+                timeout: 15
+            )
+            guard res.exitCode == 0 else {
+                logger?.warn("sunshine.creds_init_failed", "sunshine --creds exited non-zero.", fields: [
+                    "exit_code": .int(Int(res.exitCode))
+                ])
+                return .failed("初始化 Sunshine 凭据失败（退出码 \(res.exitCode)）。")
+            }
+            try credentialStore.saveCredentials(generated)
+            logger?.info("sunshine.creds_initialized", "Initialized local Sunshine credentials and stored in Keychain.")
+            return .initialized(username: generated.username)
+        } catch {
+            logger?.warn("sunshine.creds_init_error", "sunshine --creds failed: \(error.localizedDescription)")
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    public func launchSunshineIfNeeded(
+        diagnostics: SunshineInstallDiagnostics = SystemDiagnostics.detectSunshineInstallation(),
+        commandRunner: CommandRunning = DefaultCommandRunner(),
+        appOpener: @Sendable (URL) -> Bool = { url in
+            NSWorkspace.shared.open(url)
+        }
+    ) async -> Bool {
+        if diagnostics.isRunning {
+            return true
+        }
+        if FileManager.default.fileExists(atPath: "/Applications/Sunshine.app") {
+            return appOpener(URL(fileURLWithPath: "/Applications/Sunshine.app"))
+        }
+        if diagnostics.launchAgentPlistExists {
+            let brewPath = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].first {
+                FileManager.default.isExecutableFile(atPath: $0)
+            }
+            if let brewPath,
+               let res = try? await commandRunner.run(executablePath: brewPath, arguments: ["services", "start", "sunshine"], timeout: 15),
+               res.exitCode == 0 {
+                return true
+            }
+        }
+        if let bin = diagnostics.binaryPath, FileManager.default.isExecutableFile(atPath: bin) {
+            return appOpener(URL(fileURLWithPath: bin))
+        }
+        return false
+    }
+
+    private static func randomHexString(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func randomBase64URLString(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     public func restoreFromBackup() throws {
@@ -293,9 +484,12 @@ public final class SunshineConfigManager: @unchecked Sendable {
         return result
     }
 
-    private func renderUpdatedConfig(originalContent: String) -> (content: String, changedKeys: [String]) {
+    private func renderUpdatedConfig(
+        originalContent: String,
+        preset: MacQualityPreset = .office
+    ) -> (content: String, changedKeys: [String]) {
         let existingMap = parseKeyValues(from: originalContent)
-        let desired = desiredOfficeSettings(existingPrepRaw: existingMap["global_prep_cmd"])
+        let desired = desiredSettings(preset: preset, existingPrepRaw: existingMap["global_prep_cmd"])
         let desiredDict = Dictionary(uniqueKeysWithValues: desired.map { ($0.key, $0.value) })
 
         let lineEnding = originalContent.contains("\r\n") ? "\r\n" : "\n"

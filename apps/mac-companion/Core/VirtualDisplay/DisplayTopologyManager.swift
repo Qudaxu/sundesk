@@ -435,8 +435,24 @@ public final class DisplayTopologyManager: Sendable {
         return cfArray as? [CGDisplayMode] ?? []
     }
 
-    private func hasExactMatchingMode(in modes: [CGDisplayMode], plan: VirtualDisplayPlan) -> Bool {
-        modes.contains { mode in
+    public struct ModeDescriptor: Equatable, Sendable {
+        public let width: Int
+        public let height: Int
+        public let pixelWidth: Int
+        public let pixelHeight: Int
+        public let refreshRate: Double
+
+        public init(width: Int, height: Int, pixelWidth: Int, pixelHeight: Int, refreshRate: Double) {
+            self.width = width
+            self.height = height
+            self.pixelWidth = pixelWidth
+            self.pixelHeight = pixelHeight
+            self.refreshRate = refreshRate
+        }
+    }
+
+    public static func hasExactMatchingMode(descriptors: [ModeDescriptor], plan: VirtualDisplayPlan) -> Bool {
+        let matchingResolution = descriptors.filter { mode in
             guard mode.width == plan.targetLogicalWidth && mode.height == plan.targetLogicalHeight else {
                 return false
             }
@@ -445,19 +461,29 @@ public final class DisplayTopologyManager: Sendable {
             }
             return true
         }
+        guard !matchingResolution.isEmpty else { return false }
+
+        let targetRate = Double(plan.refreshRate)
+        if targetRate > 0, matchingResolution.contains(where: { $0.refreshRate > 0.5 }) {
+            return matchingResolution.contains { abs($0.refreshRate - targetRate) <= 1.5 }
+        }
+        return true
     }
 
-    private func selectBestMode(from modes: [CGDisplayMode], plan: VirtualDisplayPlan) -> CGDisplayMode? {
-        let exactLogical = modes.filter {
-            $0.width == plan.targetLogicalWidth && $0.height == plan.targetLogicalHeight
+    public static func selectBestModeIndex(descriptors: [ModeDescriptor], plan: VirtualDisplayPlan) -> Int? {
+        let exactLogicalIndices = descriptors.indices.filter { idx in
+            let mode = descriptors[idx]
+            return mode.width == plan.targetLogicalWidth && mode.height == plan.targetLogicalHeight
         }
-        let candidates = exactLogical.isEmpty ? modes : exactLogical
-        guard !candidates.isEmpty else {
+        let candidateIndices = exactLogicalIndices.isEmpty ? Array(descriptors.indices) : exactLogicalIndices
+        guard !candidateIndices.isEmpty else {
             return nil
         }
 
         let targetRate = Double(plan.refreshRate)
-        return candidates.sorted { lhs, rhs in
+        return candidateIndices.sorted { lhsIdx, rhsIdx in
+            let lhs = descriptors[lhsIdx]
+            let rhs = descriptors[rhsIdx]
             let lhsIsHiDPI = lhs.pixelWidth > lhs.width
             let rhsIsHiDPI = rhs.pixelWidth > rhs.width
 
@@ -473,6 +499,35 @@ public final class DisplayTopologyManager: Sendable {
 
             return lhs.pixelWidth > rhs.pixelWidth
         }.first
+    }
+
+    private func hasExactMatchingMode(in modes: [CGDisplayMode], plan: VirtualDisplayPlan) -> Bool {
+        let descriptors = modes.map {
+            ModeDescriptor(
+                width: $0.width,
+                height: $0.height,
+                pixelWidth: $0.pixelWidth,
+                pixelHeight: $0.pixelHeight,
+                refreshRate: $0.refreshRate
+            )
+        }
+        return Self.hasExactMatchingMode(descriptors: descriptors, plan: plan)
+    }
+
+    private func selectBestMode(from modes: [CGDisplayMode], plan: VirtualDisplayPlan) -> CGDisplayMode? {
+        let descriptors = modes.map {
+            ModeDescriptor(
+                width: $0.width,
+                height: $0.height,
+                pixelWidth: $0.pixelWidth,
+                pixelHeight: $0.pixelHeight,
+                refreshRate: $0.refreshRate
+            )
+        }
+        guard let idx = Self.selectBestModeIndex(descriptors: descriptors, plan: plan) else {
+            return nil
+        }
+        return modes[idx]
     }
 
     private func uuidString(for displayID: CGDirectDisplayID) -> String? {

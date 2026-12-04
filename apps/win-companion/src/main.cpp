@@ -2,12 +2,16 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -17,6 +21,13 @@
 #include "hook/MoonlightDetector.hpp"
 #include "hook/MoonlightWindowController.hpp"
 #include "logging/AsyncLogger.hpp"
+#include "setup/DependencyInstaller.hpp"
+#include "setup/EndpointSelector.hpp"
+#include "setup/GpuCapabilityDetector.hpp"
+#include "setup/LanDiscovery.hpp"
+#include "setup/MoonlightConfigurator.hpp"
+#include "setup/MoonlightPresetLogic.hpp"
+#include "setup/TailscaleStatusParser.hpp"
 #include "sync/FileDownloadReceiver.hpp"
 #include "sync/SyncClientService.hpp"
 #include "sync/SyncError.hpp"
@@ -31,6 +42,7 @@ namespace {
 constexpr wchar_t kHiddenWindowClass[] = L"SunDeckMainWindow";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\SunDeckWinCompanion.SingleInstance";
 constexpr UINT kFocusTimer = 1;
+constexpr UINT kDiscoveryTimer = 2;
 
 struct HotkeySettings {
     bool enabled = false;
@@ -83,6 +95,33 @@ struct AppContext {
     std::string inboxPath;
     std::string lastError;
     std::string lastErrorCode;
+    bool onboardingCompleted = false;
+    std::string qualityPreset = "office";
+    std::string refreshPolicy = "auto_high";
+    bool vsyncOverride = false;
+    bool framePacingOverride = false;
+    std::string connectionRoute = "unknown";
+    nlohmann::json networkProfile = nullptr;
+    sundeck::setup::MonitorMetrics monitorMetrics{};
+    sundeck::setup::GpuDecodeCapability gpuCapability{};
+    bool moonlightBackupExists = false;
+    bool moonlightPresetApplied = false;
+    bool moonlightPresetDegraded420 = false;
+    bool reconnectPending = false;
+    std::string moonlightInstallStatus = "idle";
+    std::string moonlightInstallMessage;
+    std::string tailscaleInstallStatus = "idle";
+    std::string tailscaleThreeState = "not_installed";
+    std::string tailscaleMatchedHost;
+    std::string tailscaleMatchedName;
+    std::string tailscaleInstallMessage;
+    bool streamLaunching = false;
+    std::string streamStatusMessage;
+    std::vector<sundeck::setup::DiscoveredMacHost> discoveredLanMacs;
+    sundeck::setup::LanDiscovery lanDiscovery;
+    std::atomic<bool> shuttingDown = false;
+    std::mutex workersMutex;
+    std::vector<std::thread> setupWorkers;
     nlohmann::json lastClipboard = nullptr;
     nlohmann::json uploads = nlohmann::json::array();
     nlohmann::json downloads = nlohmann::json::array();
@@ -209,7 +248,44 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"license_feedback", licenseFeedback},
             {"hotkey", {{"enabled", hotkey.enabled}, {"ctrl", hotkey.ctrl}, {"alt", hotkey.alt},
                          {"shift", hotkey.shift}, {"win", hotkey.win},
-                         {"key", KeyName(hotkey.virtualKey)}, {"label", HotkeyLabel(hotkey)}}}};
+                         {"key", KeyName(hotkey.virtualKey)}, {"label", HotkeyLabel(hotkey)}}},
+            {"onboarding_completed", onboardingCompleted},
+            {"quality_preset", qualityPreset},
+            {"refresh_policy", refreshPolicy},
+            {"vsync_override", vsyncOverride},
+            {"frame_pacing_override", framePacingOverride},
+            {"connection_route", connectionRoute},
+            {"network_profile", networkProfile},
+            {"monitor_refresh_hz", monitorMetrics.refresh_hz},
+            {"gpu_capability", {{"hevc_hw_decode", gpuCapability.hevc_hw_decode},
+                                 {"hevc_444_hw_decode", gpuCapability.hevc_444_hw_decode},
+                                 {"adapter_name", gpuCapability.adapter_name},
+                                 {"detail", gpuCapability.detail}}},
+            {"setup_status", {
+                {"moonlight_backup_exists", moonlightBackupExists},
+                {"moonlight_preset_applied", moonlightPresetApplied},
+                {"yuv444_degraded_to_420", moonlightPresetDegraded420},
+                {"reconnect_pending", reconnectPending},
+                {"moonlight_install_status", moonlightInstallStatus},
+                {"moonlight_install_message", moonlightInstallMessage},
+                {"tailscale_install_status", tailscaleInstallStatus},
+                {"tailscale_three_state", tailscaleThreeState},
+                {"tailscale_matched_host", tailscaleMatchedHost},
+                {"tailscale_matched_name", tailscaleMatchedName},
+                {"tailscale_install_message", tailscaleInstallMessage},
+                {"stream_launching", streamLaunching},
+                {"stream_status_message", streamStatusMessage},
+                {"discovered_lan_macs", [&] {
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& mac : discoveredLanMacs) {
+                        arr.push_back({{"server_name", mac.server_name},
+                                       {"host", mac.host},
+                                       {"port", mac.port},
+                                       {"fp_prefix", mac.fp_prefix}});
+                    }
+                    return arr;
+                }()}
+            }}};
 }
 
 void SaveSettings(const AppContext& ctx) {
@@ -218,6 +294,11 @@ void SaveSettings(const AppContext& ctx) {
                                   {"dock_top_offset", ctx.dockTopOffset},
                                   {"moonlight_path", PathToUtf8(ctx.moonlightPath)},
                                   {"moonlight_optimized", ctx.moonlightOptimized},
+                                  {"onboarding_completed", ctx.onboardingCompleted},
+                                  {"quality_preset", ctx.qualityPreset},
+                                  {"refresh_policy", ctx.refreshPolicy},
+                                  {"vsync_override", ctx.vsyncOverride},
+                                  {"frame_pacing_override", ctx.framePacingOverride},
                                   {"hotkey", {{"enabled", ctx.hotkey.enabled}, {"ctrl", ctx.hotkey.ctrl},
                                                {"alt", ctx.hotkey.alt}, {"shift", ctx.hotkey.shift},
                                                {"win", ctx.hotkey.win}, {"virtual_key", ctx.hotkey.virtualKey}}}};
@@ -243,6 +324,13 @@ void LoadSettings(AppContext& ctx) {
         ctx.dockTopOffset = std::max(sundeck::win::kDockDefaultTopOffset,
                                      value.value("dock_top_offset", sundeck::win::kDockDefaultTopOffset));
         ctx.moonlightOptimized = value.value("moonlight_optimized", false);
+        ctx.onboardingCompleted = value.value("onboarding_completed", false);
+        ctx.qualityPreset = value.value("quality_preset", std::string("office"));
+        if (ctx.qualityPreset != "office" && ctx.qualityPreset != "smooth") ctx.qualityPreset = "office";
+        ctx.refreshPolicy = value.value("refresh_policy", std::string("auto_high"));
+        if (ctx.refreshPolicy != "auto_high" && ctx.refreshPolicy != "lock_60") ctx.refreshPolicy = "auto_high";
+        ctx.vsyncOverride = value.value("vsync_override", false);
+        ctx.framePacingOverride = value.value("frame_pacing_override", false);
         if (value.contains("moonlight_path") && value.at("moonlight_path").is_string()) {
             ctx.moonlightPath = Utf8ToWide(value.at("moonlight_path").get<std::string>());
         }
@@ -375,6 +463,243 @@ bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
 
 void OpenSettingsNow(AppContext& ctx);
 
+void PostMainTask(AppContext& ctx, std::function<void()> task) {
+    if (ctx.shuttingDown.load() || !::IsWindow(ctx.window)) return;
+    auto* heapTask = new std::function<void()>(std::move(task));
+    if (!::PostMessageW(ctx.window, sundeck::win::WM_SUNDECK_ASYNC_TASK, 0,
+                        reinterpret_cast<LPARAM>(heapTask))) {
+        delete heapTask;
+    }
+}
+
+void SpawnSetupWorker(AppContext& ctx, std::function<void()> work) {
+    if (ctx.shuttingDown.load()) return;
+    std::lock_guard lock(ctx.workersMutex);
+    ctx.setupWorkers.emplace_back(std::move(work));
+}
+
+sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx) {
+    return sundeck::setup::StreamPresetOptions{
+        sundeck::setup::QualityPresetFromString(ctx.qualityPreset),
+        sundeck::setup::RefreshPolicyFromString(ctx.refreshPolicy),
+        ctx.vsyncOverride,
+        ctx.framePacingOverride,
+        false
+    };
+}
+
+bool ApplyMoonlightPresetSync(AppContext& ctx, bool markPendingReconnect) {
+    try {
+        auto cfg = sundeck::setup::MoonlightConfigurator::Default();
+        const bool isLan = (ctx.connectionRoute == "lan") ||
+                           (ctx.connectionRoute == "unknown" &&
+                            (ctx.host.empty() || sundeck::setup::IsLanIPv4Address(ctx.host)));
+        const auto res = cfg.ApplyPreset(ctx.monitorMetrics, CurrentPresetOptions(ctx),
+                                         ctx.gpuCapability, isLan);
+        ctx.moonlightBackupExists = cfg.HasBackup();
+        ctx.moonlightPresetApplied = true;
+        ctx.moonlightPresetDegraded420 = res.settings.yuv444_degraded_to_420;
+        ctx.moonlightOptimized = true;
+        if (markPendingReconnect && ctx.moonlightRunning) {
+            ctx.reconnectPending = true;
+        }
+        SaveSettings(ctx);
+        RefreshUi(ctx);
+        return true;
+    } catch (const std::exception& err) {
+        ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
+        ctx.lastError = std::string("写入 Moonlight 最佳配置失败：") + err.what();
+        RefreshUi(ctx);
+        return false;
+    }
+}
+
+void RunMoonlightInstallAndOptimize(AppContext& ctx) {
+    if (ctx.moonlightInstallStatus == "installing") return;
+    ctx.moonlightInstallStatus = "installing";
+    ctx.moonlightInstallMessage = "正在检测并优化官方 Moonlight 客户端…";
+    RefreshUi(ctx);
+
+    SpawnSetupWorker(ctx, [&ctx] {
+        const auto outcome = sundeck::setup::DependencyInstaller::InstallMoonlight();
+        const auto detected = sundeck::win::DetectMoonlightExecutable();
+        const auto monitor = sundeck::setup::MoonlightConfigurator::ReadPrimaryMonitorMetrics();
+        const auto gpu = sundeck::setup::DetectGpuDecodeCapability();
+
+        PostMainTask(ctx, [&ctx, outcome, detected, monitor, gpu] {
+            ctx.monitorMetrics = monitor;
+            ctx.gpuCapability = gpu;
+            if (detected) {
+                ctx.moonlightPath = *detected;
+                ctx.moonlightInstallStatus = "ready";
+                ctx.moonlightInstallMessage = "Moonlight 已就绪并完成低延迟优化";
+                (void)ApplyMoonlightPresetSync(ctx, false);
+            } else if (outcome.kind == sundeck::setup::InstallOutcomeKind::InstallerLaunched ||
+                       outcome.kind == sundeck::setup::InstallOutcomeKind::FallbackBrowser) {
+                ctx.moonlightInstallStatus = "waiting_browser";
+                ctx.moonlightInstallMessage = outcome.detail;
+            } else {
+                ctx.moonlightInstallStatus = "error";
+                ctx.moonlightInstallMessage = outcome.detail;
+            }
+            RefreshUi(ctx);
+        });
+    });
+}
+
+void ScanMacsAndTailscale(AppContext& ctx) {
+    ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
+    RefreshUi(ctx);
+    SpawnSetupWorker(ctx, [&ctx] {
+        const auto snap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
+        std::optional<std::string> reachableIp;
+        std::optional<std::string> reachableName;
+        if (snap.logged_in) {
+            for (const auto& peer : snap.mac_peers) {
+                for (const auto& ip : peer.tailscale_ips) {
+                    if (sundeck::setup::LanDiscovery::ProbeHostPort(ip, 48100, 700)) {
+                        reachableIp = ip;
+                        reachableName = peer.host_name.empty() ? peer.dns_name : peer.host_name;
+                        break;
+                    }
+                }
+                if (reachableIp) break;
+            }
+        }
+        const auto eval = sundeck::setup::EvaluateTailscaleThreeState(snap, reachableIp, reachableName);
+        PostMainTask(ctx, [&ctx, snap, eval] {
+            ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
+            switch (eval.state) {
+                case sundeck::setup::TailscaleThreeState::NotInstalled:
+                    ctx.tailscaleThreeState = "not_installed";
+                    break;
+                case sundeck::setup::TailscaleThreeState::NeedsLogin:
+                    ctx.tailscaleThreeState = "needs_login";
+                    break;
+                case sundeck::setup::TailscaleThreeState::FoundMacSunDeckOnline:
+                    ctx.tailscaleThreeState = "found_online";
+                    break;
+                case sundeck::setup::TailscaleThreeState::MacFoundSunDeckOffline:
+                    ctx.tailscaleThreeState = "mac_offline";
+                    break;
+                case sundeck::setup::TailscaleThreeState::NoMacInTailnet:
+                    ctx.tailscaleThreeState = "no_mac";
+                    break;
+            }
+            ctx.tailscaleMatchedHost = eval.matched_host.value_or("");
+            ctx.tailscaleMatchedName = eval.matched_name.value_or("");
+            if (snap.logged_in) {
+                ctx.tailscaleInstallStatus = "ready";
+            }
+            RefreshUi(ctx);
+        });
+    });
+}
+
+void RunTailscaleInstallOrLaunch(AppContext& ctx) {
+    ctx.tailscaleInstallStatus = "installing";
+    ctx.tailscaleInstallMessage = "正在准备外出跨网加密通道（Tailscale）…";
+    RefreshUi(ctx);
+    SpawnSetupWorker(ctx, [&ctx] {
+        const auto outcome = sundeck::setup::DependencyInstaller::InstallOrLaunchTailscale();
+        PostMainTask(ctx, [&ctx, outcome] {
+            ctx.tailscaleInstallStatus =
+                (outcome.kind == sundeck::setup::InstallOutcomeKind::AlreadyInstalled ||
+                 outcome.kind == sundeck::setup::InstallOutcomeKind::WingetInstalled)
+                    ? "ready"
+                    : "installing";
+            ctx.tailscaleInstallMessage = outcome.detail;
+            ScanMacsAndTailscale(ctx);
+        });
+    });
+}
+
+void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
+    if (ctx.streamLaunching) return;
+    if (ctx.moonlightPath.empty()) {
+        if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
+            ctx.moonlightPath = *detected;
+        }
+    }
+    if (ctx.moonlightPath.empty()) {
+        ctx.lastErrorCode = "PROTO_BAD_REQUEST";
+        ctx.lastError = "未检测到 Moonlight.exe，请先完成本机准备或手动指定路径。";
+        RefreshUi(ctx);
+        return;
+    }
+    if (!ctx.paired || !ctx.sync) {
+        ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
+        ctx.lastError = "请先配对你的 Mac 再连接远程画面。";
+        RefreshUi(ctx);
+        return;
+    }
+
+    ctx.streamLaunching = true;
+    ctx.streamStatusMessage = isReconnect ? "正在应用新画质并重连远程画面…" : "正在建立低延迟远程画面连接…";
+    ctx.lastError.clear();
+    ctx.lastErrorCode.clear();
+    RefreshUi(ctx);
+
+    const auto exePath = ctx.moonlightPath;
+    const auto opts = CurrentPresetOptions(ctx);
+    const auto monitor = ctx.monitorMetrics;
+    const auto gpu = ctx.gpuCapability;
+    const auto fallbackHost = ctx.host;
+    const auto fallbackRoute = ctx.connectionRoute;
+
+    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu, fallbackHost, fallbackRoute, isReconnect] {
+        auto endpoint = ctx.sync->ResolveActiveStreamEndpoint();
+        const std::string targetHost = endpoint ? endpoint->host : fallbackHost;
+        const std::string route = endpoint ? endpoint->route : fallbackRoute;
+        const bool isLan = (route == "lan") || sundeck::setup::IsLanIPv4Address(targetHost);
+
+        auto cfg = sundeck::setup::MoonlightConfigurator::Default();
+        const auto applyRes = cfg.ApplyPreset(monitor, opts, gpu, isLan);
+
+        const auto pairRes = sundeck::setup::MoonlightConfigurator::PairMoonlightWithSunshine(
+            exePath,
+            targetHost,
+            [&ctx](const std::string& pin, std::string& errOut) {
+                return ctx.sync->SubmitSunshinePin(pin, errOut);
+            });
+
+        std::string launchErr;
+        bool launched = false;
+        if (pairRes.ok) {
+            if (isReconnect) {
+                launched = sundeck::setup::MoonlightConfigurator::ReconnectMoonlight(
+                    exePath, targetHost, "Desktop", applyRes.settings,
+                    [] { (void)sundeck::win::DisconnectMoonlight(); },
+                    [] { return sundeck::win::FindMoonlightWindow().has_value(); },
+                    &launchErr);
+            } else {
+                launched = sundeck::setup::MoonlightConfigurator::LaunchMoonlightStream(
+                    exePath, targetHost, "Desktop", applyRes.settings, &launchErr);
+            }
+        } else {
+            launchErr = pairRes.message;
+        }
+
+        PostMainTask(ctx, [&ctx, launched, launchErr, route, applyRes] {
+            ctx.streamLaunching = false;
+            ctx.moonlightBackupExists = sundeck::setup::MoonlightConfigurator::Default().HasBackup();
+            ctx.moonlightPresetApplied = true;
+            ctx.moonlightPresetDegraded420 = applyRes.settings.yuv444_degraded_to_420;
+            ctx.moonlightOptimized = true;
+            if (!route.empty()) ctx.connectionRoute = route;
+            if (launched) {
+                ctx.reconnectPending = false;
+                ctx.streamStatusMessage = "已拉起无边框全屏远程桌面";
+            } else {
+                ctx.streamStatusMessage = launchErr;
+                ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
+                ctx.lastError = launchErr;
+            }
+            RefreshUi(ctx);
+        });
+    });
+}
+
 void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                      const std::vector<std::wstring>& files) {
     try {
@@ -464,6 +789,63 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             ctx.sync->ClearLocalLicense();
         } else if (type == "refresh_status") {
             ctx.sync->RefreshServerStatus();
+        } else if (type == "start_moonlight_install") {
+            RunMoonlightInstallAndOptimize(ctx);
+        } else if (type == "apply_moonlight_preset") {
+            (void)ApplyMoonlightPresetSync(ctx, false);
+        } else if (type == "restore_moonlight_backup") {
+            auto cfg = sundeck::setup::MoonlightConfigurator::Default();
+            if (cfg.RestoreBackup()) {
+                ctx.moonlightPresetApplied = false;
+                ctx.moonlightOptimized = false;
+                ctx.reconnectPending = false;
+                SaveSettings(ctx);
+                RefreshUi(ctx);
+            } else {
+                ctx.lastErrorCode = "PROTO_BAD_REQUEST";
+                ctx.lastError = "未找到 Moonlight 原配置备份文件。";
+                RefreshUi(ctx);
+            }
+        } else if (type == "scan_macs") {
+            ScanMacsAndTailscale(ctx);
+        } else if (type == "start_tailscale_install") {
+            RunTailscaleInstallOrLaunch(ctx);
+        } else if (type == "launch_remote_stream") {
+            LaunchOrReconnectRemoteStream(ctx, false);
+        } else if (type == "reconnect_remote_stream") {
+            LaunchOrReconnectRemoteStream(ctx, true);
+        } else if (type == "set_quality_preset") {
+            const auto preset = message.at("preset").get<std::string>();
+            if (preset == "office" || preset == "smooth") {
+                ctx.qualityPreset = preset;
+                if (message.contains("refresh_policy") && message.at("refresh_policy").is_string()) {
+                    const auto rp = message.at("refresh_policy").get<std::string>();
+                    if (rp == "auto_high" || rp == "lock_60") ctx.refreshPolicy = rp;
+                }
+                (void)ApplyMoonlightPresetSync(ctx, true);
+            }
+        } else if (type == "set_advanced_stream_options") {
+            ctx.vsyncOverride = message.value("vsync_override", ctx.vsyncOverride);
+            ctx.framePacingOverride = message.value("frame_pacing_override", ctx.framePacingOverride);
+            if (message.contains("refresh_policy") && message.at("refresh_policy").is_string()) {
+                const auto rp = message.at("refresh_policy").get<std::string>();
+                if (rp == "auto_high" || rp == "lock_60") ctx.refreshPolicy = rp;
+            }
+            (void)ApplyMoonlightPresetSync(ctx, true);
+        } else if (type == "complete_onboarding") {
+            ctx.onboardingCompleted = true;
+            SaveSettings(ctx);
+            RefreshUi(ctx);
+        } else if (type == "skip_onboarding_for_now") {
+            ctx.onboardingCompleted = true;
+            SaveSettings(ctx);
+            RefreshUi(ctx);
+        } else if (type == "reopen_onboarding") {
+            ctx.onboardingCompleted = false;
+            SaveSettings(ctx);
+            RefreshUi(ctx);
+        } else if (type == "open_external_url") {
+            sundeck::setup::DependencyInstaller::OpenExternalUrl(message.at("url").get<std::string>());
         }
     } catch (const std::exception& error) {
         ctx.lastErrorCode = "PROTO_BAD_REQUEST";
@@ -514,6 +896,10 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.port = event.value("port", static_cast<std::uint16_t>(48100));
             ctx.certSha256 = event.value("cert_sha256", "");
             ctx.clientId = event.value("client_id", "");
+            if (event.contains("network_profile")) {
+                ctx.networkProfile = event.at("network_profile");
+            }
+            ctx.connectionRoute = sundeck::setup::IsLanIPv4Address(ctx.host) ? "lan" : "remote";
             ctx.lastError.clear();
             ctx.lastErrorCode.clear();
         } else {
@@ -521,9 +907,16 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.host.clear();
             ctx.certSha256.clear();
             ctx.clientId.clear();
+            ctx.networkProfile = nullptr;
+            ctx.connectionRoute = "unknown";
             ctx.remoteState = nullptr;
             ctx.rttMs.reset();
         }
+    } else if (type == "network_profile") {
+        ctx.networkProfile = event.at("network_profile");
+    } else if (type == "connection_route") {
+        ctx.host = event.value("host", ctx.host);
+        ctx.connectionRoute = event.value("route", ctx.connectionRoute);
     } else if (type == "sync_state") {
         ctx.syncState = event.value("state", "disconnected");
         if (ctx.syncState != "connected") ctx.rttMs.reset();
@@ -697,6 +1090,11 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return 1;
             }
         }
+        case sundeck::win::WM_SUNDECK_ASYNC_TASK: {
+            std::unique_ptr<std::function<void()>> task(reinterpret_cast<std::function<void()>*>(lParam));
+            if (task && *task) (*task)();
+            return 0;
+        }
         case WM_CLIPBOARDUPDATE:
             ctx->clipboard.HandleClipboardUpdate();
             return 0;
@@ -732,6 +1130,25 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (changed) {
                     RefreshUi(*ctx);
                 }
+            } else if (wParam == kDiscoveryTimer) {
+                bool needRefresh = false;
+                if (ctx->moonlightPath.empty()) {
+                    if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
+                        ctx->moonlightPath = *detected;
+                        ctx->moonlightInstallStatus = "ready";
+                        ctx->moonlightInstallMessage = "已检测到官方 Moonlight";
+                        (void)ApplyMoonlightPresetSync(*ctx, false);
+                        needRefresh = true;
+                    }
+                }
+                const auto snapshot = ctx->lanDiscovery.Snapshot();
+                if (snapshot.size() != ctx->discoveredLanMacs.size()) {
+                    ctx->discoveredLanMacs = snapshot;
+                    needRefresh = true;
+                }
+                if (needRefresh) {
+                    RefreshUi(*ctx);
+                }
             }
             return 0;
         case WM_ENDSESSION:
@@ -765,8 +1182,11 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     if (!sundeck::log::Initialize((LocalAppDataSunDeck() / L"logs").wstring())) {
         sundeck::log::Log()->error("failed to open rotating log file");
     }
-    sundeck::log::Log()->info("SunDeck Win Companion starting (Phase 2)");
+    sundeck::log::Log()->info("SunDeck Win Companion starting (Phase 3)");
     LoadSettings(ctx);
+    ctx.monitorMetrics = sundeck::setup::MoonlightConfigurator::ReadPrimaryMonitorMetrics();
+    ctx.gpuCapability = sundeck::setup::DetectGpuDecodeCapability();
+    ctx.moonlightBackupExists = sundeck::setup::MoonlightConfigurator::Default().HasBackup();
     std::error_code moonlightPathError;
     if (!ctx.moonlightPath.empty() &&
         (!sundeck::win::IsMoonlightExecutablePath(ctx.moonlightPath) ||
@@ -776,6 +1196,14 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     if (ctx.moonlightPath.empty()) {
         if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
             ctx.moonlightPath = *detected;
+        }
+    }
+    if (!ctx.moonlightPath.empty()) {
+        ctx.moonlightInstallStatus = "ready";
+        if (!ctx.moonlightOptimized) {
+            (void)ApplyMoonlightPresetSync(ctx, false);
+        } else {
+            ctx.moonlightPresetApplied = true;
         }
     }
 
@@ -846,6 +1274,7 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
         sundeck::log::Log()->error("floating dock creation failed");
     }
     (void)ApplyHotkey(ctx, ctx.hotkey);
+    ctx.lanDiscovery.Start();
     ctx.sync->Start();
     if (const auto moonlightInfo = sundeck::win::FindMoonlightWindow()) {
         ctx.moonlightRunning = true;
@@ -855,7 +1284,10 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     SyncDockVisibility(ctx);
     ::SetTimer(ctx.window, kFocusTimer, 200, nullptr);
-    if (cmdLine != nullptr && ::wcsstr(cmdLine, L"--settings") != nullptr) OpenSettingsNow(ctx);
+    ::SetTimer(ctx.window, kDiscoveryTimer, 1500, nullptr);
+    if (!ctx.onboardingCompleted || (cmdLine != nullptr && ::wcsstr(cmdLine, L"--settings") != nullptr)) {
+        OpenSettingsNow(ctx);
+    }
 
     MSG msg;
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -863,8 +1295,18 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
         ::DispatchMessageW(&msg);
     }
 
+    ctx.shuttingDown = true;
+    ctx.lanDiscovery.Stop();
     ::KillTimer(ctx.window, kFocusTimer);
+    ::KillTimer(ctx.window, kDiscoveryTimer);
     ::UnregisterHotKey(ctx.window, sundeck::win::kFileHotkeyId);
+    {
+        std::lock_guard lock(ctx.workersMutex);
+        for (auto& worker : ctx.setupWorkers) {
+            if (worker.joinable()) worker.join();
+        }
+        ctx.setupWorkers.clear();
+    }
     ctx.dock.reset();
     ctx.settings.reset();
     ctx.sync.reset();

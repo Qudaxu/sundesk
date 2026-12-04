@@ -8,7 +8,7 @@ namespace {
 constexpr std::string_view kRedacted = "[REDACTED]";
 
 const std::regex& BearerPattern() {
-    static const std::regex pattern(R"((bearer\s+)[A-Za-z0-9._~+\/=-]+)",
+    static const std::regex pattern(R"(((?:bearer|basic)\s+)[A-Za-z0-9._~+\/=-]+)",
                                     std::regex_constants::icase | std::regex_constants::optimize);
     return pattern;
 }
@@ -27,7 +27,7 @@ const std::regex& PinPattern() {
 
 const std::regex& JsonSecretPattern() {
     static const std::regex pattern(
-        R"json(("(?:token|payload_utf8)"\s*:\s*")((?:\\.|[^"\\])*)("))json",
+        R"json(("(?:token|payload_utf8|password)"\s*:\s*")((?:\\.|[^"\\])*)("))json",
         std::regex_constants::icase | std::regex_constants::optimize);
     return pattern;
 }

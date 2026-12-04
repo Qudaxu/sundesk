@@ -139,10 +139,20 @@ public final class StructuredLogger: @unchecked Sendable {
     public static func redact(_ text: String) -> String {
         var result = text
 
-        // Scrub "Bearer <token>" patterns.
+        // Scrub "Bearer <token>" and "Basic <base64>" patterns.
         if let bearerRegex = try? NSRegularExpression(pattern: #"(?i)\bBearer\s+[A-Za-z0-9\-._~+/=]+"#) {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = bearerRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "Bearer [REDACTED]")
+        }
+        if let basicRegex = try? NSRegularExpression(pattern: #"(?i)\bBasic\s+[A-Za-z0-9+/=]+"#) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = basicRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "Basic [REDACTED]")
+        }
+
+        // Scrub "sunshine --creds <user> <pass>" patterns.
+        if let credsRegex = try? NSRegularExpression(pattern: #"(--creds\s+\S+\s+)\S+"#) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = credsRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1[REDACTED]")
         }
 
         // Scrub "SUNDECK1.<payload>.<sig>" offline license keys.
@@ -157,8 +167,8 @@ public final class StructuredLogger: @unchecked Sendable {
             result = pinRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1[REDACTED]")
         }
 
-        // Scrub JSON "token":"..." values.
-        if let tokenJsonRegex = try? NSRegularExpression(pattern: #"(?i)("token"\s*:\s*")([^"]+)(")"#) {
+        // Scrub JSON "token":"..." and "password":"..." values.
+        if let tokenJsonRegex = try? NSRegularExpression(pattern: #"(?i)("(?:token|password)"\s*:\s*")((?:[^"\\]|\\.)*)(")"#) {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = tokenJsonRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1[REDACTED]$3")
         }

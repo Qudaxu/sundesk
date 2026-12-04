@@ -1,22 +1,24 @@
 import AppKit
 import Combine
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import SunDeckCore
 import SwiftUI
 
 public enum OnboardingStep: Int, CaseIterable, Identifiable {
-    case environment = 0
-    case network = 1
-    case sunshinePreset = 2
-    case license = 3
+    case intent = 0
+    case autoSetup = 1
+    case permissions = 2
+    case pairing = 3
 
     public var id: Int { rawValue }
 
     var title: String {
         switch self {
-        case .environment: return "1. 权限与环境"
-        case .network: return "2. 网络与地址"
-        case .sunshinePreset: return "3. 办公预设注入"
-        case .license: return "4. 离线授权"
+        case .intent: return "使用场景"
+        case .autoSetup: return "自动准备"
+        case .permissions: return "系统权限"
+        case .pairing: return "连接电脑"
         }
     }
 }
@@ -24,9 +26,10 @@ public enum OnboardingStep: Int, CaseIterable, Identifiable {
 @MainActor
 final class OnboardingWindowController {
     private var window: NSWindow?
+    private var licenseWindow: NSWindow?
     private let selectedStepModel = OnboardingStepState()
 
-    func show(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate, initialStep: OnboardingStep = .environment) {
+    func show(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate, initialStep: OnboardingStep = .intent) {
         selectedStepModel.step = initialStep
         delegate.refreshDiagnostics()
 
@@ -46,12 +49,38 @@ final class OnboardingWindowController {
         )
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(contentViewController: hosting)
-        win.title = "SunDeck 配置向导与体检"
+        win.title = "欢迎使用 SunDeck"
         win.styleMask = [.titled, .closable, .miniaturizable]
-        win.setContentSize(NSSize(width: 660, height: 640))
+        win.setContentSize(NSSize(width: 520, height: 560))
         win.center()
         win.isReleasedWhenClosed = false
         self.window = win
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func showLicenseWindow(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate) {
+        if let existing = licenseWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let rootView = LicenseActivationSheetView(
+            model: model,
+            delegate: delegate,
+            onClose: { [weak self] in
+                self?.licenseWindow?.close()
+            }
+        )
+        let hosting = NSHostingController(rootView: rootView)
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "SunDeck 授权激活"
+        win.styleMask = [.titled, .closable]
+        win.setContentSize(NSSize(width: 460, height: 340))
+        win.center()
+        win.isReleasedWhenClosed = false
+        self.licenseWindow = win
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -64,7 +93,20 @@ final class OnboardingWindowController {
 
 @MainActor
 private final class OnboardingStepState: ObservableObject {
-    @Published var step: OnboardingStep = .environment
+    @Published var step: OnboardingStep = .intent
+}
+
+private enum AutoSetupPhase: Equatable {
+    case idle
+    case installingSunshine
+    case waitingSunshineBrowserInstall(URL)
+    case installingTailscale
+    case waitingTailscaleLogin
+    case configuringHost
+    case needsExistingCredentials
+    case needsManualRestart
+    case ready
+    case failed(String)
 }
 
 private struct OnboardingWindowView: View {
@@ -73,537 +115,834 @@ private struct OnboardingWindowView: View {
     @ObservedObject var stepState: OnboardingStepState
     let onCloseWindow: () -> Void
 
-    @State private var licenseInput: String = ""
-    @State private var feedbackMessage: String?
-    @State private var feedbackIsError: Bool = false
+    @State private var qualityPreset: MacQualityPreset = SunDeckMacPreferences.qualityPreset()
+    @State private var remoteIntent: Bool = SunDeckMacPreferences.remoteAccessIntent()
+    @State private var autoSetupPhase: AutoSetupPhase = .idle
+    @State private var autoSetupStatusText: String = "准备检查本机远程环境…"
+    @State private var autoSetupProgress: Double = 0.08
+    @State private var tailscaleStatus: MacTailscaleStatus?
+    @State private var existingUser: String = ""
+    @State private var existingPass: String = ""
+    @State private var setupStartedOnce = false
+    @State private var initialPairedCount: Int = 0
+    @State private var pairingCompleted = false
+    @State private var copiedHint: String?
+    @State private var showAdvancedRollback = false
+    @State private var rollbackFeedback: String?
 
     private let pollTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            headerSection
             Divider()
-            stepTabBar
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch stepState.step {
-                    case .environment:
-                        environmentStepView
-                    case .network:
-                        networkStepView
-                    case .sunshinePreset:
-                        sunshinePresetStepView
-                    case .license:
-                        licenseStepView
-                    }
-
-                    if let feedbackMessage {
-                        Text(feedbackMessage)
-                            .font(.caption)
-                            .foregroundStyle(feedbackIsError ? .red : .green)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background((feedbackIsError ? Color.red : Color.green).opacity(0.08))
-                            .cornerRadius(8)
-                    }
-                }
-                .padding(20)
-            }
-
+            stepContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             Divider()
             footerBar
         }
-        .frame(width: 660, height: 640)
+        .frame(width: 520, height: 560)
+        .onAppear {
+            initialPairedCount = model.syncState.pairedClients.count
+            if stepState.step == .autoSetup && !setupStartedOnce {
+                startAutoSetupPipeline()
+            }
+        }
+        .onChange(of: stepState.step) { newStep in
+            if newStep == .autoSetup && !setupStartedOnce {
+                startAutoSetupPipeline()
+            } else if newStep == .pairing && model.syncState.activePin == nil {
+                delegate.refreshPairingPin()
+            }
+        }
         .onReceive(pollTimer) { _ in
             delegate.refreshDiagnostics()
+            handlePollingTick()
         }
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "checklist")
-                .font(.title2)
-                .foregroundStyle(Color.accentColor)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SunDeck Mac Companion 配置向导")
-                    .font(.headline)
-                Text("无弹窗实时体检 · 原子备份修改 Sunshine 配置 · Ed25519 离线授权")
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("配置这台 Mac")
+                    .font(.system(size: 18, weight: .semibold))
+                Spacer()
+                Text("第 \(stepState.step.rawValue + 1) / \(OnboardingStep.allCases.count) 步")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
-            Spacer()
-            Button("刷新体检") {
-                delegate.refreshDiagnostics()
-            }
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-    }
 
-    private var stepTabBar: some View {
-        HStack(spacing: 8) {
-            ForEach(OnboardingStep.allCases) { step in
-                let active = (stepState.step == step)
-                Button {
-                    stepState.step = step
-                } label: {
-                    HStack(spacing: 6) {
-                        statusDot(for: step)
-                        Text(step.title)
-                            .font(.caption.weight(active ? .semibold : .regular))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity)
-                    .background(active ? Color.accentColor.opacity(0.14) : Color.clear)
-                    .cornerRadius(6)
+            HStack(spacing: 6) {
+                ForEach(OnboardingStep.allCases) { item in
+                    let isCurrent = item == stepState.step
+                    let isPassed = item.rawValue < stepState.step.rawValue
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(isCurrent || isPassed ? Color.accentColor : Color.primary.opacity(0.12))
+                        .frame(height: 4)
                 }
-                .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 24)
+        .padding(.top, 20)
+        .padding(.bottom, 14)
     }
 
     @ViewBuilder
-    private func statusDot(for step: OnboardingStep) -> some View {
-        let diag = model.diagnostics
-        let ok: Bool = {
-            switch step {
-            case .environment:
-                return diag.permissions.allGranted && diag.sunshine.installed
-            case .network:
-                return !diag.network.candidates.isEmpty
-            case .sunshinePreset:
-                return diag.configAudit.isOfficePresetComplete
-            case .license:
-                return model.licenseState.isPro
+    private var stepContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                switch stepState.step {
+                case .intent:
+                    intentStepView
+                case .autoSetup:
+                    autoSetupStepView
+                case .permissions:
+                    permissionsStepView
+                case .pairing:
+                    pairingStepView
+                }
             }
-        }()
-        Circle()
-            .fill(ok ? Color.green : Color.orange)
-            .frame(width: 8, height: 8)
+            .padding(24)
+        }
     }
 
-    // MARK: - Step 1: Permissions & Sunshine
+    // MARK: - Step 1: Usage Scenario & Network Intent
 
-    private var environmentStepView: some View {
-        let perms = model.diagnostics.permissions
-        let sun = model.diagnostics.sunshine
-
-        return VStack(alignment: .leading, spacing: 14) {
-            sectionCard(title: "macOS 权限体检（无弹窗检测）") {
-                permissionRow(
-                    title: "辅助功能权限（B2 CGEventTap 键位引擎必需）",
-                    granted: perms.accessibilityGranted,
-                    actionTitle: "打开辅助功能设置",
-                    onAction: { delegate.openAccessibilitySettings() }
-                )
-                if perms.accessibilityGranted && !model.inputState.tapRunning {
-                    Button("权限已授予 — 立即启动 B2 输入引擎") {
-                        delegate.retryInputInterceptor()
-                    }
-                    .controlSize(.small)
-                }
-
-                Divider()
-
-                permissionRow(
-                    title: "屏幕录制权限（需同时在系统设置中勾选 SunDeck 与 Sunshine）",
-                    granted: perms.screenRecordingGranted,
-                    actionTitle: "打开屏幕录制设置",
-                    onAction: { delegate.openScreenRecordingSettings() }
-                )
+    private var intentStepView: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("你主要怎么使用远程桌面？")
+                    .font(.headline)
+                Text("SunDeck 会自动帮你配好最佳画面参数，全程无需折腾复杂设置。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            sectionCard(title: "官方 Sunshine 环境检测") {
-                HStack {
-                    Image(systemName: sun.installed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(sun.installed ? .green : .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(sun.installed ? "已检测到 Sunshine" : "未检测到官方 Sunshine")
-                            .font(.subheadline.weight(.medium))
-                        Text(sun.binaryPath ?? "请通过官方 Homebrew 或 GitHub Release 安装原版 Sunshine")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if !sun.installed {
-                        Button("复制 Brew 安装命令") {
-                            copyToClipboard("brew tap LizardByte/homebrew && brew install sunshine")
-                            setFeedback("已复制 Homebrew 安装命令", error: false)
-                        }
-                        .controlSize(.small)
-                    }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("画面偏好")
+                    .font(.subheadline.weight(.medium))
+                choiceRow(
+                    title: "办公 / 写代码（文字超清晰）",
+                    subtitle: "优先保证代码与文档边缘锐利，适合日常办公",
+                    selected: qualityPreset == .office
+                ) {
+                    qualityPreset = .office
+                    SunDeckMacPreferences.setQualityPreset(.office)
                 }
+                choiceRow(
+                    title: "影音 / 省流量（更流畅）",
+                    subtitle: "降低带宽占用，弱网或移动网络下更顺滑",
+                    selected: qualityPreset == .smooth
+                ) {
+                    qualityPreset = .smooth
+                    SunDeckMacPreferences.setQualityPreset(.smooth)
+                }
+            }
 
-                HStack {
-                    Image(systemName: sun.isRunning ? "bolt.circle.fill" : "pause.circle")
-                        .foregroundStyle(sun.isRunning ? .green : .secondary)
-                    Text(sun.isRunning
-                         ? "Sunshine 运行中（PID: \(sun.runningPIDs.map(String.init).joined(separator: ", "))）"
-                         : "Sunshine 当前未运行")
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("使用范围")
+                    .font(.subheadline.weight(.medium))
+                choiceRow(
+                    title: "只在家里 / 同一 Wi-Fi",
+                    subtitle: "局域网直连，最低延迟，无需额外安装跨网工具",
+                    selected: !remoteIntent
+                ) {
+                    remoteIntent = false
+                    SunDeckMacPreferences.setRemoteAccessIntent(false)
+                }
+                choiceRow(
+                    title: "在公司 / 外出远程连",
+                    subtitle: "在家里与外出时均可随时连回这台 Mac",
+                    selected: remoteIntent
+                ) {
+                    remoteIntent = true
+                    SunDeckMacPreferences.setRemoteAccessIntent(true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Step 2: Automatic Dependency & Silent Optimization
+
+    private var autoSetupStepView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("正在自动优化 Mac 远程画面…")
+                    .font(.headline)
+                Text("自动装配官方画面组件并备份原设置，稍等片刻即可完成。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                ProgressView(value: autoSetupProgress, total: 1.0)
+                    .progressViewStyle(.linear)
+                HStack(spacing: 8) {
+                    if case .ready = autoSetupPhase {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else if case .failed = autoSetupPhase {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(autoSetupStatusText)
+                        .font(.subheadline)
+                }
+            }
+            .padding(14)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .cornerRadius(10)
+
+            autoSetupChecklist
+
+            switch autoSetupPhase {
+            case .waitingSunshineBrowserInstall(let url):
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("自动下载未完成，请在浏览器下载官方原版安装程序。安装完成后此处会自动亮绿灯继续。")
                         .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("在浏览器打开官方下载页") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("重新检测") {
+                            if model.diagnostics.sunshine.installed {
+                                continueAfterSunshineReady()
+                            }
+                        }
+                    }
                 }
 
-                if let legacy = sun.legacyAppSupportConfigPath {
-                    Text("⚠️ 检测到旧目录配置 \(legacy)，官方默认路径为 \(sun.configPath)。")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+            case .waitingTailscaleLogin:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("请在打开的 Tailscale 中完成登录，登录后将自动继续。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("打开 Tailscale") {
+                            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Tailscale.app"))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("下载官方 Tailscale") {
+                            NSWorkspace.shared.open(DependencyInstaller.tailscaleMacDownloadWeb)
+                        }
+                    }
                 }
+
+            case .needsExistingCredentials:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("检测到这台 Mac 之前已单独配置过画面服务密码。请输入一次以便 SunDeck 自动完成后续配置与无感配对（密码仅加密保存在本机钥匙串）：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("用户名", text: $existingUser)
+                        .textFieldStyle(.roundedBorder)
+                    SecureField("密码", text: $existingPass)
+                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Button("保存并继续") {
+                            Task { await saveExistingCredsAndContinue() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(existingUser.isEmpty || existingPass.isEmpty)
+                        Button("暂时跳过") {
+                            autoSetupPhase = .ready
+                            autoSetupProgress = 1.0
+                            autoSetupStatusText = "本机画面配置已就绪"
+                        }
+                    }
+                }
+                .padding(12)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .cornerRadius(10)
+
+            case .needsManualRestart:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("画面参数已自动写入并安全备份。请点击下方按钮重新启动远程画面服务以立即生效。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("重新启动远程画面服务") {
+                            Task { await retryRestartSunshine() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("已重启，继续下一步") {
+                            autoSetupPhase = .ready
+                            autoSetupProgress = 1.0
+                        }
+                    }
+                }
+
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Button("重试自动准备") {
+                        startAutoSetupPipeline()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+            default:
+                EmptyView()
             }
 
-            sectionCard(title: "IOKit 会话防休眠断言状态") {
-                HStack {
-                    Image(systemName: model.powerState.anyAssertionActive ? "moon.zzz.fill" : "moon")
-                        .foregroundStyle(model.powerState.anyAssertionActive ? .green : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.powerState.sessionAssertionActive
-                             ? "串流会话防休眠激活中（阻止系统与显示器休眠）"
-                             : "当前无活跃串流会话断言（连接建立时自动创建，断开自动释放）")
-                            .font(.caption)
-                        Text("可通过菜单栏或 `pmset -g assertions` 实时验证。")
+            DisclosureGroup("高级与诊断（配置备份与还原）", isExpanded: $showAdvancedRollback) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("修改前已自动保留原始配置备份，随时可一键还原。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("从备份还原原设置") {
+                        do {
+                            try delegate.restoreSunshineBackup()
+                            rollbackFeedback = "已成功还原原配置。"
+                        } catch {
+                            rollbackFeedback = error.localizedDescription
+                        }
+                    }
+                    .disabled(!model.diagnostics.configAudit.backupExists)
+                    if let rollbackFeedback {
+                        Text(rollbackFeedback)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Toggle("空闲防系统休眠", isOn: Binding(
-                        get: { model.powerState.idleKeepAwakeEnabled },
-                        set: { _ in delegate.toggleIdleKeepAwake() }
-                    ))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
+                }
+                .padding(.top, 6)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var autoSetupChecklist: some View {
+        let sunInstalled = model.diagnostics.sunshine.installed
+        let presetDone = model.diagnostics.configAudit.isOfficePresetComplete
+        return VStack(alignment: .leading, spacing: 8) {
+            statusLine(label: "远程画面基础组件", ready: sunInstalled)
+            if remoteIntent {
+                statusLine(label: "外出跨网加密通道（Tailscale）", ready: tailscaleStatus?.isReady ?? false)
+            }
+            statusLine(label: "超清低延迟画面与分辨率联动", ready: presetDone)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .cornerRadius(10)
+    }
+
+    // MARK: - Step 3: System Permissions (1.5s Silent Polling)
+
+    private var permissionsStepView: some View {
+        let perms = model.diagnostics.permissions
+        return VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("开启两项 macOS 系统权限")
+                    .font(.headline)
+                Text("系统将在你勾选后自动亮绿灯并进入下一步，无需重启。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            permissionCard(
+                title: "画面共享权限",
+                subtitle: "允许远程显示 Mac 画面（系统设置 → 屏幕录制）",
+                granted: perms.screenRecordingGranted,
+                buttonTitle: "前往开启"
+            ) {
+                delegate.openScreenRecordingSettings()
+            }
+
+            permissionCard(
+                title: "键盘顺手权限",
+                subtitle: "让复制粘贴、切窗口符合 Windows 习惯（系统设置 → 辅助功能）",
+                granted: perms.accessibilityGranted,
+                buttonTitle: "前往开启"
+            ) {
+                delegate.openAccessibilitySettings()
+            }
+
+            if perms.allGranted {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("权限已全部就绪，正在进入最后一步…")
+                        .font(.caption)
+                        .foregroundStyle(.green)
                 }
             }
         }
     }
 
-    // MARK: - Step 2: Network
+    // MARK: - Step 4: Pairing Code & QR
 
-    private var networkStepView: some View {
-        let net = model.diagnostics.network
+    private var pairingStepView: some View {
         let sync = model.syncState
-
-        return VStack(alignment: .leading, spacing: 14) {
-            sectionCard(title: "远程可达网络体检（Tailscale / 公网 IPv6）") {
-                HStack(spacing: 16) {
-                    badgeLabel("Tailscale (100.x)", ok: net.hasTailscale)
-                    badgeLabel("公网单播 IPv6", ok: net.hasPublicIPv6)
-                    badgeLabel("局域网 IPv4", ok: !net.lanIPv4Addresses.isEmpty)
-                }
-
-                if net.candidates.isEmpty {
-                    Text("未检测到可用非回环网卡，请检查 Tailscale、Wi-Fi 或以太网连接。")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                } else {
-                    ForEach(net.candidates) { item in
-                        HStack {
-                            Text(item.kind.displayLabel)
-                                .font(.caption.bold())
-                                .frame(width: 110, alignment: .leading)
-                            Text("\(item.formattedHost):\(sync.listenPort)")
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                            Spacer()
-                            Text(item.interfaceName)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Button("复制地址") {
-                                copyToClipboard("\(item.formattedHost):\(sync.listenPort)")
-                                setFeedback("已复制 \(item.formattedHost):\(sync.listenPort)", error: false)
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-
-            sectionCard(title: "同步端口与配对") {
-                HStack {
-                    Text(sync.isListening
-                         ? "SyncServer 监听中 [::]:\(sync.listenPort) · 已配对 \(sync.pairedClients.count) 台"
-                         : "SyncServer 未监听")
-                        .font(.caption)
-                    Spacer()
-                    Button("打开配对二维码与 6 位 PIN...") {
-                        delegate.openPairingWindow()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
+        let candidates = sync.candidateAddresses
+        let preferredAddress = candidates.first(where: { $0.kind == .lanIPv4 }) ?? candidates.first
+        let pairingURI = preferredAddress.flatMap { addr in
+            sync.activePin.map { pin in
+                NetworkAddressDiscovery.buildPairingURI(
+                    host: addr.address,
+                    port: sync.listenPort,
+                    pin: pin,
+                    certSHA256: sync.certSHA256
+                )
             }
         }
-    }
-
-    // MARK: - Step 3: Sunshine Office Preset
-
-    private var sunshinePresetStepView: some View {
-        let audit = model.diagnostics.configAudit
-        let sun = model.diagnostics.sunshine
 
         return VStack(alignment: .leading, spacing: 14) {
-            sectionCard(title: "一键写入 Sunshine 办公优化预设（先原子备份 .bak）") {
-                Text("目标配置文件：\(sun.configPath)")
-                    .font(.system(.caption2, design: .monospaced))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("在 Windows 上打开 SunDeck 完成配对")
+                    .font(.headline)
+                Text(remoteIntent
+                     ? "支持同 Wi-Fi 直连或外出远程加密连接，配对一次即可。"
+                     : "同一 Wi-Fi 下 Windows 会自动发现这台 Mac，直接输入下方 6 位数字即可。")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-
-                ForEach(audit.presetItems, id: \.key) { item in
-                    HStack(alignment: .top) {
-                        Image(systemName: item.needsChange ? "circle.dotted" : "checkmark.circle.fill")
-                            .foregroundStyle(item.needsChange ? .orange : .green)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.key)
-                                .font(.system(.caption, design: .monospaced).bold())
-                            Text("目标: \(item.targetValue)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                            if item.needsChange, let current = item.currentValue {
-                                Text("当前: \(current)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.orange)
-                                    .lineLimit(2)
-                            }
-                        }
-                        Spacer()
-                    }
-                }
-
-                if let warning = audit.parseWarning {
-                    Text("⚠️ \(warning)")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-
-                if !audit.appsExcludingGlobalPrep.isEmpty {
-                    Text("⚠️ apps.json 中以下应用禁用了 global_prep_cmd：\(audit.appsExcludingGlobalPrep.joined(separator: ", "))")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-
-                HStack(spacing: 10) {
-                    Button(audit.isOfficePresetComplete ? "已对齐办公预设（再次校对写入）" : "备份并一键写入办公预设") {
-                        do {
-                            let res = try delegate.applySunshineOfficePreset()
-                            if res.changedKeys.isEmpty {
-                                setFeedback("配置已处于最新办公预设状态，无需修改。", error: false)
-                            } else {
-                                setFeedback("已原子备份至 sunshine.conf.bak 并更新 \(res.changedKeys.count) 项配置；请重启 Sunshine 生效。", error: false)
-                            }
-                        } catch {
-                            setFeedback(error.localizedDescription, error: true)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button("从 .bak 一键回滚") {
-                        do {
-                            try delegate.restoreSunshineBackup()
-                            setFeedback("已从 sunshine.conf.bak 原子恢复原配置。", error: false)
-                        } catch {
-                            setFeedback(error.localizedDescription, error: true)
-                        }
-                    }
-                    .disabled(!audit.backupExists)
-                }
             }
 
-            sectionCard(title: "重启 Sunshine 使新配置生效") {
-                Text("说明：YUV 4:4:4 与“捕获系统快捷键”需在 Windows/控制端 Moonlight 设置中同步开启。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
+            if pairingCompleted || sync.connectedClientCount > 0 {
                 HStack(spacing: 10) {
-                    Button("通过本机 Sunshine API 重启") {
-                        delegate.restartSunshineViaAPI { result in
-                            Task { @MainActor in
-                                switch result {
-                                case .success:
-                                    setFeedback("已发送 Sunshine 重启指令，稍后自动刷新 PID。", error: false)
-                                case .failure(let err):
-                                    setFeedback(err.localizedDescription, error: true)
-                                }
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-
-                    Button("复制 brew services restart sunshine") {
-                        copyToClipboard("brew services restart sunshine")
-                        setFeedback("已复制重启命令：brew services restart sunshine", error: false)
-                    }
-                    .controlSize(.small)
-                }
-            }
-        }
-    }
-
-    // MARK: - Step 4: Ed25519 Offline License
-
-    private var licenseStepView: some View {
-        let lic = model.licenseState
-
-        return VStack(alignment: .leading, spacing: 14) {
-            sectionCard(title: "当前授权状态（Ed25519 离线验证 · Free + Pro 一次性买断）") {
-                HStack {
-                    Image(systemName: lic.isPro ? "checkmark.seal.fill" : "seal")
-                        .font(.title3)
-                        .foregroundStyle(lic.isPro ? .green : .secondary)
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(lic.statusSummaryText)
-                            .font(.subheadline.bold())
-                        if let payload = lic.payload {
-                            Text("License ID: \(payload.licenseId)")
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("已成功连上你的 Windows 电脑")
+                            .font(.subheadline.weight(.semibold))
+                        Text("现在可以关闭向导，随时通过右上角或顶部菜单栏使用 SunDeck。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    if lic.hasStoredKey {
-                        Button("移除授权", role: .destructive) {
-                            delegate.clearLicense()
-                            setFeedback("已移除本地授权文件并切换回 Free 状态。", error: false)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.1))
+                .cornerRadius(10)
+            }
+
+            VStack(spacing: 10) {
+                if let pin = sync.activePin {
+                    Text(pin)
+                        .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                        .tracking(6)
+                } else {
+                    Text("------")
+                        .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 12) {
+                    Button("刷新配对码") {
+                        delegate.refreshPairingPin()
+                    }
+                    .controlSize(.small)
+
+                    if let pairingURI {
+                        Button("复制一键配对口令") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(pairingURI, forType: .string)
+                            copiedHint = "已复制一键配对口令"
                         }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
                 }
 
-                HStack(spacing: 12) {
-                    badgeLabel("动态 HiDPI 虚拟屏", ok: lic.entitlements.dynamicHiDPI)
-                    badgeLabel("UU 办公键位模式", ok: lic.entitlements.uuOfficeKeymap)
-                    badgeLabel("图片剪贴板与文件直传", ok: lic.entitlements.fileUpload)
+                if let copiedHint {
+                    Text(copiedHint)
+                        .font(.caption2)
+                        .foregroundStyle(.green)
                 }
-                .padding(.top, 4)
             }
+            .padding(16)
+            .frame(maxWidth: .infinity)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .cornerRadius(10)
 
-            sectionCard(title: "导入离线 License Key（SUNDECK1.<payload>.<sig>）") {
-                Text("Mac 端激活后，已签名 Key 原件将通过配对接口自动同步下发至已配对的 Windows 控制端。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                TextField("粘贴 SUNDECK1.eyJ... 格式离线授权码", text: $licenseInput)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.caption, design: .monospaced))
-
-                HStack {
-                    Button("验证并激活离线授权") {
-                        let res = delegate.importLicenseKey(licenseInput)
-                        switch res {
-                        case .activated(let payload):
-                            licenseInput = ""
-                            setFeedback("授权激活成功（\(payload.tier.rawValue.uppercased())，\(payload.isPerpetual ? "永久买断" : "限时授权")）。", error: false)
-                        case .rejected(let reason):
-                            let msg: String
-                            switch reason {
-                            case .expired:
-                                msg = "该授权码已过期，无法激活。"
-                            case .invalidSignature:
-                                msg = "Ed25519 签名验证失败，请检查是否完整粘贴。"
-                            case .malformed(let detail):
-                                msg = "授权码格式无效：\(detail)"
-                            default:
-                                msg = "授权码校验失败。"
-                            }
-                            setFeedback(msg, error: true)
-                        }
+            if let pairingURI, let qrImage = generateQRCode(from: pairingURI) {
+                HStack(spacing: 14) {
+                    Image(nsImage: qrImage)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 96, height: 96)
+                        .background(Color.white)
+                        .cornerRadius(6)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("若同 Wi-Fi 下未能自动发现")
+                            .font(.caption.weight(.medium))
+                        Text("可点击上方“复制一键配对口令”，粘贴到 Windows 端即可安全配对。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(licenseInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Spacer()
                 }
             }
         }
     }
 
+    // MARK: - Footer
+
     private var footerBar: some View {
         HStack {
-            if stepState.step != .environment {
+            if stepState.step != .intent {
                 Button("上一步") {
                     if let prev = OnboardingStep(rawValue: stepState.step.rawValue - 1) {
                         stepState.step = prev
                     }
                 }
             }
-            Button("跳过向导") {
-                delegate.skipOnboarding()
-                onCloseWindow()
+
+            if stepState.step == .permissions {
+                Button("稍后处理") {
+                    delegate.skipOnboarding()
+                    onCloseWindow()
+                }
+            } else if stepState.step != .pairing {
+                Button("跳过向导") {
+                    delegate.skipOnboarding()
+                    onCloseWindow()
+                }
             }
+
             Spacer()
-            if stepState.step != .license {
+
+            if stepState.step == .pairing {
+                Button("完成") {
+                    delegate.markOnboardingCompleted()
+                    onCloseWindow()
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
                 Button("下一步") {
                     if let next = OnboardingStep(rawValue: stepState.step.rawValue + 1) {
                         stepState.step = next
                     }
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(stepState.step == .autoSetup && autoSetupPhase != .ready && !model.diagnostics.sunshine.installed)
             }
-            Button("完成并记住选择") {
-                delegate.markOnboardingCompleted()
-                onCloseWindow()
-            }
-            .buttonStyle(.borderedProminent)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 14)
     }
 
-    @ViewBuilder
-    private func sectionCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.subheadline.bold())
-            content()
+    // MARK: - Automation Pipeline & Polling
+
+    private func startAutoSetupPipeline() {
+        setupStartedOnce = true
+        Task { @MainActor in
+            autoSetupPhase = .installingSunshine
+            autoSetupProgress = 0.2
+            autoSetupStatusText = "正在检测并准备远程画面组件…"
+
+            if !model.diagnostics.sunshine.installed {
+                let outcome = await delegate.dependencyInstaller.installSunshine(
+                    isAlreadyInstalled: false
+                ) { msg in
+                    Task { @MainActor in
+                        autoSetupStatusText = msg
+                    }
+                }
+                switch outcome {
+                case .alreadyInstalled, .brewInstalled:
+                    break
+                case .installerLaunched:
+                    autoSetupPhase = .waitingSunshineBrowserInstall(DependencyInstaller.sunshineReleasesWeb)
+                    autoSetupStatusText = "已打开官方安装程序，请在弹出的安装向导中完成安装…"
+                    return
+                case .fallbackToBrowser(let url, let reason):
+                    autoSetupPhase = .waitingSunshineBrowserInstall(url)
+                    autoSetupStatusText = reason
+                    return
+                }
+            }
+            await continueAfterSunshineReadyAsync()
+        }
+    }
+
+    private func continueAfterSunshineReady() {
+        Task { @MainActor in
+            await continueAfterSunshineReadyAsync()
+        }
+    }
+
+    @MainActor
+    private func continueAfterSunshineReadyAsync() async {
+        delegate.refreshDiagnostics()
+        if remoteIntent {
+            autoSetupPhase = .installingTailscale
+            autoSetupProgress = 0.45
+            autoSetupStatusText = "正在准备外出跨网加密通道（Tailscale）…"
+            let ts = await delegate.dependencyInstaller.detectTailscaleStatus()
+            tailscaleStatus = ts
+            if !ts.isReady {
+                _ = await delegate.dependencyInstaller.installOrLaunchTailscale { msg in
+                    Task { @MainActor in
+                        autoSetupStatusText = msg
+                    }
+                }
+                autoSetupPhase = .waitingTailscaleLogin
+                autoSetupStatusText = "请登录 Tailscale 账号，完成后此处会自动继续…"
+                return
+            }
+        }
+        await runSilentHostConfiguration()
+    }
+
+    @MainActor
+    private func runSilentHostConfiguration() async {
+        autoSetupPhase = .configuringHost
+        autoSetupProgress = 0.72
+        autoSetupStatusText = "正在自动优化 Mac 远程画面与分辨率…"
+
+        let diag = SystemDiagnostics.detectSunshineInstallation()
+        let credResult = await delegate.sunshineConfigManagerInstance.initializeCredentialsIfNeeded(
+            sunshineBinaryPath: diag.binaryPath
+        )
+
+        do {
+            _ = try delegate.applySunshinePreset(qualityPreset)
+        } catch {
+            autoSetupPhase = .failed("自动写入画面预设失败：\(error.localizedDescription)")
+            return
+        }
+
+        _ = await delegate.sunshineConfigManagerInstance.launchSunshineIfNeeded(diagnostics: diag)
+        delegate.refreshDiagnostics()
+
+        if case .existingUserCredentialsRequired = credResult {
+            autoSetupPhase = .needsExistingCredentials
+            autoSetupStatusText = "需要输入一次您此前设置的画面服务密码"
+            return
+        }
+
+        autoSetupProgress = 0.9
+        let restartRes = await delegate.sunshineAPIClient.restartSunshine()
+        switch restartRes {
+        case .success:
+            autoSetupPhase = .ready
+            autoSetupProgress = 1.0
+            autoSetupStatusText = "本机已自动配置完成！"
+        case .failure:
+            autoSetupPhase = .ready
+            autoSetupProgress = 1.0
+            autoSetupStatusText = "配置已写入就绪，如画面未立即生效可在稍后重启远程服务。"
+        }
+    }
+
+    @MainActor
+    private func saveExistingCredsAndContinue() async {
+        do {
+            try KeychainSunshineCredentialStore().saveCredentials(
+                SunshineCredentials(username: existingUser, password: existingPass)
+            )
+            existingPass = ""
+            await retryRestartSunshine()
+        } catch {
+            autoSetupPhase = .failed(error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func retryRestartSunshine() async {
+        let res = await delegate.sunshineAPIClient.restartSunshine()
+        switch res {
+        case .success:
+            autoSetupPhase = .ready
+            autoSetupProgress = 1.0
+            autoSetupStatusText = "远程画面服务已重启并就绪！"
+        case .failure:
+            autoSetupPhase = .needsManualRestart
+            autoSetupStatusText = "未能自动重启服务，请确认服务正在运行后重试。"
+        }
+    }
+
+    private func handlePollingTick() {
+        switch stepState.step {
+        case .autoSetup:
+            if case .waitingSunshineBrowserInstall = autoSetupPhase, model.diagnostics.sunshine.installed {
+                continueAfterSunshineReady()
+            } else if case .waitingTailscaleLogin = autoSetupPhase {
+                Task { @MainActor in
+                    let ts = await delegate.dependencyInstaller.detectTailscaleStatus()
+                    tailscaleStatus = ts
+                    if ts.isReady {
+                        await runSilentHostConfiguration()
+                    }
+                }
+            }
+        case .permissions:
+            if model.diagnostics.permissions.allGranted {
+                delegate.retryInputInterceptor()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    if stepState.step == .permissions && model.diagnostics.permissions.allGranted {
+                        stepState.step = .pairing
+                    }
+                }
+            }
+        case .pairing:
+            if model.syncState.pairedClients.count > initialPairedCount || model.syncState.connectedClientCount > 0 {
+                if !pairingCompleted {
+                    pairingCompleted = true
+                    delegate.markOnboardingCompleted()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Subviews
+
+    private func choiceRow(title: String, subtitle: String, selected: Bool, onSelect: @escaping () -> Void) -> some View {
+        Button(action: onSelect) {
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(selected ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .cornerRadius(8)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func statusLine(label: String, ready: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: ready ? "checkmark.circle.fill" : "circle.dotted")
+                .foregroundStyle(ready ? .green : .secondary)
+            Text(label)
+                .font(.caption)
+            Spacer()
+            Text(ready ? "已就绪" : "等待中")
+                .font(.caption2)
+                .foregroundStyle(ready ? .green : .secondary)
+        }
+    }
+
+    private func permissionCard(
+        title: String,
+        subtitle: String,
+        granted: Bool,
+        buttonTitle: String,
+        onAction: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .font(.title3)
+                .foregroundStyle(granted ? .green : .orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if granted {
+                Text("已授权")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            } else {
+                Button(buttonTitle, action: onAction)
+                    .controlSize(.small)
+            }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor))
         .cornerRadius(10)
     }
 
-    @ViewBuilder
-    private func permissionRow(title: String, granted: Bool, actionTitle: String, onAction: @escaping () -> Void) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(granted ? .green : .orange)
-            Text(title)
-                .font(.caption)
-            Spacer()
-            if !granted {
-                Button(actionTitle, action: onAction)
-                    .controlSize(.small)
-            } else {
-                Text("已授权")
-                    .font(.caption2)
-                    .foregroundStyle(.green)
+    private func generateQRCode(from text: String) -> NSImage? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: 140, height: 140))
+    }
+}
+
+private struct LicenseActivationSheetView: View {
+    @ObservedObject var model: SunDeckCompanionModel
+    let delegate: SunDeckAppDelegate
+    let onClose: () -> Void
+
+    @State private var licenseInput = ""
+    @State private var feedback: String?
+    @State private var isError = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("SunDeck 离线授权（Free / Pro 永久买断）")
+                .font(.headline)
+            Text(model.licenseState.statusSummaryText)
+                .font(.subheadline)
+                .foregroundStyle(model.licenseState.isPro ? .green : .secondary)
+
+            TextField("粘贴 SUNDECK1... 格式离线激活码", text: $licenseInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.caption, design: .monospaced))
+
+            HStack {
+                Button("验证并激活") {
+                    let res = delegate.importLicenseKey(licenseInput)
+                    switch res {
+                    case .activated(let payload):
+                        licenseInput = ""
+                        feedback = "授权激活成功（\(payload.tier.rawValue.uppercased())）。"
+                        isError = false
+                    case .rejected(let reason):
+                        feedback = "激活失败：\(reason)"
+                        isError = true
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(licenseInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if model.licenseState.hasStoredKey {
+                    Button("移除授权", role: .destructive) {
+                        delegate.clearLicense()
+                        feedback = "已移除本地授权。"
+                        isError = false
+                    }
+                }
+
+                Spacer()
+
+                Button("关闭", action: onClose)
             }
+
+            if let feedback {
+                Text(feedback)
+                    .font(.caption)
+                    .foregroundStyle(isError ? .red : .green)
+            }
+
+            Spacer()
         }
-    }
-
-    @ViewBuilder
-    private func badgeLabel(_ text: String, ok: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle")
-                .foregroundStyle(ok ? .green : .secondary)
-            Text(text)
-                .font(.caption2)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background((ok ? Color.green : Color.secondary).opacity(0.1))
-        .cornerRadius(6)
-    }
-
-    private func setFeedback(_ msg: String, error: Bool) {
-        feedbackMessage = msg
-        feedbackIsError = error
-    }
-
-    private func copyToClipboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        .padding(20)
+        .frame(width: 460, height: 260)
     }
 }

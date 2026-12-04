@@ -61,6 +61,15 @@ struct ServerStatusResponse {
     std::optional<NetworkProfile> network_profile;
 };
 
+struct SunshinePairRequest {
+    std::string pin;
+    std::string client_name;
+};
+
+struct SunshinePairResponse {
+    bool ok = true;
+};
+
 struct ErrorDetail {
     std::string code;
     std::string message;
@@ -210,6 +219,8 @@ struct FileTransferAck {
 [[nodiscard]] nlohmann::json ToJson(const PairRequest& value);
 [[nodiscard]] nlohmann::json ToJson(const PairResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const ServerStatusResponse& value);
+[[nodiscard]] nlohmann::json ToJson(const SunshinePairRequest& value);
+[[nodiscard]] nlohmann::json ToJson(const SunshinePairResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const NetworkProfile& value);
 [[nodiscard]] nlohmann::json ToJson(const ClipboardSync& value);
 [[nodiscard]] nlohmann::json ToJson(const ClipboardAck& value);
@@ -226,6 +237,8 @@ struct FileTransferAck {
 [[nodiscard]] PairRequest PairRequestFromJson(const nlohmann::json& value);
 [[nodiscard]] PairResponse PairResponseFromJson(const nlohmann::json& value);
 [[nodiscard]] ServerStatusResponse ServerStatusResponseFromJson(const nlohmann::json& value);
+[[nodiscard]] SunshinePairRequest SunshinePairRequestFromJson(const nlohmann::json& value);
+[[nodiscard]] SunshinePairResponse SunshinePairResponseFromJson(const nlohmann::json& value);
 [[nodiscard]] NetworkProfile NetworkProfileFromJson(const nlohmann::json& value);
 [[nodiscard]] ClipboardSync ClipboardSyncFromJson(const nlohmann::json& value);
 [[nodiscard]] ClipboardAck ClipboardAckFromJson(const nlohmann::json& value);

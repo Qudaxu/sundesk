@@ -317,3 +317,13 @@ TEST_CASE("successful remote state sync clears only recovered remote control err
     REQUIRE(code == "FILE_OFFER_EXPIRED");
     REQUIRE(message == "The file offer expired.");
 }
+
+TEST_CASE("SunshinePairRequest and SunshinePairResponse validate strictly") {
+    SunshinePairRequest req{"1234", "DESKTOP-WORK"};
+    const auto reqJson = ToJson(req);
+    REQUIRE(SunshinePairRequestFromJson(reqJson).pin == "1234");
+    REQUIRE(SunshinePairResponseFromJson(ToJson(SunshinePairResponse{true})).ok);
+
+    REQUIRE_THROWS(SunshinePairRequestFromJson(json{{"pin", "12a4"}, {"client_name", "PC"}}));
+    REQUIRE_THROWS(SunshinePairRequestFromJson(json{{"pin", "123456"}, {"client_name", "PC"}}));
+}

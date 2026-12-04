@@ -50,6 +50,7 @@ public final class PairingManager: @unchecked Sendable {
     private let now: () -> Date
     private let licenseKeyProvider: (@Sendable () -> String?)?
     private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
+    private let remoteAccessIntentProvider: (@Sendable () -> Bool)?
 
     private var activePin: String?
     private var pinExpiresAt: Date?
@@ -75,7 +76,8 @@ public final class PairingManager: @unchecked Sendable {
         logger: StructuredLogger? = nil,
         now: @escaping () -> Date = { Date() },
         licenseKeyProvider: (@Sendable () -> String?)? = nil,
-        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil
+        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil,
+        remoteAccessIntentProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.storageURL = storageURL
         self.serverId = serverId
@@ -85,6 +87,7 @@ public final class PairingManager: @unchecked Sendable {
         self.now = now
         self.licenseKeyProvider = licenseKeyProvider
         self.licenseInfoProvider = licenseInfoProvider
+        self.remoteAccessIntentProvider = remoteAccessIntentProvider
         loadFromDisk()
     }
 
@@ -273,7 +276,9 @@ public final class PairingManager: @unchecked Sendable {
             certSHA256: certSHA256,
             licenseKey: licenseInfo.licenseKey ?? licenseKeyProvider?(),
             capabilities: licenseInfo.capabilities,
-            networkProfile: NetworkAddressDiscovery.buildNetworkProfile()
+            networkProfile: NetworkAddressDiscovery.buildNetworkProfile(
+                remoteAccessIntent: remoteAccessIntentProvider?()
+            )
         ))
     }
 

@@ -35,6 +35,10 @@ public:
                                     const PairRequest& request, TlsContext& tls);
     void Unpair(const SyncCredentials& credentials);
     [[nodiscard]] ServerStatusResponse Status(const SyncCredentials& credentials);
+    [[nodiscard]] SunshinePairResponse SubmitSunshinePin(
+        const SyncCredentials& credentials,
+        const std::string& pin,
+        const std::string& clientName);
     [[nodiscard]] BlobUploadResponse UploadBlob(const SyncCredentials& credentials,
                                                 const std::vector<std::byte>& bytes,
                                                 const std::string& mime,

@@ -86,3 +86,11 @@ TEST_CASE("pairing URI certificate fingerprint is redacted") {
     REQUIRE(out.find("fp=[REDACTED]") != std::string::npos);
     REQUIRE(out.find("123456") == std::string::npos);
 }
+
+TEST_CASE("Basic auth and JSON password fields are redacted") {
+    const auto out = red::Redact(R"(Authorization: Basic dXNlcjpwYXNz {"password":"MySecretPassword!"})");
+    REQUIRE(out.find("dXNlcjpwYXNz") == std::string::npos);
+    REQUIRE(out.find("MySecretPassword!") == std::string::npos);
+    REQUIRE(out.find("Basic [REDACTED]") != std::string::npos);
+    REQUIRE(out.find(R"("password":"[REDACTED]")") != std::string::npos);
+}

@@ -5,11 +5,13 @@ import {
 } from 'lucide-react';
 import {
   browserPreviewState, cancelDownload, chooseFiles, chooseMoonlightPath, clearLicense, importLicense,
-  isInsideWebView, onState, openInboxFolder, openReceivedFile, pairManual, pairWithUri, refreshStatus,
-  requestState, returnToRemote, sendDroppedFiles, setClipboardPaused, setDockEnabled, setHotkey,
-  setMoonlightOptimized, unpair, type HotkeyState, type SundeckState,
+  isInsideWebView, launchRemoteStream, onState, openInboxFolder, openReceivedFile, pairManual, pairWithUri,
+  reconnectRemoteStream, refreshStatus, reopenOnboarding, requestState, restoreMoonlightBackup,
+  returnToRemote, sendDroppedFiles, setAdvancedStreamOptions, setClipboardPaused, setDockEnabled,
+  setHotkey, setQualityPreset, unpair, type HotkeyState, type SundeckState,
 } from './bridge';
 import { hasDroppedDirectory } from './dock/dockHelpers';
+import { OnboardingWizard } from './onboarding/OnboardingWizard';
 
 const emptyState: SundeckState = {
   ...browserPreviewState,
@@ -87,7 +89,7 @@ export default function App() {
   const [port, setPort] = useState(48100);
   const [pin, setPin] = useState('');
   const [licenseInput, setLicenseInput] = useState('');
-  const [showOnboarding, setShowOnboarding] = useState(true);
+  const [showAdvancedDiagnostics, setShowAdvancedDiagnostics] = useState(false);
   const [folderDropWarning, setFolderDropWarning] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [draft, setDraft] = useState<Omit<HotkeyState, 'label'>>({
@@ -111,63 +113,62 @@ export default function App() {
   const isPro = state.license.status === 'valid' && state.license.tier === 'pro';
   const fingerprint = state.cert_sha256 ? `${state.cert_sha256.slice(0, 12)}…${state.cert_sha256.slice(-8)}` : '—';
 
-  const onboardingSteps: { title: string; done: boolean; detail: string; action?: React.ReactNode }[] = [
-    {
-      title: '1. 安装官方原版 Moonlight 客户端',
-      done: state.moonlight_installed,
-      detail: state.moonlight_installed
-        ? `已检测到 Moonlight.exe：${state.moonlight_path}`
-        : '未自动检测到 Moonlight.exe；请从官方 moonlight-stream.org 安装，或手动选择已有安装路径。',
-      action: <button type="button" onClick={chooseMoonlightPath}
-        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-slate-700">
-        <FolderOpen size={12} />手动选择 Moonlight.exe
-      </button>,
-    },
-    {
-      title: '2. 开启 Moonlight「捕获系统快捷键」与 YUV 4:4:4',
-      done: state.moonlight_optimized,
-      detail: '请在 Moonlight 设置中开启“捕获系统快捷键（Always/Fullscreen）”与 YUV 4:4:4；完成后明确确认，配对状态不再代替设置检查。',
-      action: <button type="button" onClick={() => setMoonlightOptimized(!state.moonlight_optimized)}
-        className={`rounded-lg px-2.5 py-1.5 text-[11px] ${state.moonlight_optimized ? 'bg-emerald-500/10 text-emerald-300' : 'bg-blue-600 text-white hover:bg-blue-500'}`}>
-        {state.moonlight_optimized ? '已确认开启（点击撤销）' : '我已开启上述两项设置'}
-      </button>,
-    },
-    {
-      title: '3. 与 Mac mini 完成 6 位 PIN TLS 配对',
-      done: state.paired && connected,
-      detail: state.paired
-        ? `已配对 ${state.server_name}（${connected ? 'WSS 在线' : connectionLabel(state.sync_state)}）。`
-        : '在 Mac 端打开 SunDeck 配对窗口，复制配对串或输入 Tailscale / 公网 IPv6 与 6 位 PIN。',
-    },
-    {
-      title: '4. 离线授权就绪（Free / Pro 买断）',
-      done: isPro || !state.license.strict_gate_enforced,
-      detail: isPro
-        ? 'Pro 买断授权已通过 libsodium Ed25519 本地验签并加密缓存，断网重启仍生效。'
-        : '配对后自动同步 Mac 端已激活授权；也可在下方粘贴 SUNDECK1... 离线授权码。',
-    },
-  ];
+  if (!state.onboarding_completed) {
+    return (
+      <main className="min-h-full bg-[radial-gradient(ellipse_at_top,#142441_0%,#0b1220_48%)] text-slate-100">
+        {!inWebView && (
+          <div className="mx-auto max-w-xl px-6 pt-4">
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+              普通浏览器预览模式；请从 SunDeck 托盘打开窗口以控制真实服务。
+            </div>
+          </div>
+        )}
+        <OnboardingWizard state={state} />
+      </main>
+    );
+  }
 
   return <main className="min-h-full bg-[radial-gradient(ellipse_at_top,#142441_0%,#0b1220_48%)] text-slate-100">
     <div className="mx-auto flex max-w-4xl flex-col gap-5 px-7 py-8">
       <header className="mb-2 flex items-start justify-between">
         <div className="flex items-center gap-3">
           <div className="flex size-11 items-center justify-center rounded-2xl bg-gradient-to-b from-blue-500 to-blue-700 shadow-lg shadow-blue-950/40"><Moon size={22} /></div>
-          <div><h1 className="text-xl font-bold tracking-tight">SunDeck</h1><p className="mt-0.5 text-xs text-slate-400">Windows 同步伴侣 · 默认端口 48100</p></div>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">SunDeck</h1>
+            <p className="mt-0.5 text-xs text-slate-400">
+              {state.paired
+                ? `${state.server_name} · ${state.connection_route === 'lan' ? '局域网直连' : '远程加速'}${state.rtt_ms ? ` · ${state.rtt_ms}ms` : ''}`
+                : 'Windows 同步伴侣 · 等待配对 Mac'}
+            </p>
+          </div>
         </div>
         <div className="flex flex-col items-end gap-1.5">
           <div className="flex items-center gap-2">
-            {state.moonlight_running && !state.moonlight_focused && (
+            {state.moonlight_running && !state.moonlight_focused ? (
               <button
                 type="button"
                 onClick={returnToRemote}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500">
                 <Monitor size={13} />回到远程画面
               </button>
+            ) : state.paired && (
+              <button
+                type="button"
+                disabled={state.setup_status.stream_launching}
+                onClick={launchRemoteStream}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50">
+                <Monitor size={13} />{state.setup_status.stream_launching ? '正在连接…' : '连接我的 Mac'}
+              </button>
             )}
             <Badge connected={connected}>{connectionLabel(state.sync_state)}</Badge>
           </div>
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={reopenOnboarding}
+              className="rounded-full bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700">
+              重新运行引导
+            </button>
             <Badge connected={isPro}>{licenseBadgeLabel(state)}</Badge>
             <Badge connected={state.paired}>{state.paired ? '严格证书 Pinning' : 'TOFU / 指纹预检'}</Badge>
           </div>
@@ -177,30 +178,57 @@ export default function App() {
       {!inWebView && <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">普通浏览器预览模式；请从 SunDeck 托盘打开设置页以控制真实服务。</div>}
       {state.last_error && <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs leading-relaxed text-rose-200"><span className="mr-2 font-mono text-rose-300">{state.last_error_code}</span>{state.last_error}</div>}
 
-      <Card
-        title="四步快速配置向导 (Onboarding)"
-        icon={<ListChecks size={17} className="text-blue-400" />}
+      <Card title="连接与画质场景" icon={<ListChecks size={17} className="text-blue-400" />}
         right={
-          <button type="button" onClick={() => setShowOnboarding(v => !v)}
-            className="inline-flex items-center gap-1 rounded-lg bg-slate-900/60 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700/60">
-            {showOnboarding ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            {showOnboarding ? '收起' : '展开'}
-          </button>
+          state.setup_status.reconnect_pending && (
+            <button
+              type="button"
+              disabled={state.setup_status.stream_launching}
+              onClick={reconnectRemoteStream}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50">
+              <RefreshCw size={12} />立即重连生效
+            </button>
+          )
         }>
-        {showOnboarding ? <div className="grid gap-2.5 sm:grid-cols-2">
-          {onboardingSteps.map(step => (
-            <div key={step.title} className="rounded-xl border border-slate-700/60 bg-slate-900/45 p-3.5">
-              <div className="flex items-center gap-2 text-xs font-semibold">
-                <span className={`flex size-4 shrink-0 items-center justify-center rounded-full ${step.done ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}`}>
-                  {step.done ? <Check size={11} /> : '·'}
-                </span>
-                <span className={step.done ? 'text-slate-100' : 'text-amber-100'}>{step.title}</span>
-              </div>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">{step.detail}</p>
-              {step.action && <div className="mt-3">{step.action}</div>}
-            </div>
-          ))}
-        </div> : <p className="text-xs text-slate-400">向导已收起，随时可点击右上角展开核对 Moonlight 与配对步骤。</p>}
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            onClick={() => setQualityPreset('office')}
+            className={`rounded-xl border p-3.5 text-left transition-colors ${state.quality_preset === 'office' ? 'border-blue-400 bg-blue-500/15' : 'border-slate-700/60 bg-slate-900/45'}`}>
+            <div className="text-xs font-semibold text-slate-100">办公 / 写代码（文字超清晰）</div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              {state.setup_status.yuv444_degraded_to_420
+                ? '当前显卡已自动匹配高码率流畅高清模式，确保低延迟跟手。'
+                : '优先锐利文字边缘与桌面清晰度，搭配高刷低延迟优化。'}
+            </p>
+          </button>
+          <button
+            type="button"
+            onClick={() => setQualityPreset('smooth')}
+            className={`rounded-xl border p-3.5 text-left transition-colors ${state.quality_preset === 'smooth' ? 'border-blue-400 bg-blue-500/15' : 'border-slate-700/60 bg-slate-900/45'}`}>
+            <div className="text-xs font-semibold text-slate-100">影音 / 省流量（更流畅）</div>
+            <p className="mt-1 text-[11px] text-slate-400">降低网络带宽占用，外出跨网或弱网环境下更顺滑。</p>
+          </button>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-900/50 px-3.5 py-2.5 text-xs text-slate-300">
+          <span>
+            刷新率策略：{state.refresh_policy === 'auto_high'
+              ? `自动对齐高刷（本机 ${state.monitor_refresh_hz >= 120 ? '120Hz' : `${state.monitor_refresh_hz}Hz`}）`
+              : '锁定 60Hz'}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAdvancedStreamOptions({
+                vsync_override: state.vsync_override,
+                frame_pacing_override: state.frame_pacing_override,
+                refresh_policy: state.refresh_policy === 'auto_high' ? 'lock_60' : 'auto_high',
+              })}
+              className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700">
+              切换为{state.refresh_policy === 'auto_high' ? '锁定 60Hz' : '自动高刷'}
+            </button>
+          </div>
+        </div>
       </Card>
 
       <Card title="跨设备配对与连接" icon={<Link2 size={17} className="text-blue-400" />}>
@@ -436,8 +464,74 @@ export default function App() {
         })}</div></div>}
       </Card>
 
-      <Card title="只读运行状态" icon={<MonitorCheck size={17} className="text-blue-400" />}>
+      <Card title="高级与诊断" icon={<MonitorCheck size={17} className="text-blue-400" />}
+        right={
+          <button type="button" onClick={() => setShowAdvancedDiagnostics(v => !v)}
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-900/60 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700/60">
+            {showAdvancedDiagnostics ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {showAdvancedDiagnostics ? '收起' : '展开'}
+          </button>
+        }>
         <div className="flex items-center justify-between text-xs"><span className="text-slate-400">Moonlight.exe 前台焦点</span><Badge connected={state.moonlight_focused}>{state.moonlight_focused ? '已聚焦' : '未聚焦'}</Badge></div>
+        {showAdvancedDiagnostics && (
+          <div className="mt-4 space-y-3 border-t border-slate-700/60 pt-4 text-xs">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="font-medium text-slate-200">自定义 Moonlight.exe 路径</p>
+                <p className="mt-0.5 font-mono text-[11px] text-slate-400">{state.moonlight_path || '未检测到'}</p>
+              </div>
+              <button type="button" onClick={chooseMoonlightPath}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-slate-700">
+                <FolderOpen size={12} />选择路径
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="font-medium text-slate-200">垂直同步（V-Sync）</p>
+                <p className="mt-0.5 text-[11px] text-slate-400">默认关闭以换取最低鼠标跟手延迟；仅在画面撕裂敏感时开启。</p>
+              </div>
+              <Toggle
+                checked={state.vsync_override}
+                onChange={(v) => setAdvancedStreamOptions({
+                  vsync_override: v,
+                  frame_pacing_override: state.frame_pacing_override,
+                  refresh_policy: state.refresh_policy,
+                })}
+                label="垂直同步 V-Sync"
+              />
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="font-medium text-slate-200">帧平滑缓冲（Frame Pacing）</p>
+                <p className="mt-0.5 text-[11px] text-slate-400">默认关闭以消除 1–2 帧排队延迟。</p>
+              </div>
+              <Toggle
+                checked={state.frame_pacing_override}
+                onChange={(v) => setAdvancedStreamOptions({
+                  vsync_override: state.vsync_override,
+                  frame_pacing_override: v,
+                  refresh_policy: state.refresh_policy,
+                })}
+                label="帧平滑 Frame Pacing"
+              />
+            </div>
+            <div className="rounded-xl bg-slate-900/50 p-3 text-[11px] leading-relaxed text-slate-400">
+              <p className="font-medium text-slate-200">硬件解码与延迟自检</p>
+              <p className="mt-1">显卡：{state.gpu_capability.adapter_name || '未知'}（{state.gpu_capability.detail}）</p>
+              <p className="mt-1">在远程画面中按 <span className="font-mono text-slate-200">Ctrl + Alt + Shift + S</span> 可查看 Video decoder（硬解）、Decoding time（&lt;3ms）、Network latency 与 Incoming FPS。</p>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[11px] text-slate-400">已自动备份原 Moonlight 注册表，可随时还原。</span>
+              <button
+                type="button"
+                disabled={!state.setup_status.moonlight_backup_exists}
+                onClick={restoreMoonlightBackup}
+                className="rounded-lg border border-slate-600 px-3 py-1.5 text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-40">
+                还原 Moonlight 原配置
+              </button>
+            </div>
+          </div>
+        )}
         <p className="mt-3 text-xs leading-relaxed text-slate-500">Win→Mac 键位改写已由 Mac 端 B2 引擎全权处理。Windows 端不安装键盘钩子、不调用输入注入，也不挂接 Moonlight.exe。</p>
       </Card>
 

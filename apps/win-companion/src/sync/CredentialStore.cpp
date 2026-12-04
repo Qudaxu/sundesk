@@ -69,6 +69,9 @@ std::optional<SyncCredentials> CredentialStore::Load() const {
     result.port = value.at("port").get<std::uint16_t>();
     result.cert_sha256 = value.at("cert_sha256").get<std::string>();
     result.client_id = value.at("client_id").get<std::string>();
+    if (value.contains("network_profile") && !value.at("network_profile").is_null()) {
+        result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
+    }
     Require(result.token.size() >= 43 && result.token.size() <= 128, "invalid stored token");
     Require(Sha256::IsLowerHexDigest(result.cert_sha256), "invalid stored certificate fingerprint");
     Require(!result.server_id.empty() && !result.client_id.empty(), "invalid stored device identifiers");
@@ -79,13 +82,16 @@ std::optional<SyncCredentials> CredentialStore::Load() const {
 void CredentialStore::Save(const SyncCredentials& credentials) const {
     Require(credentials.token.size() >= 43, "invalid pairing token");
     Require(Sha256::IsLowerHexDigest(credentials.cert_sha256), "invalid certificate fingerprint");
-    const nlohmann::json value = {{"token", credentials.token},
-                                  {"server_id", credentials.server_id},
-                                  {"server_name", credentials.server_name},
-                                  {"host", credentials.host},
-                                  {"port", credentials.port},
-                                  {"cert_sha256", credentials.cert_sha256},
-                                  {"client_id", credentials.client_id}};
+    nlohmann::json value = {{"token", credentials.token},
+                            {"server_id", credentials.server_id},
+                            {"server_name", credentials.server_name},
+                            {"host", credentials.host},
+                            {"port", credentials.port},
+                            {"cert_sha256", credentials.cert_sha256},
+                            {"client_id", credentials.client_id}};
+    if (credentials.network_profile) {
+        value["network_profile"] = ToJson(*credentials.network_profile);
+    }
     auto plain = value.dump();
     DATA_BLOB plainBlob{static_cast<DWORD>(plain.size()),
                         reinterpret_cast<BYTE*>(plain.data())};

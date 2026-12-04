@@ -1,0 +1,314 @@
+import Foundation
+import Security
+
+public protocol SunshineCredentialStoring: Sendable {
+    func loadCredentials() -> SunshineCredentials?
+    func saveCredentials(_ credentials: SunshineCredentials) throws
+    func deleteCredentials() throws
+}
+
+public struct KeychainSunshineCredentialStore: SunshineCredentialStoring {
+    public static let defaultService = "com.sundeck.sunshine.api"
+
+    public let service: String
+    private let allowEnvironmentOverride: Bool
+
+    public init(service: String = KeychainSunshineCredentialStore.defaultService, allowEnvironmentOverride: Bool = true) {
+        self.service = service
+        self.allowEnvironmentOverride = allowEnvironmentOverride
+    }
+
+    public func loadCredentials() -> SunshineCredentials? {
+        if allowEnvironmentOverride {
+            let env = ProcessInfo.processInfo.environment
+            if let user = env["SUNDECK_SUNSHINE_USERNAME"],
+               let pass = env["SUNDECK_SUNSHINE_PASSWORD"],
+               !user.isEmpty, !pass.isEmpty {
+                return SunshineCredentials(username: user, password: pass)
+            }
+        }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let dict = item as? [String: Any],
+              let username = dict[kSecAttrAccount as String] as? String,
+              let passwordData = dict[kSecValueData as String] as? Data,
+              let password = String(data: passwordData, encoding: .utf8),
+              !username.isEmpty, !password.isEmpty else {
+            return nil
+        }
+        return SunshineCredentials(username: username, password: password)
+    }
+
+    public func saveCredentials(_ credentials: SunshineCredentials) throws {
+        guard !credentials.username.isEmpty, !credentials.password.isEmpty,
+              let passwordData = credentials.password.data(using: .utf8) else {
+            throw NSError(
+                domain: "com.sundeck.sunshine",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Sunshine 凭据不能为空。"]
+            )
+        }
+
+        // Remove any prior item for this service so account renames stay clean.
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: credentials.username,
+            kSecValueData as String: passwordData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(
+                domain: "com.sundeck.sunshine",
+                code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "写入钥匙串失败（OSStatus \(status)）。"]
+            )
+        }
+    }
+
+    public func deleteCredentials() throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw NSError(
+                domain: "com.sundeck.sunshine",
+                code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "删除钥匙串凭据失败（OSStatus \(status)）。"]
+            )
+        }
+    }
+}
+
+public enum SunshineAuthProbeState: Equatable, Sendable {
+    case authenticated
+    case unconfigured
+    case unauthorized
+    case unreachable
+}
+
+public protocol SunshineRESTTransport: Sendable {
+    func send(_ request: URLRequest) async throws -> (data: Data, statusCode: Int)
+}
+
+public struct DefaultSunshineRESTTransport: SunshineRESTTransport {
+    public init() {}
+
+    public func send(_ request: URLRequest) async throws -> (data: Data, statusCode: Int) {
+        let session = URLSession(
+            configuration: .ephemeral,
+            delegate: LocalhostSelfSignedTrustDelegate(),
+            delegateQueue: nil
+        )
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return (data, code)
+    }
+}
+
+/// Official local Sunshine REST API client (`https://127.0.0.1:47990`).
+/// Never logs Basic Auth headers, passwords, or pairing PINs.
+public final class SunshineAPIClient: @unchecked Sendable {
+    public static let defaultBaseURL = URL(string: "https://127.0.0.1:47990")!
+
+    private let baseURL: URL
+    private let credentialStore: SunshineCredentialStoring
+    private let transport: SunshineRESTTransport
+    private let logger: StructuredLogger?
+
+    public init(
+        baseURL: URL = SunshineAPIClient.defaultBaseURL,
+        credentialStore: SunshineCredentialStoring = KeychainSunshineCredentialStore(),
+        transport: SunshineRESTTransport = DefaultSunshineRESTTransport(),
+        logger: StructuredLogger? = nil
+    ) {
+        self.baseURL = baseURL
+        self.credentialStore = credentialStore
+        self.transport = transport
+        self.logger = logger
+    }
+
+    public func probeAuthState() async -> SunshineAuthProbeState {
+        guard let url = URL(string: "/api/config", relativeTo: baseURL) else {
+            return .unreachable
+        }
+        var request = URLRequest(url: url, timeoutInterval: 3.0)
+        request.httpMethod = "GET"
+        if let creds = credentialStore.loadCredentials(),
+           let authData = "\(creds.username):\(creds.password)".data(using: .utf8) {
+            request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, statusCode) = try await transport.send(request)
+            if (200..<300).contains(statusCode) {
+                return .authenticated
+            }
+            if statusCode == 401 || statusCode == 403 {
+                if let body = String(data: data, encoding: .utf8)?.lowercased(),
+                   body.contains("create") || body.contains("setup") || body.contains("first") {
+                    return .unconfigured
+                }
+                return .unauthorized
+            }
+            return .unreachable
+        } catch {
+            return .unreachable
+        }
+    }
+
+    public func restartSunshine(credentials: SunshineCredentials? = nil) async -> Result<Void, IPCErrorResponse> {
+        guard let creds = credentials ?? credentialStore.loadCredentials() else {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "未在钥匙串找到 Sunshine 本地凭据，请手动重启远程画面服务。"
+            ))
+        }
+        guard let url = URL(string: "/api/restart", relativeTo: baseURL),
+              let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "无效的 Sunshine 本地 API 地址或凭据。"
+            ))
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 4.0)
+        request.httpMethod = "POST"
+        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (_, statusCode) = try await transport.send(request)
+            if (200..<300).contains(statusCode) {
+                logger?.info("sunshine.api_restart", "Triggered Sunshine restart via local REST API.")
+                return .success(())
+            }
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "Sunshine 本地重启接口返回状态码 \(statusCode)。",
+                retryable: true
+            ))
+        } catch {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "连接本机 Sunshine 服务失败，请确认其正在运行。",
+                retryable: true
+            ))
+        }
+    }
+
+    public func submitPairingPin(
+        pin: String,
+        clientName: String,
+        credentials: SunshineCredentials? = nil
+    ) async -> Result<Void, IPCErrorResponse> {
+        guard pin.count == 4, pin.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "Moonlight 配对码必须为 4 位数字。"
+            ))
+        }
+        let trimmedName = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, trimmedName.count <= 128 else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "设备名称长度无效。"
+            ))
+        }
+        guard let creds = credentials ?? credentialStore.loadCredentials() else {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "Mac 端尚未保存 Sunshine 本地管理凭据，无法自动代提交配对码。",
+                retryable: false
+            ))
+        }
+        guard let url = URL(string: "/api/pin", relativeTo: baseURL),
+              let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "无效的 Sunshine API 地址。"
+            ))
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 5.0)
+        request.httpMethod = "POST"
+        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "pin": pin,
+            "name": trimmedName
+        ])
+
+        do {
+            let (data, statusCode) = try await transport.send(request)
+            if (200..<300).contains(statusCode) {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let ok = obj["status"] as? Bool, !ok {
+                    return .failure(IPCErrorResponse(
+                        code: .authPinInvalid,
+                        message: "Sunshine 未接受该 4 位配对码，请重试。",
+                        retryable: true
+                    ))
+                }
+                logger?.info("sunshine.api_pin_submitted", "Submitted Moonlight 4-digit PIN to local Sunshine REST API.", fields: [
+                    "client_name": .string(trimmedName)
+                ])
+                return .success(())
+            }
+            if statusCode == 401 || statusCode == 403 {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                    retryable: false
+                ))
+            }
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "Sunshine 配对接口返回状态码 \(statusCode)。",
+                retryable: true
+            ))
+        } catch {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "无法连接到本机 Sunshine 服务。",
+                retryable: true
+            ))
+        }
+    }
+}
+
+private final class LocalhostSelfSignedTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let host = challenge.protectionSpace.host as String?,
+           (host == "127.0.0.1" || host == "localhost" || host == "::1"),
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}

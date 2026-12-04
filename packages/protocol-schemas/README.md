@@ -11,6 +11,7 @@ See [docs/PROTOCOL.md](../../docs/PROTOCOL.md) for wire transport, TLS pinning, 
 | `common-error.schema.json` | Canonical `ErrorCode` enum, `ErrorDetail`, and `ErrorResponse` envelope |
 | `ipc.schema.json` | Local Unix Domain Socket IPC (`session_start`, `session_stop`, `status`) |
 | `pairing.schema.json` | 6-digit PIN pairing (`POST /api/v1/pair`) and server status (`GET /api/v1/status`, including `license_key` & V1.0 capabilities) |
+| `sunshine-pair.schema.json` | Bearer-authenticated Sunshine 4-digit PIN proxy (`POST /api/v1/sunshine/pair`) |
 | `clipboard.schema.json` | WebSocket clipboard sync frames (`clipboard_sync` with text & HTTP Blob image ref, `clipboard_ack`, `ping`, `pong`, `error`) |
 | `remote-control.schema.json` | WebSocket remote control & host state sync frames (`remote_control_request`, `remote_state_sync`) |
 | `file-transfer.schema.json` | WebSocket Mac → Win file delivery signaling (`file_offer`, `file_transfer_ack`) paired with `GET /api/v1/files/download/<transfer_id>` |

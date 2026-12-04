@@ -186,6 +186,8 @@ public enum HTTPResponseBuilder {
         case 422: return "Unprocessable Entity"
         case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
+        case 502: return "Bad Gateway"
+        case 503: return "Service Unavailable"
         case 507: return "Insufficient Storage"
         default: return "OK"
         }

@@ -1,0 +1,97 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace sundeck::setup {
+
+enum class QualityPreset {
+    Office,
+    Smooth
+};
+
+enum class RefreshRatePolicy {
+    AutoHighRefresh,
+    Lock60
+};
+
+struct MonitorMetrics {
+    int width = 1920;
+    int height = 1080;
+    int refresh_hz = 60;
+};
+
+struct GpuDecodeCapability {
+    bool hevc_hw_decode = false;
+    bool hevc_444_hw_decode = false;
+    std::string adapter_name;
+    std::string detail;
+};
+
+struct StreamPresetOptions {
+    QualityPreset quality = QualityPreset::Office;
+    RefreshRatePolicy refresh_policy = RefreshRatePolicy::AutoHighRefresh;
+    bool vsync_override = false;
+    bool frame_pacing_override = false;
+    bool capture_sys_keys_always = false;
+};
+
+struct MoonlightTargetSettings {
+    int window_mode = 1;       // 1 = Borderless Fullscreen (WM_FULLSCREEN_DESKTOP)
+    int capture_sys_keys = 1;  // 1 = CSK_AUTO (Fullscreen), 2 = CSK_ALWAYS
+    bool abs_mouse_mode = true;
+    bool vsync = false;
+    bool frame_pacing = false;
+    int fps = 60;
+    int width = 1920;
+    int height = 1080;
+    bool yuv444 = false;
+    int bitrate_kbps = 20000;
+    bool yuv444_degraded_to_420 = false;
+};
+
+using RegistryValue = std::variant<std::string, std::uint32_t>;
+using RegistrySnapshot = std::map<std::string, RegistryValue>;
+
+struct RegistryChange {
+    std::string key;
+    std::optional<RegistryValue> before;
+    RegistryValue after;
+};
+
+[[nodiscard]] std::string QualityPresetToString(QualityPreset preset);
+[[nodiscard]] QualityPreset QualityPresetFromString(std::string_view value);
+[[nodiscard]] std::string RefreshPolicyToString(RefreshRatePolicy policy);
+[[nodiscard]] RefreshRatePolicy RefreshPolicyFromString(std::string_view value);
+
+[[nodiscard]] MoonlightTargetSettings ComputeMoonlightTargetSettings(
+    const MonitorMetrics& monitor,
+    const StreamPresetOptions& options,
+    const GpuDecodeCapability& gpu,
+    bool isLanConnection);
+
+[[nodiscard]] RegistrySnapshot TargetRegistryValues(const MoonlightTargetSettings& settings);
+[[nodiscard]] std::vector<RegistryChange> ComputeRegistryDiff(
+    const RegistrySnapshot& existing,
+    const RegistrySnapshot& target);
+
+[[nodiscard]] std::string SerializeRegistryBackupJson(const RegistrySnapshot& snapshot);
+[[nodiscard]] RegistrySnapshot DeserializeRegistryBackupJson(std::string_view jsonText);
+
+[[nodiscard]] bool IsSafeCliHost(std::string_view host);
+[[nodiscard]] bool IsSafeCliAppName(std::string_view appName);
+
+[[nodiscard]] std::vector<std::string> BuildMoonlightStreamArgs(
+    const std::string& host,
+    const std::string& appName,
+    const MoonlightTargetSettings& settings);
+
+[[nodiscard]] std::vector<std::string> BuildMoonlightPairArgs(const std::string& host);
+
+[[nodiscard]] std::optional<std::string> ExtractMoonlightFourDigitPin(std::string_view output);
+
+}  // namespace sundeck::setup

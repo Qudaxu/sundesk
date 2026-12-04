@@ -147,6 +147,19 @@ ServerStatusResponse SyncHttpClient::Status(const SyncCredentials& credentials) 
     return ServerStatusResponseFromJson(nlohmann::json::parse(Text(response.body)));
 }
 
+SunshinePairResponse SyncHttpClient::SubmitSunshinePin(
+    const SyncCredentials& credentials,
+    const std::string& pin,
+    const std::string& clientName) {
+    SunshinePairRequest req{pin, clientName};
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const auto response = Perform(credentials.Target(), tls, "POST", "/api/v1/sunshine/pair",
+                                  credentials.token, "application/json",
+                                  Bytes(ToJson(req).dump()));
+    CheckStatus(response);
+    return SunshinePairResponseFromJson(nlohmann::json::parse(Text(response.body)));
+}
+
 BlobUploadResponse SyncHttpClient::UploadBlob(const SyncCredentials& credentials,
                                               const std::vector<std::byte>& bytes,
                                               const std::string& mime,
