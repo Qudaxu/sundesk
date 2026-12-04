@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "sync/ProtocolMessages.hpp"
+#include "sync/SyncError.hpp"
 
 using namespace sundeck::sync;
 using nlohmann::json;
@@ -284,4 +285,35 @@ TEST_CASE("file_offer file_transfer_ack and v1.0 error codes validate strictly")
         const auto err = ErrorDetailFromJson(json{{"code", code}, {"message", "ok"}, {"retryable", false}});
         REQUIRE(err.code == code);
     }
+}
+
+TEST_CASE("successful remote state sync clears only recovered remote control errors") {
+    std::string code = "PROTO_BAD_REQUEST";
+    std::string message = "Unsupported WebSocket frame type 'remote_control_request'.";
+
+    ClearRecoveredRemoteControlError("rejected", code, message);
+    REQUIRE(code == "PROTO_BAD_REQUEST");
+    REQUIRE_FALSE(message.empty());
+
+    ClearRecoveredRemoteControlError("sync", code, message);
+    REQUIRE(code.empty());
+    REQUIRE(message.empty());
+
+    code = "CONTROL_DISPLAY_NOT_ACTIVE";
+    message = "The virtual display is not active.";
+    ClearRecoveredRemoteControlError("applied", code, message);
+    REQUIRE(code.empty());
+    REQUIRE(message.empty());
+
+    code = "PROTO_BAD_REQUEST";
+    message = "Invalid clipboard_sync payload.";
+    ClearRecoveredRemoteControlError("sync", code, message);
+    REQUIRE(code == "PROTO_BAD_REQUEST");
+    REQUIRE(message == "Invalid clipboard_sync payload.");
+
+    code = "FILE_OFFER_EXPIRED";
+    message = "The file offer expired.";
+    ClearRecoveredRemoteControlError("sync", code, message);
+    REQUIRE(code == "FILE_OFFER_EXPIRED");
+    REQUIRE(message == "The file offer expired.");
 }

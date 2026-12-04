@@ -9,6 +9,7 @@ import {
   requestState, returnToRemote, sendDroppedFiles, setClipboardPaused, setDockEnabled, setHotkey,
   setMoonlightOptimized, unpair, type HotkeyState, type SundeckState,
 } from './bridge';
+import { hasDroppedDirectory } from './dock/dockHelpers';
 
 const emptyState: SundeckState = {
   ...browserPreviewState,
@@ -87,6 +88,7 @@ export default function App() {
   const [pin, setPin] = useState('');
   const [licenseInput, setLicenseInput] = useState('');
   const [showOnboarding, setShowOnboarding] = useState(true);
+  const [folderDropWarning, setFolderDropWarning] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [draft, setDraft] = useState<Omit<HotkeyState, 'label'>>({
     enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U',
@@ -306,7 +308,12 @@ export default function App() {
           选择或拖入文件后会<strong className="font-semibold">立即发送到 Mac</strong>；Mac 端发来的文件会自动流式保存到本地 <span className="font-mono">SunDeckInbox</span> 并弹出右上角通知。
         </div>
 
-        <div onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }} onDrop={e => { e.preventDefault(); sendDroppedFiles(Array.from(e.dataTransfer.files)); }}
+        <div onDragOver={e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }} onDrop={e => {
+          e.preventDefault();
+          const hasFolder = hasDroppedDirectory(e.dataTransfer);
+          setFolderDropWarning(hasFolder);
+          if (!hasFolder) sendDroppedFiles(Array.from(e.dataTransfer.files));
+        }}
           className="rounded-2xl border border-dashed border-blue-400/40 bg-blue-500/5 px-5 py-6 text-center transition-colors hover:border-blue-300/70 hover:bg-blue-500/10">
           <span className="inline-flex rounded-full bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-300">方式 1 · 在主控台拖放或选择</span>
           <UploadCloud className="mx-auto mt-3 text-blue-400" size={28} />
@@ -314,6 +321,11 @@ export default function App() {
           <p className="mx-auto mt-2 max-w-lg text-xs leading-relaxed text-slate-400">可同时拖入多个文件。若不方便拖放，点击下面按钮，在系统文件选择框中选择文件后也会立即上传。</p>
           <button type="button" onClick={chooseFiles} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"><FolderOpen size={14} />选择文件并立即上传</button>
         </div>
+        {folderDropWarning && (
+          <div className="mt-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            暂不支持直接发送文件夹，请先压缩为 ZIP 后传输
+          </div>
+        )}
 
         <div className="mt-4 rounded-xl border border-slate-700/60 bg-slate-900/45 p-4">
           <div className="flex items-start justify-between gap-4">

@@ -3,17 +3,16 @@
 > **阶段**：Phase 2 — 双向文件传输 + 右上角悬浮控制坞 + 遥控闭环  
 > **日期**：2026-12-02  
 > **前置提交**：`75b0602`（Phase 1 冻结规范与 Schema，基于 M4 基线 `30e3705`；Phase 2 已提交至 `main` 并推送，Windows 机可直接 `git pull` 拉取验收）  
-> **当前状态**：✅ **Mac 端、Schema 交叉校验、Windows 前端打包已在本机验证通过**；⏳ **Windows C++ 编译、Catch2 CTest 与双端真机联调待在 Windows 机器执行**（详见 §4 交接清单）。  
+> **当前状态**：✅ **Windows C++ 编译、51/51 Catch2 CTest 与用户确认范围内的双端真机验收已完成**；⚠️ **垂直拖拽与 Mac 定位按用户决定暂缓/保留，收尾审查另有 Mac 规格偏差未修复，暂不标记 Phase 2 无遗留关闭**（详见 §7）。
 > **实施依据**：[V1_PHASE2_PLAN.md](./V1_PHASE2_PLAN.md)、[V1_PHASE1_HANDOFF.md](./V1_PHASE1_HANDOFF.md)、[PROTOCOL.md](./PROTOCOL.md)（§3.3, §7–§9）、[V1_UX_AND_DESIGN_SPEC.md](./V1_UX_AND_DESIGN_SPEC.md)（§3, §5）、[AGENTS.md](../AGENTS.md)。
 
 ### 当前状态与未完成项总览
 
-- **已完成并验证**：Mac 端核心/UI/单测、Python Draft 2020-12 Schema 校验、Windows 前端（TypeScript + Vite）生产打包、Windows C++ 源码与 Catch2 单测源码编写及静态核查（代码已提交并推送 `origin/main`）。
-- **未完成（Phase 2 收尾门槛）**：
-  1. **Windows 机拉取最新代码**：在 Windows 构建机执行 `git pull origin main`。
-  2. **Windows C++ 编译与 CTest**：在 Windows 机运行 `scripts\build-win.ps1`，确认 MSVC `/W4 /utf-8 /permissive-` 零错误编过且 Catch2 全量通过。
-  3. **双端真机闭环验收**：按 §4.2 完成 Borderless 全屏控制坞、遥控双向同步、`SUNDECK_ENFORCE_LICENSE=1` 严格门控、双向文件传输（含 Mac `70%` 悬浮坞不遮挡）与切回桌面/恢复闭环实测。
-  4. **验收回填与封版**：将 Windows 编译/CTest/真机结果回填至本文档 §7，并勾选 [V1_PHASE2_PLAN.md](./V1_PHASE2_PLAN.md) §5 DoD 后再开启 Phase 3。
+- **已完成并验证**：Mac 端核心/UI/单测、Python Draft 2020-12 Schema 校验、Windows 前端生产打包、Windows MSVC Release 编译、Catch2 **51/51** 及用户确认范围内的双端真机闭环；Windows 侧另修复一键构建工作目录、成功遥控后旧错误残留与主控台目录 ZIP 提示。
+- **保留项与未关闭门槛**：
+  1. Mac 悬浮坞位置偏差按用户决定保留，Windows 控制坞垂直拖拽/位置记忆按用户决定暂缓，均不标为已修复或已通过。
+  2. 收尾 Spec 审查发现 Mac `.hudWindow` 样式缺项及遥控组合更新在防休眠失败时可能部分生效；遵照“不修改 Mac 代码”的决定保留，需后续单独处理。
+  3. 验收证据已回填 §7，DoD 已同步记录；在上述保留项处理或明确纳入后续版本前，不将 Phase 2 标记为无遗留关闭，不提前开启 Phase 3。
 
 ---
 
@@ -130,9 +129,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1 -Vcpkg
 
 ---
 
-## 7. Windows 本机与双端验收记录（待 Windows 机器回填）
+## 7. Windows 本机与双端验收记录（已回填）
 
-- [ ] **MSVC + CMake 编译通过**：执行记录、VS/MSVC 版本、无错误与警告确认。
-- [ ] **Catch2 v3 CTest 全量通过**：记录实测通过总数（如 `XX/XX passed`）及新增 4 组 Phase 2 测试结果。
-- [ ] **双端真机 §4.2 Checklist 全量通过**：记录 Borderless 全屏控制坞、遥控同步、`SUNDECK_ENFORCE_LICENSE=1` 严格门控与双向文件互传验收结果。
-- [ ] **收尾确认**：勾选 [V1_PHASE2_PLAN.md](./V1_PHASE2_PLAN.md) §5 DoD 检查表，并将本文件顶部状态更新为 Phase 2 已关闭。
+- [x] **MSVC + CMake 编译通过**：在仓库根目录执行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1 -VcpkgRoot D:\software\vcpkg`；环境为 Visual Studio 18 Community、MSVC `19.51.36244`（v143 / `14.51.36231`）、CMake `4.3.2`、Ninja + vcpkg `x64-windows`。最终全量构建零编译错误/警告，`SunDeckWinCompanion.exe`、`WebView2Loader.dll` 与最新 `ui\` 齐备。
+- [x] **Catch2 v3 CTest 全量通过**：最终 **51/51 passed，0 failed**（1.75s）。`ProtocolMessagesTests`、`FileDownloadReceiverTests`、`FloatingDockLayoutTests`、`SyncHttpClientTests` 四组 Phase 2 用例均通过；新增 `successful remote state sync clears only recovered remote control errors` 回归用例通过。主控台文件夹拖放为 WebView2 DOM 路径，现有 Catch2 无对应测试接缝，采用 TypeScript/Vite 生产构建与原路径真机回归验证。
+- [x] **双端真机验收（用户确认范围）**：Borderless 全屏控制坞透明、150ms 展开/800ms 收回、不抢焦点；遥控双向同步与原地 HiDPI 通过；`SUNDECK_ENFORCE_LICENSE=1` 下缩放、键位和双向文件均统一 `LICENSE_PRO_REQUIRED` 且回滚；Win→Mac、Mac→Win、目录 ZIP 提示、同名防覆盖、大文件进度/取消及 Explorer 定位通过；回 Win ↔ 回远程闭环通过。
+- [ ] **收尾确认**：Standards 审查未发现红线硬违规或 Phase 3/4 范围扩张；DoD 自动化项已勾选，真机核心结果已记录。以下保留项尚未关闭，因此不将 Phase 2 标记为无遗留完成。
+
+### 7.1 用户确认保留项与审查发现
+
+- **Mac 悬浮坞定位**：真机观察偏右下，与右缘 70% 预期存在偏差；用户明确决定“不修改 MAC 代码”，本次保持现状，仅验收与 Windows 控制坞互不遮挡。
+- **Windows 垂直拖拽**：悬停 150ms 先展开导致收起态拖拽不易触发；用户明确决定暂缓该功能与位置记忆，不标为已通过。
+- **Mac 规格偏差（未修改）**：`MacFileDropDock` 未包含计划中的 `.hudWindow`；`SyncServer` 组合更新先应用缩放/键位，后续防休眠失败时可能返回拒绝但留下部分修改，不完全满足 All-or-Nothing。需后续独立评估修复。
+- **非阻断代码气味**：评审另指出前端 Switch 重复、文件唯一命名逻辑重复及协议字符串/领域模型可进一步整理；均为后续重构建议，不影响本次已验证行为。

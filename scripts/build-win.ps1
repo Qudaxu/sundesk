@@ -100,12 +100,17 @@ if (-not $SkipFrontend) {
 # 2) CMake configure + build
 # ---------------------------------------------------------------------------
 Write-Stage "CMake configure ($Configuration, Ninja + vcpkg x64-windows)"
-& cmake --preset "win-msvc-$($Configuration.ToLower())"
-if ($LASTEXITCODE -ne 0) { Write-Error "CMake configure failed (exit $LASTEXITCODE)."; exit 1 }
+Push-Location $AppDir
+try {
+    & cmake --preset "win-msvc-$($Configuration.ToLower())"
+    if ($LASTEXITCODE -ne 0) { Write-Error "CMake configure failed (exit $LASTEXITCODE)."; exit 1 }
 
-Write-Stage 'CMake build'
-& cmake --build --preset "win-msvc-$($Configuration.ToLower())"
-if ($LASTEXITCODE -ne 0) { Write-Error "CMake build failed (exit $LASTEXITCODE)."; exit 1 }
+    Write-Stage 'CMake build'
+    & cmake --build --preset "win-msvc-$($Configuration.ToLower())"
+    if ($LASTEXITCODE -ne 0) { Write-Error "CMake build failed (exit $LASTEXITCODE)."; exit 1 }
+} finally {
+    Pop-Location
+}
 
 # ---------------------------------------------------------------------------
 # 3) Unit tests

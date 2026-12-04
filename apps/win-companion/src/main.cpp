@@ -19,6 +19,7 @@
 #include "logging/AsyncLogger.hpp"
 #include "sync/FileDownloadReceiver.hpp"
 #include "sync/SyncClientService.hpp"
+#include "sync/SyncError.hpp"
 #include "ui/AppMessages.hpp"
 #include "ui/ExplorerSelection.hpp"
 #include "ui/FloatingDockWindow.hpp"
@@ -544,6 +545,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         } else if (status == "applied" || status == "sync") {
             ctx.remoteControlFeedback = nullptr;
         }
+        sundeck::sync::ClearRecoveredRemoteControlError(status, ctx.lastErrorCode, ctx.lastError);
     } else if (type == "error") {
         ctx.lastErrorCode = event.value("code", "PROTO_INTERNAL_ERROR");
         ctx.lastError = event.value("message", "Unknown error");
