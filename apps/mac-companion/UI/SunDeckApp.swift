@@ -66,8 +66,16 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
     private var wasStreamingSession = false
 
+    private var currentBundleCLIPath: String {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else {
+            return SunshineConfigManager.defaultCLIPath
+        }
+        return bundleURL.appendingPathComponent("Contents/MacOS/sundeck-cli").path
+    }
+
     var sunshineConfigManagerInstance: SunshineConfigManager {
-        sunshineConfigManager ?? SunshineConfigManager(logger: logger)
+        sunshineConfigManager ?? SunshineConfigManager(cliExecutablePath: currentBundleCLIPath, logger: logger)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -76,7 +84,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         let logURL = StructuredLogger.defaultLogFileURL(fileName: "companion.log")
         let logger = StructuredLogger(logFileURL: logURL, component: "mac-companion")
         let licenseMgr = LicenseManager(logger: logger)
-        let sunshineMgr = SunshineConfigManager(logger: logger)
+        let sunshineMgr = SunshineConfigManager(cliExecutablePath: currentBundleCLIPath, logger: logger)
         let powerMgr = PowerAssertionManager(logger: logger)
         let manager = VirtualDisplayManager(
             powerManager: powerMgr,
