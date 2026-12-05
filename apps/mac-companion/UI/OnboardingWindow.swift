@@ -376,6 +376,9 @@ private struct OnboardingWindowView: View {
                             autoSetupPhase = .ready
                             autoSetupProgress = 1.0
                         }
+                        Button("重新输入凭据") {
+                            presentExistingCredentialEntry("请重新输入 Sunshine 管理凭据。")
+                        }
                     }
                 }
 
@@ -729,24 +732,49 @@ private struct OnboardingWindowView: View {
             autoSetupPhase = .ready
             autoSetupProgress = 1.0
             autoSetupStatusText = "本机已自动配置完成！"
-        case .failure:
-            autoSetupPhase = .ready
-            autoSetupProgress = 1.0
-            autoSetupStatusText = "配置已写入就绪，如画面未立即生效可在稍后重启远程服务。"
+        case .failure(let error):
+            if !error.error.retryable {
+                presentExistingCredentialEntry(error.error.message)
+            } else {
+                autoSetupPhase = .ready
+                autoSetupProgress = 1.0
+                autoSetupStatusText = "配置已写入就绪，如画面未立即生效可在稍后重启远程服务。"
+            }
         }
     }
 
     @MainActor
     private func saveExistingCredsAndContinue() async {
-        do {
-            try KeychainSunshineCredentialStore().saveCredentials(
-                SunshineCredentials(username: existingUser, password: existingPass)
-            )
-            existingPass = ""
-            await retryRestartSunshine()
-        } catch {
-            autoSetupPhase = .failed(error.localizedDescription)
+        let credentials = SunshineCredentials(username: existingUser, password: existingPass)
+        autoSetupPhase = .configuringHost
+        autoSetupStatusText = "正在验证 Sunshine 管理凭据…"
+
+        switch await delegate.sunshineAPIClient.probeAuthState(credentials: credentials) {
+        case .authenticated:
+            do {
+                try KeychainSunshineCredentialStore().saveCredentials(credentials)
+                existingPass = ""
+                await retryRestartSunshine()
+            } catch {
+                autoSetupPhase = .failed(error.localizedDescription)
+            }
+        case .unauthorized:
+            presentExistingCredentialEntry("Sunshine 管理凭据校验未通过，请检查用户名和密码后重试。")
+        case .unconfigured:
+            presentExistingCredentialEntry("Sunshine 尚未完成初始化，请先打开 Sunshine Web 完成设置后重试。")
+        case .unreachable:
+            presentExistingCredentialEntry("无法连接本机 Sunshine 服务，请确认其正在运行后重试。")
         }
+    }
+
+    @MainActor
+    private func presentExistingCredentialEntry(_ status: String) {
+        if existingUser.isEmpty {
+            existingUser = KeychainSunshineCredentialStore().loadCredentials()?.username ?? ""
+        }
+        existingPass = ""
+        autoSetupPhase = .needsExistingCredentials
+        autoSetupStatusText = status
     }
 
     @MainActor
@@ -757,9 +785,13 @@ private struct OnboardingWindowView: View {
             autoSetupPhase = .ready
             autoSetupProgress = 1.0
             autoSetupStatusText = "远程画面服务已重启并就绪！"
-        case .failure:
-            autoSetupPhase = .needsManualRestart
-            autoSetupStatusText = "未能自动重启服务，请确认服务正在运行后重试。"
+        case .failure(let error):
+            if !error.error.retryable {
+                presentExistingCredentialEntry(error.error.message)
+            } else {
+                autoSetupPhase = .needsManualRestart
+                autoSetupStatusText = "未能自动重启服务，请确认服务正在运行后重试。"
+            }
         }
     }
 

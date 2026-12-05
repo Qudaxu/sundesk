@@ -176,6 +176,40 @@ final class SunshineAutoSetupTests: XCTestCase {
         XCTAssertTrue(redacted.contains("--creds admin [REDACTED]"))
     }
 
+    func testProbeAuthStateUsesSuppliedCredentialsWithoutOverwritingStore() async {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "saved_user", password: "saved_pass")
+        let transport = StubRESTTransport()
+        transport.response = (Data("{}".utf8), 200)
+        let client = SunshineAPIClient(credentialStore: store, transport: transport)
+
+        let state = await client.probeAuthState(
+            credentials: SunshineCredentials(username: "entered_user", password: "entered_pass")
+        )
+
+        XCTAssertEqual(state, .authenticated)
+        let expectedAuth = Data("entered_user:entered_pass".utf8).base64EncodedString()
+        XCTAssertEqual(transport.lastRequest?.value(forHTTPHeaderField: "Authorization"), "Basic \(expectedAuth)")
+        XCTAssertEqual(store.stored, SunshineCredentials(username: "saved_user", password: "saved_pass"))
+    }
+
+    func testRestartMarksUnauthorizedCredentialsForReauthorization() async {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "saved_user", password: "wrong_pass")
+        let transport = StubRESTTransport()
+        transport.response = (Data("Unauthorized".utf8), 401)
+        let client = SunshineAPIClient(credentialStore: store, transport: transport)
+
+        let result = await client.restartSunshine()
+
+        guard case .failure(let error) = result else {
+            return XCTFail("Expected unauthorized restart to fail")
+        }
+        XCTAssertFalse(error.error.retryable)
+        XCTAssertEqual(error.error.code, .controlApplyFailed)
+        XCTAssertTrue(error.error.message.contains("重新授权"))
+    }
+
     func testSunshineAPIClientSubmitsFourDigitPinWithBasicAuth() async {
         let store = InMemoryCredentialStore()
         store.stored = SunshineCredentials(username: "sundeck_ab", password: "pw")

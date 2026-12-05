@@ -148,13 +148,13 @@ public final class SunshineAPIClient: @unchecked Sendable {
         self.logger = logger
     }
 
-    public func probeAuthState() async -> SunshineAuthProbeState {
+    public func probeAuthState(credentials: SunshineCredentials? = nil) async -> SunshineAuthProbeState {
         guard let url = URL(string: "/api/config", relativeTo: baseURL) else {
             return .unreachable
         }
         var request = URLRequest(url: url, timeoutInterval: 3.0)
         request.httpMethod = "GET"
-        if let creds = credentialStore.loadCredentials(),
+        if let creds = credentials ?? credentialStore.loadCredentials(),
            let authData = "\(creds.username):\(creds.password)".data(using: .utf8) {
             request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
         }
@@ -201,6 +201,13 @@ public final class SunshineAPIClient: @unchecked Sendable {
             if (200..<300).contains(statusCode) {
                 logger?.info("sunshine.api_restart", "Triggered Sunshine restart via local REST API.")
                 return .success(())
+            }
+            if statusCode == 401 || statusCode == 403 {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                    retryable: false
+                ))
             }
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
