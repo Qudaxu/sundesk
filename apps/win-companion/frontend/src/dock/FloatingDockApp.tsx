@@ -229,7 +229,7 @@ export default function FloatingDockApp() {
 
   return (
     <div
-      className="flex h-full w-full items-start justify-end p-1"
+      className="flex h-full w-full items-start justify-end p-1 pr-4"
       onMouseEnter={() => {
         clearCollapseTimer();
       }}

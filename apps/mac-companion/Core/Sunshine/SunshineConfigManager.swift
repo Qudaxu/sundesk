@@ -178,9 +178,12 @@ public final class SunshineConfigManager: @unchecked Sendable {
     }
 
     public var targetGlobalPrepEntry: [String: String] {
-        [
-            "do": "\(cliExecutablePath) session start",
-            "undo": "\(cliExecutablePath) session stop"
+        let shellSafePath = cliExecutablePath.range(of: #"^[A-Za-z0-9_./-]+$"#, options: .regularExpression) != nil
+        let executable = shellSafePath ? cliExecutablePath
+            : "'\(cliExecutablePath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        return [
+            "do": "\(executable) session start",
+            "undo": "\(executable) session stop"
         ]
     }
 

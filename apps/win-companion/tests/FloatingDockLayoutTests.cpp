@@ -26,21 +26,21 @@ TEST_CASE("ComputeDockWindowRect positions collapsed, expanded, and panel modes 
     REQUIRE(collapsed.y == 44);
 
     const auto expanded = ComputeDockWindowRect(DockMode::ExpandedBar, 44, 328, 40, hd100);
-    REQUIRE(expanded.width == 328);
-    REQUIRE(expanded.height == 40);
+    REQUIRE(expanded.width == 340);
+    REQUIRE(expanded.height == 52);
     REQUIRE(expanded.x == 1920 - 12 - 328);
     REQUIRE(expanded.y == 44);
 
     const DockMonitorMetrics uhd150{1920, 0, 1920 + 3840, 2160, 144};
     const auto scaledPanel = ComputeDockWindowRect(DockMode::PanelOpen, 120, 328, 300, uhd150);
-    REQUIRE(scaledPanel.width == 492);
+    REQUIRE(scaledPanel.width == 510);
     REQUIRE(scaledPanel.height == 450);
     REQUIRE(scaledPanel.x == (1920 + 3840) - 18 - 492);
     REQUIRE(scaledPanel.y == 180);
 
     const DockMonitorMetrics scale200{0, 0, 3840, 2160, 192};
     const auto toast200 = ComputeDockWindowRect(DockMode::ToastNotify, 44, 288, 58, scale200);
-    REQUIRE(toast200.width == 576);
+    REQUIRE(toast200.width == 600);
     REQUIRE(toast200.height == 116);
     REQUIRE(toast200.x == 3840 - 24 - 576);
     REQUIRE(toast200.y == 88);
@@ -48,4 +48,13 @@ TEST_CASE("ComputeDockWindowRect positions collapsed, expanded, and panel modes 
     // Tall panel near max topOffset gets clamped upward so it never overflows monitor bottom.
     const auto bottomClamped = ComputeDockWindowRect(DockMode::PanelOpen, 648, 328, 420, hd100);
     REQUIRE(bottomClamped.y + bottomClamped.height <= hd100.bottom);
+}
+
+TEST_CASE("Expanding the dock keeps the edge trigger inside its new hit area") {
+    const DockMonitorMetrics monitor{0, 0, 3120, 2080, 144};
+    const auto strip = ComputeDockWindowRect(DockMode::Collapsed, 44, 10, 52, monitor);
+    const auto expanded = ComputeDockWindowRect(DockMode::ExpandedBar, 44, 268, 40, monitor);
+    REQUIRE(expanded.x + expanded.width == strip.x + strip.width);
+    REQUIRE(expanded.y == strip.y);
+    REQUIRE(expanded.height >= strip.height);
 }

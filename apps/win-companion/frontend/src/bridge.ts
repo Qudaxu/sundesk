@@ -168,6 +168,7 @@ export interface DiscoveredLanMac {
 }
 
 export interface SetupStatusSummary {
+  sunshine_reachable: boolean | null;
   moonlight_backup_exists: boolean;
   moonlight_preset_applied: boolean;
   yuv444_degraded_to_420: boolean;
@@ -441,6 +442,7 @@ export const browserPreviewState: SundeckState = {
     detail: 'HEVC 4:4:4 hardware decode supported',
   },
   setup_status: {
+    sunshine_reachable: null,
     moonlight_backup_exists: true,
     moonlight_preset_applied: true,
     yuv444_degraded_to_420: false,

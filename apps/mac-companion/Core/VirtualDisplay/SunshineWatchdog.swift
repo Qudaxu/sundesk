@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import Security
 import Darwin
 
@@ -47,7 +48,7 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
             logMissingCredentialsHintOnce()
         }
 
-        return isSunshineProcessAlive() ? .unknown : .processDown
+        return isSunshineProcessAlive() == false ? .processDown : .unknown
     }
 
     private func logMissingCredentialsHintOnce() {
@@ -134,36 +135,41 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
             }
 
             if let data = resultData,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let currentApp = json["current_app"] as? String, !currentApp.isEmpty {
-                    return .activeStream
-                }
-                if let activeSessions = json["active_sessions"] as? Int {
-                    return activeSessions > 0 ? .activeStream : .idle
-                }
-                if let running = json["running"] as? Bool {
-                    return running ? .activeStream : .idle
-                }
-                if path == "/api/apps" {
-                    return .idle
-                }
+               let state = Self.activityState(from: data) {
+                return state
             }
         }
 
         return nil
     }
 
-    private func isSunshineProcessAlive() -> Bool {
+    static func activityState(from data: Data) -> SunshineActivityState? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let count = json["active_sessions"] as? NSNumber,
+           CFGetTypeID(count) != CFBooleanGetTypeID(),
+           let activeSessions = count as? Int, activeSessions >= 0 {
+            return activeSessions > 0 ? .activeStream : .idle
+        }
+        if let currentApp = json["current_app"] as? String, !currentApp.isEmpty {
+            return .activeStream
+        }
+        // The app catalog and configuration can be returned while a stream is active.
+        return nil
+    }
+
+    private func isSunshineProcessAlive() -> Bool? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size: Int = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
-            return false
+            return nil
         }
 
         let count = size / MemoryLayout<kinfo_proc>.stride
         var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
         guard sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) == 0 else {
-            return false
+            return nil
         }
 
         let actualCount = size / MemoryLayout<kinfo_proc>.stride

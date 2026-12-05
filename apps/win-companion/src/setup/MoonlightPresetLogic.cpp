@@ -184,6 +184,7 @@ std::vector<std::string> BuildMoonlightStreamArgs(
         "stream",
         "--display-mode",
         "borderless",
+        "--absolute-mouse",
         "--fps",
         std::to_string(std::clamp(settings.fps, 30, 240)),
         "--bitrate",

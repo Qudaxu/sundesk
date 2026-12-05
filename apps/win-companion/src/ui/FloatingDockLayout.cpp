@@ -28,16 +28,16 @@ DockWindowRect ComputeDockWindowRect(
     const int monitorLogicalH = std::max(240, static_cast<int>(std::lround(monitorPhysH / scale)));
 
     const int safeLogicalW = std::max(1, logicalWidth);
-    const int safeLogicalH = std::max(1, logicalHeight);
+    const int safeLogicalH = std::max(kDockCollapsedHeight, logicalHeight);
     const int clampedTop = ClampDockTopOffset(topOffsetLogical, monitorLogicalH);
     const int maxFinalTop = std::max(kDockDefaultTopOffset, monitorLogicalH - safeLogicalH - 12);
     const int finalLogicalTop = std::min(clampedTop, maxFinalTop);
     const int rightInsetLogical = (mode == DockMode::Collapsed) ? 0 : kDockRightMargin;
 
-    const int physW = std::min(monitorPhysW, std::max(1, static_cast<int>(std::lround(safeLogicalW * scale))));
+    const int physW = std::min(monitorPhysW,
+        static_cast<int>(std::lround((safeLogicalW + rightInsetLogical) * scale)));
     const int physH = std::min(monitorPhysH, std::max(1, static_cast<int>(std::lround(safeLogicalH * scale))));
-    const int physRightInset = static_cast<int>(std::lround(rightInsetLogical * scale));
-    const int physX = std::max(monitor.left, monitor.right - physRightInset - physW);
+    const int physX = monitor.right - physW;
     const int physY = std::max(monitor.top, monitor.top + static_cast<int>(std::lround(finalLogicalTop * scale)));
 
     return {physX, physY, physW, physH};

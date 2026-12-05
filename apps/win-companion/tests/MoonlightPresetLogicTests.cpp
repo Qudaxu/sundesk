@@ -73,12 +73,13 @@ TEST_CASE("CLI arg builder rejects shell metacharacters and builds Moonlight v6 
     s.fps = 120;
     s.bitrate_kbps = 50000;
     const auto args = BuildMoonlightStreamArgs("192.168.1.20", "Desktop", s);
-    REQUIRE(args.size() == 9);
+    REQUIRE(args.size() == 10);
     CHECK(args[0] == "stream");
     CHECK(args[1] == "--display-mode");
     CHECK(args[2] == "borderless");
-    CHECK(args[3] == "--fps");
-    CHECK(args[4] == "120");
+    CHECK(args[3] == "--absolute-mouse");
+    CHECK(args[4] == "--fps");
+    CHECK(args[5] == "120");
 
     const auto listArgs = BuildMoonlightListArgs("192.168.1.20");
     REQUIRE(listArgs.size() == 2);

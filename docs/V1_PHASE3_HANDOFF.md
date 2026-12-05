@@ -125,6 +125,8 @@ Mac 实装 Sunshine **2026.914.233613** 的新版 `/api/pin` 需要 `pairing_id`
 | Win 零接触 Moonlight 设置引导 | ⚠️ 实装 Moonlight 6.2.0 已验证路径检测、注册表备份、最佳配置写入及现有 6 位码安全连接；干净 Windows 自动装配与首次 6 位码配对未重跑。 |
 | 一键连入 + 4 位 PIN 自动代配对 | ✅ Sunshine 新版 `pairing_id` 审批与 Moonlight 6.2 持久化判定均通过；清理上游旧证书冲突后，自动完成配对、正常关闭 pair 进程并进入 Desktop 真机画面，悬浮控制坞出现。 |
 | 低延迟与 4:4:4 自检 | ⚠️ 新真机日志确认 D3D11VA 硬解、HEVC Main10、3120×2080@60；办公档约 59.4–60.1 FPS、解码 **1.26–1.35ms**、网络 **1ms**，影音档约 59.9 FPS、解码 **0.56ms**、网络 **2ms**。本机 GPU 仅 4:2:0，120 FPS/4:4:4 目标场景仍未验证。 |
-| 画质切换 + 立即重连 | ⚠️ 活动会话从影音 **20000 kbps** 切回办公后出现“立即重连生效”；点击后新日志确认 **40000 kbps**、3120×2080@60、D3D11VA。主控台共享路径通过，控制坞子面板单独操作待测。 |
-| Windows 兜底 + Tailscale 3 态 + 漫游 | ⏳ 未执行网络切换与三种状态真机组合。 |
-| 安全回滚 | ⚠️ Win 回滚再次通过：恢复 `windowmode=0`、`mouseacceleration="true"`、`vsync="true"`、`fps=120`、`bitrate=91000`，与验收前原值一致；Win 日志扫描的 Basic/Bearer、`--creds`、JSON password 与 PIN 字段均为 0 条未脱敏命中。Mac 回滚与 Mac 日志复核待执行。 |
+| 画质切换 + 立即重连 | ⚠️ 主控台从影音 **20000 kbps** 切回办公 **40000 kbps** 已通过。后续真机复测中，串流出现上下黑边，控制坞无法展开。修复后，Windows 自动化已验证控制坞展开、画质子面板和重连指令，实机鼠标操作与新会话码率待复验。 |
+| Windows 兜底 + Tailscale 3 态 + 漫游 | ⚠️ 停止 Mac 上的 Sunshine 后重新运行 Windows 引导，旧版仍显示就绪。修复后，实际 Windows WebView2 验证 Mac 离线时可延后配对，重新运行仍回到兜底界面。模拟仅 Sunshine 停止和服务恢复均得到预期引导结果。Tailscale 三态与漫游仍未实测。 |
+| 安全回滚 | ✅ Win 原注册表已恢复，Mac `diff -u sunshine.conf.bak sunshine.conf` 无输出，双端日志脱敏复核无命中。Mac 回滚后能重连，但自动准备清单曾停在“待准备”；修复后待在 Mac 重新打包复验。 |
+
+**复测版本**：Windows 标准 Release 构建和 CTest **62/62** 通过。Mac 仍需执行 `./scripts/build-mac.sh` 并用新包验证：回滚后点击“重新自动准备”，确认配置通过检查，再开启全新 Desktop 会话并至少保持 90 秒，覆盖 watchdog 原先的超时区间。若 Moonlight 捕获了本地鼠标，可用其官方快捷键 `Ctrl+Alt+Shift+Z` 释放，再操作控制坞。

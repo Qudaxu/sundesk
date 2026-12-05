@@ -74,6 +74,20 @@ private final class MockDisplayDriverForWatchdog: VirtualDisplayDriver, @uncheck
 }
 
 final class SunshineWatchdogTests: XCTestCase {
+    func testAppCatalogAndServiceConfigCannotReportAnIdleStream() {
+        let catalog = Data(#"{"status":true,"apps":[{"name":"Desktop"}]}"#.utf8)
+        let config = Data(#"{"status":true,"running":false}"#.utf8)
+        let invalidCount = Data(#"{"active_sessions":false}"#.utf8)
+        let idle = Data(#"{"active_sessions":0}"#.utf8)
+        let streaming = Data(#"{"active_sessions":1}"#.utf8)
+
+        XCTAssertNil(DefaultSunshineStatusProvider.activityState(from: catalog))
+        XCTAssertNil(DefaultSunshineStatusProvider.activityState(from: config))
+        XCTAssertNil(DefaultSunshineStatusProvider.activityState(from: invalidCount))
+        XCTAssertEqual(DefaultSunshineStatusProvider.activityState(from: idle), .idle)
+        XCTAssertEqual(DefaultSunshineStatusProvider.activityState(from: streaming), .activeStream)
+    }
+
     func testIdleTimeoutTriggersAfter30Seconds() {
         let provider = MockSunshineStatusProvider()
         provider.currentState = .idle

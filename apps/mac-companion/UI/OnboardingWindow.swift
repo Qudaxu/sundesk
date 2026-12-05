@@ -109,6 +109,7 @@ private enum AutoSetupPhase: Equatable {
     case failed(String)
 }
 
+@MainActor
 private struct OnboardingWindowView: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
@@ -131,6 +132,15 @@ private struct OnboardingWindowView: View {
     @State private var rollbackFeedback: String?
 
     private let pollTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
+
+    private var autoSetupBusy: Bool {
+        switch autoSetupPhase {
+        case .installingSunshine, .installingTailscale, .configuringHost:
+            return true
+        default:
+            return false
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -287,7 +297,7 @@ private struct OnboardingWindowView: View {
                     } else if case .failed = autoSetupPhase {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                    } else {
+                    } else if autoSetupBusy {
                         ProgressView()
                             .controlSize(.small)
                     }
@@ -352,9 +362,7 @@ private struct OnboardingWindowView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(existingUser.isEmpty || existingPass.isEmpty)
                         Button("暂时跳过") {
-                            autoSetupPhase = .ready
-                            autoSetupProgress = 1.0
-                            autoSetupStatusText = "本机画面配置已就绪"
+                            finishAutoSetup("本机画面配置已写入，远程服务凭据可稍后补充。")
                         }
                     }
                 }
@@ -373,8 +381,7 @@ private struct OnboardingWindowView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         Button("已重启，继续下一步") {
-                            autoSetupPhase = .ready
-                            autoSetupProgress = 1.0
+                            finishAutoSetup("远程画面配置已通过检查。")
                         }
                         Button("重新输入凭据") {
                             presentExistingCredentialEntry("请重新输入 Sunshine 管理凭据。")
@@ -393,6 +400,12 @@ private struct OnboardingWindowView: View {
                     .buttonStyle(.borderedProminent)
                 }
 
+            case .idle:
+                Button("重新自动准备") {
+                    startAutoSetupPipeline()
+                }
+                .buttonStyle(.borderedProminent)
+
             default:
                 EmptyView()
             }
@@ -405,12 +418,15 @@ private struct OnboardingWindowView: View {
                     Button("从备份还原原设置") {
                         do {
                             try delegate.restoreSunshineBackup()
+                            autoSetupPhase = .idle
+                            autoSetupProgress = 0
+                            autoSetupStatusText = "已还原原设置，可重新自动准备。"
                             rollbackFeedback = "已成功还原原配置。"
                         } catch {
                             rollbackFeedback = error.localizedDescription
                         }
                     }
-                    .disabled(!model.diagnostics.configAudit.backupExists)
+                    .disabled(autoSetupBusy || !model.diagnostics.configAudit.backupExists)
                     if let rollbackFeedback {
                         Text(rollbackFeedback)
                             .font(.caption2)
@@ -628,7 +644,8 @@ private struct OnboardingWindowView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(stepState.step == .autoSetup && autoSetupPhase != .ready && !model.diagnostics.sunshine.installed)
+                .disabled(stepState.step == .autoSetup &&
+                    (autoSetupPhase != .ready || !model.diagnostics.configAudit.isOfficePresetComplete))
             }
         }
         .padding(.horizontal, 24)
@@ -638,9 +655,11 @@ private struct OnboardingWindowView: View {
     // MARK: - Automation Pipeline & Polling
 
     private func startAutoSetupPipeline() {
+        guard !autoSetupBusy else { return }
         setupStartedOnce = true
+        rollbackFeedback = nil
+        autoSetupPhase = .installingSunshine
         Task { @MainActor in
-            autoSetupPhase = .installingSunshine
             autoSetupProgress = 0.2
             autoSetupStatusText = "正在检测并准备远程画面组件…"
 
@@ -729,16 +748,13 @@ private struct OnboardingWindowView: View {
         let restartRes = await delegate.sunshineAPIClient.restartSunshine()
         switch restartRes {
         case .success:
-            autoSetupPhase = .ready
-            autoSetupProgress = 1.0
-            autoSetupStatusText = "本机已自动配置完成！"
+            finishAutoSetup("本机已自动配置完成！")
         case .failure(let error):
             if !error.error.retryable {
                 presentExistingCredentialEntry(error.error.message)
             } else {
-                autoSetupPhase = .ready
-                autoSetupProgress = 1.0
-                autoSetupStatusText = "配置已写入就绪，如画面未立即生效可在稍后重启远程服务。"
+                autoSetupPhase = .needsManualRestart
+                autoSetupStatusText = "远程画面服务还未确认重启，请重试。"
             }
         }
     }
@@ -779,12 +795,12 @@ private struct OnboardingWindowView: View {
 
     @MainActor
     private func retryRestartSunshine() async {
+        autoSetupPhase = .configuringHost
+        autoSetupStatusText = "正在重新启动远程画面服务…"
         let res = await delegate.sunshineAPIClient.restartSunshine()
         switch res {
         case .success:
-            autoSetupPhase = .ready
-            autoSetupProgress = 1.0
-            autoSetupStatusText = "远程画面服务已重启并就绪！"
+            finishAutoSetup("远程画面服务已接收重启请求，配置已通过检查。")
         case .failure(let error):
             if !error.error.retryable {
                 presentExistingCredentialEntry(error.error.message)
@@ -795,16 +811,33 @@ private struct OnboardingWindowView: View {
         }
     }
 
+    @MainActor
+    private func finishAutoSetup(_ message: String) {
+        delegate.refreshDiagnostics()
+        let audit = model.diagnostics.configAudit
+        guard audit.isOfficePresetComplete else {
+            let keys = audit.presetItems.filter(\.needsChange).map(\.key).joined(separator: "、")
+            autoSetupStatusText = "画面配置尚未通过检查"
+            autoSetupPhase = .failed("请重新应用预设。待检查的配置项：\(keys)")
+            return
+        }
+        autoSetupPhase = .ready
+        autoSetupProgress = 1.0
+        autoSetupStatusText = message
+    }
+
     private func handlePollingTick() {
         switch stepState.step {
         case .autoSetup:
-            if case .waitingSunshineBrowserInstall = autoSetupPhase, model.diagnostics.sunshine.installed {
+            if autoSetupPhase == .ready && !model.diagnostics.configAudit.isOfficePresetComplete {
+                finishAutoSetup(autoSetupStatusText)
+            } else if case .waitingSunshineBrowserInstall = autoSetupPhase, model.diagnostics.sunshine.installed {
                 continueAfterSunshineReady()
             } else if case .waitingTailscaleLogin = autoSetupPhase {
                 Task { @MainActor in
                     let ts = await delegate.dependencyInstaller.detectTailscaleStatus()
                     tailscaleStatus = ts
-                    if ts.isReady {
+                    if ts.isReady && autoSetupPhase == .waitingTailscaleLogin {
                         await runSilentHostConfiguration()
                     }
                 }

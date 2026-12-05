@@ -2,6 +2,20 @@ import XCTest
 @testable import SunDeckCore
 
 final class SunshineConfigManagerTests: XCTestCase {
+    func testPrepCommandQuotesCLIPathInRenamedAppBundle() {
+        let manager = SunshineConfigManager(
+            cliExecutablePath: "/Applications/SunDeck Test's.app/Contents/MacOS/sundeck-cli"
+        )
+        XCTAssertEqual(
+            manager.targetGlobalPrepEntry["do"],
+            #"'/Applications/SunDeck Test'\''s.app/Contents/MacOS/sundeck-cli' session start"#
+        )
+        XCTAssertEqual(
+            manager.targetGlobalPrepEntry["undo"],
+            #"'/Applications/SunDeck Test'\''s.app/Contents/MacOS/sundeck-cli' session stop"#
+        )
+    }
+
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sunshine-test-\(UUID().uuidString)", isDirectory: true)

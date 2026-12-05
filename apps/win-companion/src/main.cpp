@@ -43,6 +43,7 @@ constexpr wchar_t kHiddenWindowClass[] = L"SunDeckMainWindow";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\SunDeckWinCompanion.SingleInstance";
 constexpr UINT kFocusTimer = 1;
 constexpr UINT kDiscoveryTimer = 2;
+constexpr unsigned short kSunshineStreamPort = 47984;
 
 struct HotkeySettings {
     bool enabled = false;
@@ -96,6 +97,10 @@ struct AppContext {
     std::string lastError;
     std::string lastErrorCode;
     bool onboardingCompleted = false;
+    std::optional<bool> onboardingSunshineReachable;
+    bool onboardingProbeInFlight = false;
+    std::thread onboardingProbeWorker;
+    bool macScanInFlight = false;
     std::string qualityPreset = "office";
     std::string refreshPolicy = "auto_high";
     bool vsyncOverride = false;
@@ -262,6 +267,8 @@ nlohmann::json AppContext::BuildStateJson() const {
                                  {"adapter_name", gpuCapability.adapter_name},
                                  {"detail", gpuCapability.detail}}},
             {"setup_status", {
+                {"sunshine_reachable", onboardingSunshineReachable
+                    ? nlohmann::json(*onboardingSunshineReachable) : nlohmann::json(nullptr)},
                 {"moonlight_backup_exists", moonlightBackupExists},
                 {"moonlight_preset_applied", moonlightPresetApplied},
                 {"yuv444_degraded_to_420", moonlightPresetDegraded420},
@@ -547,7 +554,33 @@ void RunMoonlightInstallAndOptimize(AppContext& ctx) {
     });
 }
 
+void ProbeOnboardingSunshine(AppContext& ctx) {
+    if (ctx.onboardingCompleted || ctx.onboardingProbeInFlight || !ctx.paired ||
+        ctx.syncState != "connected" || ctx.host.empty()) {
+        return;
+    }
+    ctx.onboardingProbeInFlight = true;
+    if (ctx.onboardingProbeWorker.joinable()) ctx.onboardingProbeWorker.join();
+    ctx.onboardingProbeWorker = std::thread([&ctx, host = ctx.host, clientId = ctx.clientId] {
+        const bool reachable = sundeck::setup::LanDiscovery::ProbeHostPort(
+            host, kSunshineStreamPort, 700);
+        PostMainTask(ctx, [&ctx, host, clientId, reachable] {
+            ctx.onboardingProbeInFlight = false;
+            if (ctx.onboardingCompleted || ctx.syncState != "connected" ||
+                ctx.host != host || ctx.clientId != clientId) {
+                return;
+            }
+            if (ctx.onboardingSunshineReachable != reachable) {
+                ctx.onboardingSunshineReachable = reachable;
+                RefreshUi(ctx);
+            }
+        });
+    });
+}
+
 void ScanMacsAndTailscale(AppContext& ctx) {
+    if (ctx.macScanInFlight) return;
+    ctx.macScanInFlight = true;
     ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
     RefreshUi(ctx);
     SpawnSetupWorker(ctx, [&ctx] {
@@ -568,6 +601,7 @@ void ScanMacsAndTailscale(AppContext& ctx) {
         }
         const auto eval = sundeck::setup::EvaluateTailscaleThreeState(snap, reachableIp, reachableName);
         PostMainTask(ctx, [&ctx, snap, eval] {
+            ctx.macScanInFlight = false;
             ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
             switch (eval.state) {
                 case sundeck::setup::TailscaleThreeState::NotInstalled:
@@ -842,8 +876,10 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             RefreshUi(ctx);
         } else if (type == "reopen_onboarding") {
             ctx.onboardingCompleted = false;
+            ctx.onboardingSunshineReachable.reset();
             SaveSettings(ctx);
             RefreshUi(ctx);
+            ProbeOnboardingSunshine(ctx);
         } else if (type == "open_external_url") {
             sundeck::setup::DependencyInstaller::OpenExternalUrl(message.at("url").get<std::string>());
         }
@@ -915,11 +951,13 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     } else if (type == "network_profile") {
         ctx.networkProfile = event.at("network_profile");
     } else if (type == "connection_route") {
+        if (event.value("host", ctx.host) != ctx.host) ctx.onboardingSunshineReachable.reset();
         ctx.host = event.value("host", ctx.host);
         ctx.connectionRoute = event.value("route", ctx.connectionRoute);
     } else if (type == "sync_state") {
         ctx.syncState = event.value("state", "disconnected");
         if (ctx.syncState != "connected") ctx.rttMs.reset();
+        if (ctx.syncState != "connected") ctx.onboardingSunshineReachable.reset();
         if (event.contains("code") && !event.at("code").get<std::string>().empty()) {
             ctx.lastErrorCode = event.at("code").get<std::string>();
         }
@@ -1131,6 +1169,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     RefreshUi(*ctx);
                 }
             } else if (wParam == kDiscoveryTimer) {
+                ProbeOnboardingSunshine(*ctx);
                 bool needRefresh = false;
                 if (ctx->moonlightPath.empty()) {
                     if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
@@ -1307,6 +1346,7 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
         }
         ctx.setupWorkers.clear();
     }
+    if (ctx.onboardingProbeWorker.joinable()) ctx.onboardingProbeWorker.join();
     ctx.dock.reset();
     ctx.settings.reset();
     ctx.sync.reset();

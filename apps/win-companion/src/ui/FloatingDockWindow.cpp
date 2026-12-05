@@ -321,10 +321,11 @@ void FloatingDockWindow::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
         return;
     }
     if (type == "dock_resize") {
+        if (mode_ == DockMode::Hidden) return;
         const auto nextMode = ParseDockMode(msg.value("mode", "collapsed"));
         const int w = msg.value("width", kDockCollapsedWidth);
         const int h = msg.value("height", kDockCollapsedHeight);
-        SetVisibleMode(nextMode, w, h);
+        if (nextMode != DockMode::Hidden) SetVisibleMode(nextMode, w, h);
         return;
     }
     if (type == "dock_set_top_offset") {

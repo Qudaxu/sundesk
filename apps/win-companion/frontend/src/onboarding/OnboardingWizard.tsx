@@ -13,8 +13,6 @@ interface OnboardingWizardProps {
   state: SundeckState;
 }
 
-type WizardStep = 1 | 2 | 3;
-
 function isTailscaleUriHost(uri: string): boolean {
   const match = uri.match(/host=([^&]+)/i);
   if (!match) return false;
@@ -26,9 +24,10 @@ function isTailscaleUriHost(uri: string): boolean {
 
 export function OnboardingWizard({ state }: OnboardingWizardProps) {
   const setup = state.setup_status;
-  const [step, setStep] = useState<WizardStep>(
-    state.paired ? 3 : state.moonlight_installed && setup.moonlight_preset_applied ? 2 : 1,
+  const [showLocalSetup, setShowLocalSetup] = useState(
+    !(state.moonlight_installed && setup.moonlight_preset_applied),
   );
+  const [skipTailscaleInheritance, setSkipTailscaleInheritance] = useState(false);
   const [selectedMac, setSelectedMac] = useState<DiscoveredLanMac | null>(null);
   const [manualHost, setManualHost] = useState('');
   const [pin, setPin] = useState('');
@@ -40,11 +39,15 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
 
   const step1Ready = state.moonlight_installed && setup.moonlight_preset_applied;
   const pairingBusy = state.sync_state === 'pairing';
+  const pairedHostReady = state.paired && state.sync_state === 'connected' &&
+    setup.sunshine_reachable === true;
   const needTailscaleInheritance =
-    state.paired &&
+    pairedHostReady && !skipTailscaleInheritance &&
     Boolean(state.network_profile?.remote_access_enabled) &&
     setup.tailscale_three_state !== 'found_online' &&
     setup.tailscale_install_status !== 'ready';
+  const step = showLocalSetup || !step1Ready ? 1
+    : pairedHostReady && !needTailscaleInheritance ? 3 : 2;
 
   useEffect(() => {
     if (step === 1 && !step1Ready && setup.moonlight_install_status === 'idle') {
@@ -66,12 +69,6 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
       setSelectedMac(setup.discovered_lan_macs[0]);
     }
   }, [setup.discovered_lan_macs, selectedMac]);
-
-  useEffect(() => {
-    if (step === 2 && state.paired && !needTailscaleInheritance) {
-      setStep(3);
-    }
-  }, [step, state.paired, needTailscaleInheritance]);
 
   const handleCopyMacDownload = async () => {
     const url = 'https://sundeck.app/download-mac';
@@ -201,7 +198,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             <button
               type="button"
               disabled={!step1Ready}
-              onClick={() => setStep(2)}
+              onClick={() => setShowLocalSetup(false)}
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
             >
               下一步：寻找你的 Mac
@@ -219,7 +216,18 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             </p>
           </div>
 
-          {state.paired && needTailscaleInheritance && (
+          {state.paired && !pairedHostReady && (
+            <div className="rounded-xl bg-slate-900/55 p-4 text-xs text-slate-300" role="status">
+              {state.sync_state !== 'connected'
+                ? '正在等待 Mac 上的 SunDeck 重新连接。'
+                : setup.sunshine_reachable === false
+                  ? 'Mac 上的 SunDeck 已连接。请启动 Sunshine 以恢复远程画面。'
+                  : '正在检查 Mac 上的 Sunshine 是否可用…'}
+              <p className="mt-1 text-slate-400">已保存配对，服务恢复后会自动继续。</p>
+            </div>
+          )}
+
+          {needTailscaleInheritance && (
             <div className="space-y-3 rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-xs">
               <div className="flex items-start gap-2.5">
                 <Globe className="mt-0.5 shrink-0 text-blue-300" size={16} />
@@ -238,7 +246,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setStep(3)}
+                  onClick={() => setSkipTailscaleInheritance(true)}
                   className="rounded-lg bg-slate-700 px-3 py-1.5 text-slate-200 hover:bg-slate-600"
                 >
                   稍后在设置中开启
@@ -440,7 +448,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
           <div className="flex items-center justify-between pt-2">
             <button
               type="button"
-              onClick={() => setStep(1)}
+              onClick={() => setShowLocalSetup(true)}
               className="text-xs text-slate-400 hover:text-slate-200"
             >
               上一步
@@ -464,6 +472,9 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               <h2 className="text-sm font-semibold text-slate-100">一切准备就绪！</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
                 进入全屏远程桌面后，把鼠标移至屏幕<strong className="text-slate-200">右上角微弱竖条</strong>，即可呼出悬浮控制坞调节清晰度、切换键位、收发文件或一键切回 Windows。
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                若 Moonlight 捕获了鼠标，按 Ctrl+Alt+Shift+Z 释放，再操作控制坞。
               </p>
             </div>
           </div>
