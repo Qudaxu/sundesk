@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -37,6 +38,25 @@ std::string WideToUtf8(std::wstring_view wide) {
                               out.data(), len, nullptr, nullptr);
     }
     return out;
+}
+
+struct MoonlightWindowCloseContext {
+    DWORD processId;
+};
+
+BOOL CALLBACK CloseMoonlightPairWindow(HWND window, LPARAM parameter) {
+    auto* context = reinterpret_cast<MoonlightWindowCloseContext*>(parameter);
+    DWORD processId = 0;
+    ::GetWindowThreadProcessId(window, &processId);
+    if (processId == context->processId) {
+        ::PostMessageW(window, WM_CLOSE, 0, 0);
+    }
+    return TRUE;
+}
+
+void RequestMoonlightPairClose(DWORD processId) {
+    MoonlightWindowCloseContext context{processId};
+    ::EnumWindows(CloseMoonlightPairWindow, reinterpret_cast<LPARAM>(&context));
 }
 
 std::filesystem::path DefaultBackupPath() {
@@ -382,7 +402,7 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    si.wShowWindow = SW_SHOWNORMAL;
     si.hStdOutput = writePipe;
     si.hStdError = writePipe;
 
@@ -400,8 +420,24 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
 
     std::string collected;
     bool submitted = false;
+    bool submitResolved = false;
+    bool pairSubmissionSucceeded = false;
+    bool closeRequested = false;
     std::string submitError;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    std::future<bool> submitFuture;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    auto nextPairVerification = std::chrono::steady_clock::now();
+    const auto requestCloseAfterPairing = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (!closeRequested && pairSubmissionSucceeded && now >= nextPairVerification &&
+            collected.find("phrase=pairchallenge") != std::string::npos) {
+            nextPairVerification = now + std::chrono::milliseconds(500);
+            if (MoonlightListSucceeds(moonlightExe, host)) {
+                RequestMoonlightPairClose(pi.dwProcessId);
+                closeRequested = true;
+            }
+        }
+    };
 
     while (std::chrono::steady_clock::now() < deadline) {
         DWORD avail = 0;
@@ -412,13 +448,22 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
                 collected.append(buf, bytesRead);
                 if (!submitted && collected.find("phrase=getservercert") != std::string::npos) {
                     submitted = true;
-                    if (!submitPin(pin, submitError)) {
-                        ::TerminateProcess(pi.hProcess, 1);
-                        break;
-                    }
+                    submitFuture = std::async(std::launch::async, [&] {
+                        return submitPin(pin, submitError);
+                    });
                 }
             }
         }
+        if (submitFuture.valid() && !submitResolved &&
+            submitFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+            submitResolved = true;
+            if (!submitFuture.get()) {
+                ::TerminateProcess(pi.hProcess, 1);
+                break;
+            }
+            pairSubmissionSucceeded = true;
+        }
+        requestCloseAfterPairing();
         const DWORD waitRes = ::WaitForSingleObject(pi.hProcess, 50);
         if (waitRes == WAIT_OBJECT_0) {
             // Drain any remaining bytes.
@@ -433,8 +478,16 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
         }
     }
 
+    if (submitFuture.valid() && !submitResolved) {
+        submitResolved = true;
+        if (submitFuture.get()) {
+            pairSubmissionSucceeded = true;
+        }
+    }
+    requestCloseAfterPairing();
+
     DWORD exitCode = 1;
-    if (::WaitForSingleObject(pi.hProcess, 1000) == WAIT_TIMEOUT) {
+    if (::WaitForSingleObject(pi.hProcess, closeRequested ? 5000 : 1000) == WAIT_TIMEOUT) {
         ::TerminateProcess(pi.hProcess, 1);
     } else {
         ::GetExitCodeProcess(pi.hProcess, &exitCode);
@@ -448,7 +501,7 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
         outcome.message = submitError;
         return outcome;
     }
-    if (exitCode == 0 && submitted) {
+    if (exitCode == 0 && closeRequested) {
         outcome.ok = true;
         outcome.message = "Moonlight 配对成功";
         return outcome;
@@ -456,7 +509,11 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
     outcome.ok = false;
     outcome.message = collected.find("already paired") != std::string::npos
         ? "Moonlight 已配对"
-        : "自动配对超时或未完成，请确认 Mac 端画面服务已运行。";
+        : pairSubmissionSucceeded
+            ? "Sunshine 已接受配对码，但 Moonlight 未完成证书授权或配对落盘。请检查 Moonlight 窗口提示后重试。"
+            : submitted
+                ? "配对码提交或 Moonlight 握手未完成，请确认 Mac 端画面服务已运行后重试。"
+                : "未检测到 Moonlight 配对请求，请确认 Mac 端画面服务已运行后重试。";
     if (collected.find("already paired") != std::string::npos) {
         outcome.ok = true;
         outcome.already_paired = true;
