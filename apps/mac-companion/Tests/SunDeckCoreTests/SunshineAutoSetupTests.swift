@@ -101,10 +101,17 @@ private final class StubCommandRunner: CommandRunning, @unchecked Sendable {
 
 private final class StubRESTTransport: SunshineRESTTransport, @unchecked Sendable {
     var lastRequest: URLRequest?
+    var requests: [URLRequest] = []
     var response: (Data, Int) = (Data("{}".utf8), 200)
+    var responses: [(Data, Int)] = []
 
     func send(_ request: URLRequest) async throws -> (data: Data, statusCode: Int) {
         lastRequest = request
+        requests.append(request)
+        if !responses.isEmpty {
+            let next = responses.removeFirst()
+            response = next
+        }
         return response
     }
 }
@@ -208,6 +215,53 @@ final class SunshineAutoSetupTests: XCTestCase {
         XCTAssertFalse(error.error.retryable)
         XCTAssertEqual(error.error.code, .controlApplyFailed)
         XCTAssertTrue(error.error.message.contains("重新授权"))
+    }
+
+    func testSubmitPairingPinSelectsPendingRequestForCurrentSunshine() async throws {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "saved_user", password: "saved_pass")
+        let transport = StubRESTTransport()
+        let pairingId = "0123456789abcdef0123456789abcdef"
+        transport.responses = [
+            (Data("{\"pairings\":[{\"id\":\"\(pairingId)\",\"name\":\"Moonlight\",\"address\":\"192.0.2.10\"}]}".utf8), 200),
+            (Data("{\"status\":true}".utf8), 200)
+        ]
+        let client = SunshineAPIClient(credentialStore: store, transport: transport)
+
+        let result = await client.submitPairingPin(pin: "4829", clientName: "WIN-DESKTOP")
+
+        if case .failure(let error) = result {
+            XCTFail("Expected pairing success, got \(error)")
+        }
+        XCTAssertEqual(transport.requests.count, 2)
+        XCTAssertEqual(transport.requests[0].httpMethod, "GET")
+        XCTAssertEqual(transport.requests[1].httpMethod, "POST")
+        let body = try XCTUnwrap(transport.requests[1].httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(payload["pairing_id"] as? String, pairingId)
+        XCTAssertEqual(payload["pin"] as? String, "4829")
+    }
+
+    func testSubmitPairingPinFallsBackForLegacySunshine() async throws {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "saved_user", password: "saved_pass")
+        let transport = StubRESTTransport()
+        transport.responses = [
+            (Data("Not Found".utf8), 404),
+            (Data("{\"status\":true}".utf8), 200)
+        ]
+        let client = SunshineAPIClient(credentialStore: store, transport: transport)
+
+        let result = await client.submitPairingPin(pin: "4829", clientName: "WIN-DESKTOP")
+
+        if case .failure(let error) = result {
+            XCTFail("Expected legacy pairing success, got \(error)")
+        }
+        XCTAssertEqual(transport.requests.count, 2)
+        let body = try XCTUnwrap(transport.requests[1].httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertNil(payload["pairing_id"])
+        XCTAssertEqual(payload["pin"] as? String, "4829")
     }
 
     func testSunshineAPIClientSubmitsFourDigitPinWithBasicAuth() async {

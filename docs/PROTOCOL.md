@@ -236,7 +236,7 @@ Schema 定义见 [`pairing.schema.json`](../packages/protocol-schemas/pairing.sc
 Schema 定义见 [`sunshine-pair.schema.json`](../packages/protocol-schemas/sunshine-pair.schema.json)。
 
 #### `POST /api/v1/sunshine/pair`（需要 `Authorization: Bearer <token>`）
-- 语义：由已配对的 Windows 控制端在首次发起 Moonlight 串流配对时，将 `Moonlight.exe pair` 输出的 4 位 PIN 通过已加密 TLS + Bearer 通道提交至 Mac 端，由 Mac SunDeck 代为调用本机官方 Sunshine REST API（`POST https://127.0.0.1:47990/api/pin`），全程不暴露 Sunshine 管理凭据给远端，也不需要用户手动打开 Sunshine Web UI。
+- 语义：由已配对的 Windows 控制端生成 4 位 PIN，通过官方 `Moonlight.exe pair --pin` 发起配对，并将同一 PIN 经 TLS + Bearer 通道提交至 Mac 端。Mac SunDeck 调用本机官方 Sunshine REST API：新版先 `GET https://127.0.0.1:47990/api/pin` 获取最新待审批请求，再提交 `pairing_id`、`pin` 与 `name`；旧版不支持该查询时回退为仅提交 `pin` 与 `name`。每次只审批一个请求，全程不暴露 Sunshine 管理凭据给远端，也不需要用户手动打开 Sunshine Web UI。
 - 请求体：
 ```json
 {

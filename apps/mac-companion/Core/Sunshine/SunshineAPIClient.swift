@@ -223,6 +223,77 @@ public final class SunshineAPIClient: @unchecked Sendable {
         }
     }
 
+    private func lookupPairingId(credentials: SunshineCredentials) async -> Result<String?, IPCErrorResponse> {
+        guard let url = URL(string: "/api/pin", relativeTo: baseURL),
+              let authData = "\(credentials.username):\(credentials.password)".data(using: .utf8) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "无效的 Sunshine API 地址或凭据。"
+            ))
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 3.0)
+        request.httpMethod = "GET"
+        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, statusCode) = try await transport.send(request)
+            if statusCode == 404 || statusCode == 405 {
+                return .success(nil)
+            }
+            if statusCode == 401 || statusCode == 403 {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                    retryable: false
+                ))
+            }
+            guard (200..<300).contains(statusCode) else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Sunshine 待配对请求查询返回状态码 \(statusCode)。",
+                    retryable: true
+                ))
+            }
+
+            let root = try JSONSerialization.jsonObject(with: data)
+            if let requests = root as? [[String: Any]] {
+                guard let id = requests.last?["id"] as? String, !id.isEmpty else {
+                    return .failure(IPCErrorResponse(
+                        code: .controlApplyFailed,
+                        message: "Sunshine 当前没有待审批的配对请求，请重试。",
+                        retryable: true
+                    ))
+                }
+                return .success(id)
+            }
+            guard let object = root as? [String: Any] else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Sunshine 待配对请求响应格式无效。",
+                    retryable: true
+                ))
+            }
+            guard let requests = object["pairings"] as? [[String: Any]] else {
+                return .success(nil)
+            }
+            guard let id = requests.last?["id"] as? String, !id.isEmpty else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Sunshine 当前没有待审批的配对请求，请重试。",
+                    retryable: true
+                ))
+            }
+            return .success(id)
+        } catch {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "无法读取 Sunshine 待配对请求。",
+                retryable: true
+            ))
+        }
+    }
+
     public func submitPairingPin(
         pin: String,
         clientName: String,
@@ -256,14 +327,24 @@ public final class SunshineAPIClient: @unchecked Sendable {
             ))
         }
 
+        var payload: [String: Any] = [
+            "pin": pin,
+            "name": trimmedName
+        ]
+        switch await lookupPairingId(credentials: creds) {
+        case .success(let pairingId):
+            if let pairingId {
+                payload["pairing_id"] = pairingId
+            }
+        case .failure(let error):
+            return .failure(error)
+        }
+
         var request = URLRequest(url: url, timeoutInterval: 5.0)
         request.httpMethod = "POST"
         request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "pin": pin,
-            "name": trimmedName
-        ])
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
             let (data, statusCode) = try await transport.send(request)
