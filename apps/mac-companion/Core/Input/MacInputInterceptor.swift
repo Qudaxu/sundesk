@@ -39,10 +39,20 @@ public struct MacInputStateSnapshot: Equatable, Sendable {
 public final class MacInputInterceptor: @unchecked Sendable {
     public static let sunDeckEventMagic: Int64 = 0x53554E44  // "SUND"
 
+    public typealias TapLoopRunner = @Sendable (
+        _ markRunning: @escaping @Sendable () -> Void,
+        _ waitForStop: @escaping @Sendable () -> Void
+    ) -> Bool
+
     private let logger: StructuredLogger
     private let store: MacInputPreferencesStore
     private let processTracker: SunshineProcessTracker
     private let cursorGuard: CursorVisibilityGuard
+    private let accessibilityTrustedProvider: @Sendable () -> Bool
+    private let permissionPollInterval: TimeInterval
+    private let permissionPollQueue = DispatchQueue(label: "com.sundeck.input.permission-poll", qos: .utility)
+
+    internal var tapLoopRunnerForTesting: TapLoopRunner?
 
     private let stateLock = NSLock()
     private var engine: MacKeymapEngine
@@ -57,6 +67,8 @@ public final class MacInputInterceptor: @unchecked Sendable {
     private var eventTap: CFMachPort?
     private var workspaceObserver: NSObjectProtocol?
     private var stopSemaphore: DispatchSemaphore?
+    private var testStopSemaphore: DispatchSemaphore?
+    private var permissionPollTimer: DispatchSourceTimer?
 
     private let syntheticEventSource: CGEventSource? = {
         let source = CGEventSource(stateID: .hidSystemState)
@@ -71,17 +83,27 @@ public final class MacInputInterceptor: @unchecked Sendable {
         store: MacInputPreferencesStore = MacInputPreferencesStore(),
         processTracker: SunshineProcessTracker = SunshineProcessTracker(),
         cursorGuard: CursorVisibilityGuard? = nil,
-        uuOfficeAllowed: Bool = true
+        uuOfficeAllowed: Bool = true,
+        accessibilityTrustedProvider: @escaping @Sendable () -> Bool = { SunshineProcessTracker.isAccessibilityTrusted() },
+        permissionPollInterval: TimeInterval = 1.5
     ) {
         let loaded = store.load()
         self.logger = logger
         self.store = store
         self.processTracker = processTracker
+        self.accessibilityTrustedProvider = accessibilityTrustedProvider
+        self.permissionPollInterval = permissionPollInterval
         self.engine = MacKeymapEngine(config: loaded, uuOfficeAllowed: uuOfficeAllowed)
         self.cursorGuard = cursorGuard ?? CursorVisibilityGuard(
             enabled: loaded.cursorGuardEnabled,
             dockBouncePerformer: LiveDockBouncePerformer(eventMagic: Self.sunDeckEventMagic)
         )
+    }
+
+    deinit {
+        lifecycleLock.lock()
+        stopPermissionWatcherLocked()
+        lifecycleLock.unlock()
     }
 
     public func currentSnapshot() -> MacInputStateSnapshot {
@@ -99,7 +121,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
             return currentSnapshot().tapRunning
         }
 
-        let trusted = SunshineProcessTracker.isAccessibilityTrusted()
+        let trusted = accessibilityTrustedProvider()
         stateLock.lock()
         accessibilityTrusted = trusted
         if !trusted {
@@ -111,6 +133,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
         installFrontmostAppObserverLocked()
 
         guard trusted else {
+            startPermissionWatcherLocked()
             lifecycleLock.unlock()
             logger.warn(
                 "input.accessibility_missing",
@@ -120,10 +143,15 @@ public final class MacInputInterceptor: @unchecked Sendable {
             return false
         }
 
+        stopPermissionWatcherLocked()
+
         let startSem = DispatchSemaphore(value: 0)
         let doneSem = DispatchSemaphore(value: 0)
-        var startedOK = false
         stopSemaphore = doneSem
+
+        let runner = tapLoopRunnerForTesting
+        let testSem: DispatchSemaphore? = runner != nil ? DispatchSemaphore(value: 0) : nil
+        testStopSemaphore = testSem
 
         let thread = Thread { [weak self] in
             guard let self else {
@@ -131,7 +159,30 @@ public final class MacInputInterceptor: @unchecked Sendable {
                 doneSem.signal()
                 return
             }
-            startedOK = self.runEventTapLoop(startSignal: startSem)
+            if let runner {
+                let runnerOK = runner(
+                    { [weak self] in
+                        guard let self else { return }
+                        self.stateLock.lock()
+                        self.tapRunning = true
+                        self.lastError = nil
+                        self.cursorGuard.setEnabled(self.engine.config.cursorGuardEnabled)
+                        self.stateLock.unlock()
+                        startSem.signal()
+                    },
+                    {
+                        _ = testSem?.wait(timeout: .now() + 5.0)
+                    }
+                )
+                if !runnerOK {
+                    self.stateLock.lock()
+                    self.tapRunning = false
+                    self.stateLock.unlock()
+                    startSem.signal()
+                }
+            } else {
+                _ = self.runEventTapLoop(startSignal: startSem)
+            }
             doneSem.signal()
         }
         thread.name = "com.sundeck.input.event-tap"
@@ -141,14 +192,32 @@ public final class MacInputInterceptor: @unchecked Sendable {
         lifecycleLock.unlock()
 
         _ = startSem.wait(timeout: .now() + 2.0)
+        stateLock.lock()
+        let startedOK = tapRunning
+        stateLock.unlock()
         if !startedOK {
             lifecycleLock.lock()
             tapThread = nil
             stopSemaphore = nil
+            testStopSemaphore = nil
             lifecycleLock.unlock()
         }
         notifyStateChange()
         return startedOK
+    }
+
+    @discardableResult
+    public func startIfNeeded() -> Bool {
+        lifecycleLock.lock()
+        stateLock.lock()
+        let alreadyRunning = (tapThread != nil && tapRunning)
+        stateLock.unlock()
+        lifecycleLock.unlock()
+
+        if alreadyRunning {
+            return true
+        }
+        return start()
     }
 
     @discardableResult
@@ -161,14 +230,18 @@ public final class MacInputInterceptor: @unchecked Sendable {
         flushSyntheticKeys(reason: "stop")
 
         lifecycleLock.lock()
+        stopPermissionWatcherLocked()
         if let observer = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             workspaceObserver = nil
         }
         let rl = tapRunLoop
         let doneSem = stopSemaphore
+        let testSem = testStopSemaphore
+        testStopSemaphore = nil
         lifecycleLock.unlock()
 
+        testSem?.signal()
         if let rl {
             CFRunLoopStop(rl)
         }
@@ -520,6 +593,39 @@ public final class MacInputInterceptor: @unchecked Sendable {
             cgEvent.setIntegerValueField(.eventSourceUserData, value: Self.sunDeckEventMagic)
             cgEvent.post(tap: .cgSessionEventTap)
         }
+    }
+
+    private func startPermissionWatcherLocked() {
+        guard permissionPollInterval > 0, permissionPollTimer == nil else {
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: permissionPollQueue)
+        timer.schedule(deadline: .now() + permissionPollInterval, repeating: permissionPollInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard self.accessibilityTrustedProvider() else {
+                return
+            }
+            self.lifecycleLock.lock()
+            let watcherStillActive = (self.permissionPollTimer != nil)
+            self.stopPermissionWatcherLocked()
+            let shouldStart = watcherStillActive && (self.tapThread == nil)
+            self.lifecycleLock.unlock()
+
+            guard shouldStart else { return }
+            self.logger.info(
+                "input.accessibility_granted",
+                "Accessibility permission granted; starting B2 CGEventTap automatically."
+            )
+            _ = self.start()
+        }
+        permissionPollTimer = timer
+        timer.resume()
+    }
+
+    private func stopPermissionWatcherLocked() {
+        permissionPollTimer?.cancel()
+        permissionPollTimer = nil
     }
 
     private func installFrontmostAppObserverLocked() {

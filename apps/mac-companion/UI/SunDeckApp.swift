@@ -379,11 +379,45 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openAccessibilitySettings() {
-        SunshineProcessTracker.openAccessibilitySettings()
+        SystemDiagnostics.requestAndOpenAccessibilitySettings()
+    }
+
+    func resetAndOpenAccessibilitySettings() {
+        logger?.info("permissions.accessibility_reset_requested", "Resetting stale Accessibility TCC entry before reopening Settings.")
+        SystemDiagnostics.resetAndOpenAccessibilitySettings()
     }
 
     func openScreenRecordingSettings() {
-        SystemDiagnostics.openScreenRecordingSettings()
+        SystemDiagnostics.requestAndOpenScreenRecordingSettings()
+    }
+
+    func resetAndOpenScreenRecordingSettings() {
+        logger?.info("permissions.screen_recording_reset_requested", "Resetting stale ScreenCapture TCC entry before reopening Settings.")
+        SystemDiagnostics.resetAndOpenScreenRecordingSettings()
+    }
+
+    func relaunchApplication() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else {
+            return
+        }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            "-c",
+            "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; open \"$2\"",
+            "_",
+            String(pid),
+            bundleURL.path
+        ]
+        do {
+            try process.run()
+            logger?.info("app.relaunching", "Relaunching SunDeck.app to pick up updated macOS permissions.")
+            NSApp.terminate(nil)
+        } catch {
+            logger?.error("app.relaunch_failed", "Failed to schedule relaunch: \(error.localizedDescription)")
+        }
     }
 
     func openOnboardingWindow(initialStep: OnboardingStep = .intent) {
@@ -417,6 +451,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         guard let sunshineConfigManager else { return }
         let report = SystemDiagnostics.collectFullReport(configManager: sunshineConfigManager)
         model.updateDiagnostics(report)
+        if report.permissions.accessibilityGranted && !model.inputState.tapRunning {
+            ensureInputInterceptorStarted()
+        }
     }
 
     func applySunshineOfficePreset() throws -> SunshineConfigApplyResult {
@@ -472,6 +509,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         if shouldShow {
             openOnboardingWindow(initialStep: .intent)
         }
+    }
+
+    func ensureInputInterceptorStarted() {
+        _ = inputInterceptor?.startIfNeeded()
     }
 
     func retryInputInterceptor() {

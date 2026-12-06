@@ -132,6 +132,7 @@ private struct OnboardingWindowView: View {
     @State private var copiedHint: String?
     @State private var showAdvancedRollback = false
     @State private var rollbackFeedback: String?
+    @State private var scheduledPermissionAdvance = false
 
     private let pollTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
@@ -167,11 +168,13 @@ private struct OnboardingWindowView: View {
             autoSetupPhase = .idle
             tailscaleStatus = nil
             rollbackFeedback = nil
+            scheduledPermissionAdvance = false
             if stepState.step == .autoSetup {
                 startAutoSetupPipeline()
             }
         }
         .onChange(of: stepState.step) { newStep in
+            scheduledPermissionAdvance = false
             if newStep == .autoSetup && !setupStartedOnce {
                 startAutoSetupPipeline()
             } else if newStep == .pairing && model.syncState.activePin == nil {
@@ -487,14 +490,14 @@ private struct OnboardingWindowView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("开启两项 macOS 系统权限")
                     .font(.headline)
-                Text("系统将在你勾选后自动亮绿灯并进入下一步，无需重启。")
+                Text("辅助功能权限勾选后立即生效（自动启用改键与鼠标防隐藏）；屏幕录制权限在系统设置勾选后，需点击下方“重启 SunDeck 刷新权限”生效。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             permissionCard(
                 title: "画面共享权限",
-                subtitle: "允许远程显示 Mac 画面（系统设置 → 屏幕录制）",
+                subtitle: "允许远程显示 Mac 画面（系统设置 → 屏幕录制 / 录屏与系统录音）",
                 granted: perms.screenRecordingGranted,
                 buttonTitle: "前往开启"
             ) {
@@ -503,11 +506,53 @@ private struct OnboardingWindowView: View {
 
             permissionCard(
                 title: "键盘顺手权限",
-                subtitle: "让复制粘贴、切窗口符合 Windows 习惯（系统设置 → 辅助功能）",
+                subtitle: "启用 Windows 顺手改键与远程鼠标防隐藏保护（系统设置 → 辅助功能 / 设备控制和数据访问）",
                 granted: perms.accessibilityGranted,
                 buttonTitle: "前往开启"
             ) {
                 delegate.openAccessibilitySettings()
+            }
+
+            if perms.accessibilityGranted && model.inputState.tapRunning && !perms.screenRecordingGranted {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("键盘改键与鼠标防隐藏保护已实时生效。")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if !perms.allGranted {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("已开启但仍显示未授权？")
+                        .font(.caption.weight(.medium))
+                    Text("屏幕录制需点击重启生效；若「录屏与系统录音」或「辅助功能 / 设备控制和数据访问」开关已开却未亮绿灯，通常是系统缓存了旧版签名，请先点下方对应清理按钮后重开开关。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        if !perms.screenRecordingGranted {
+                            Button("清理录屏旧记录") {
+                                delegate.resetAndOpenScreenRecordingSettings()
+                            }
+                            .controlSize(.small)
+                        }
+                        if !perms.accessibilityGranted {
+                            Button("清理辅助功能旧记录") {
+                                delegate.resetAndOpenAccessibilitySettings()
+                            }
+                            .controlSize(.small)
+                        }
+                        Button("重启 SunDeck 刷新权限") {
+                            delegate.relaunchApplication()
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                }
+                .padding(12)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .cornerRadius(10)
             }
 
             if perms.allGranted {
@@ -883,9 +928,13 @@ private struct OnboardingWindowView: View {
                 }
             }
         case .permissions:
-            if model.diagnostics.permissions.allGranted {
-                delegate.retryInputInterceptor()
+            if model.diagnostics.permissions.accessibilityGranted && !model.inputState.tapRunning {
+                delegate.ensureInputInterceptorStarted()
+            }
+            if model.diagnostics.permissions.allGranted && !scheduledPermissionAdvance {
+                scheduledPermissionAdvance = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    scheduledPermissionAdvance = false
                     if stepState.step == .permissions && model.diagnostics.permissions.allGranted {
                         stepState.step = .pairing
                     }

@@ -174,6 +174,95 @@ public enum SystemDiagnostics {
         SunshineProcessTracker.openAccessibilitySettings()
     }
 
+    internal static func performPermissionRequestAndOpen(
+        request: @escaping @Sendable () -> Void,
+        open: @escaping @Sendable () -> Void,
+        openDelaySeconds: TimeInterval = 0.15
+    ) {
+        request()
+        if openDelaySeconds <= 0 {
+            DispatchQueue.main.async {
+                open()
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + openDelaySeconds) {
+                open()
+            }
+        }
+    }
+
+    public static func requestAndOpenScreenRecordingSettings() {
+        performPermissionRequestAndOpen(
+            request: { _ = requestScreenRecordingAccess() },
+            open: { openScreenRecordingSettings() }
+        )
+    }
+
+    public static func requestAndOpenAccessibilitySettings() {
+        performPermissionRequestAndOpen(
+            request: { requestAccessibilityPrompt() },
+            open: { openAccessibilitySettings() }
+        )
+    }
+
+    @discardableResult
+    public static func resetAccessibilityPermission(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        runner: ((String, [String]) -> Int32)? = nil
+    ) -> Bool {
+        runTCCReset(service: "Accessibility", bundleIdentifier: bundleIdentifier, runner: runner)
+    }
+
+    public static func resetAndOpenAccessibilitySettings(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) {
+        _ = resetAccessibilityPermission(bundleIdentifier: bundleIdentifier)
+        requestAndOpenAccessibilitySettings()
+    }
+
+    @discardableResult
+    public static func resetScreenRecordingPermission(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        runner: ((String, [String]) -> Int32)? = nil
+    ) -> Bool {
+        runTCCReset(service: "ScreenCapture", bundleIdentifier: bundleIdentifier, runner: runner)
+    }
+
+    public static func resetAndOpenScreenRecordingSettings(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) {
+        _ = resetScreenRecordingPermission(bundleIdentifier: bundleIdentifier)
+        requestAndOpenScreenRecordingSettings()
+    }
+
+    private static func runTCCReset(
+        service: String,
+        bundleIdentifier: String?,
+        runner: ((String, [String]) -> Int32)?
+    ) -> Bool {
+        guard let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty else {
+            return false
+        }
+        let executablePath = "/usr/bin/tccutil"
+        let arguments = ["reset", service, bundleID]
+        if let runner {
+            return runner(executablePath, arguments) == 0
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
     public static func findRunningSunshinePIDs() -> [Int32] {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size = 0

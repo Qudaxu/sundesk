@@ -55,6 +55,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>SunDeck</string>
   <key>CFBundleExecutable</key>
   <string>SunDeckMacCompanion</string>
   <key>CFBundleIdentifier</key>
@@ -82,12 +84,42 @@ PLIST
 if [[ -n "${APPLE_DEVELOPER_IDENTITY:-}" ]]; then
   echo "==> Signing SunDeck.app with Developer ID: $APPLE_DEVELOPER_IDENTITY"
   codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_IDENTITY" \
+    --identifier "com.sundeck.cli" \
     "$APP_BUNDLE/Contents/MacOS/sundeck-cli"
   codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_IDENTITY" \
+    --identifier "com.sundeck.mac-companion" \
     "$APP_BUNDLE"
 else
-  echo "==> APPLE_DEVELOPER_IDENTITY not set; skipping Developer ID codesign."
+  LOCAL_SIGN_IDENTITY="${SUNDECK_LOCAL_SIGN_IDENTITY:-}"
+  if [[ -z "$LOCAL_SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"SunDeck Local Dev"'; then
+    LOCAL_SIGN_IDENTITY="SunDeck Local Dev"
+  fi
+
+  if [[ -n "$LOCAL_SIGN_IDENTITY" ]]; then
+    echo "==> Signing SunDeck.app with local identity: $LOCAL_SIGN_IDENTITY"
+    codesign --force --sign "$LOCAL_SIGN_IDENTITY" \
+      --identifier "com.sundeck.cli" \
+      "$APP_BUNDLE/Contents/MacOS/sundeck-cli"
+    codesign --force --sign "$LOCAL_SIGN_IDENTITY" \
+      --identifier "com.sundeck.mac-companion" \
+      "$APP_BUNDLE"
+  else
+    echo "==> Ad-hoc signing SunDeck.app (binding Info.plist and bundle identifier com.sundeck.mac-companion)"
+    codesign --force --sign - \
+      --identifier "com.sundeck.cli" \
+      "$APP_BUNDLE/Contents/MacOS/sundeck-cli"
+    codesign --force --sign - \
+      --identifier "com.sundeck.mac-companion" \
+      "$APP_BUNDLE"
+    echo "    Note: Ad-hoc signatures change CDHash on every rebuild, which resets macOS TCC grants."
+    echo "    To keep Accessibility/Screen Recording permissions across local rebuilds, create a"
+    echo "    self-signed Code Signing certificate named \"SunDeck Local Dev\" in Keychain Access"
+    echo "    (or pass SUNDECK_LOCAL_SIGN_IDENTITY / APPLE_DEVELOPER_IDENTITY)."
+  fi
 fi
+
+echo "==> Verifying bundle signature"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 if [[ "$CREATE_DMG" -eq 1 ]]; then
   DMG_PATH="$DIST_DIR/SunDeck-macOS.dmg"
@@ -99,6 +131,11 @@ if [[ "$CREATE_DMG" -eq 1 ]]; then
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
     xcrun stapler staple "$DMG_PATH"
   fi
+fi
+
+if pgrep -f "$APP_BUNDLE/Contents/MacOS/SunDeckMacCompanion" >/dev/null 2>&1; then
+  echo "WARNING: An older SunDeckMacCompanion process is still running from $APP_BUNDLE."
+  echo "         Quit the running SunDeck instance before running 'open \"$APP_BUNDLE\"' so macOS launches the updated build."
 fi
 
 echo "==> macOS build complete: $APP_BUNDLE"
