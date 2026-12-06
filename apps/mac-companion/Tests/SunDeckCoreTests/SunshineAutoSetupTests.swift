@@ -104,10 +104,14 @@ private final class StubRESTTransport: SunshineRESTTransport, @unchecked Sendabl
     var requests: [URLRequest] = []
     var response: (Data, Int) = (Data("{}".utf8), 200)
     var responses: [(Data, Int)] = []
+    var results: [Result<(Data, Int), Error>] = []
 
     func send(_ request: URLRequest) async throws -> (data: Data, statusCode: Int) {
         lastRequest = request
         requests.append(request)
+        if !results.isEmpty {
+            return try results.removeFirst().get()
+        }
         if !responses.isEmpty {
             let next = responses.removeFirst()
             response = next
@@ -386,5 +390,77 @@ final class SunshineAutoSetupTests: XCTestCase {
         XCTAssertEqual(authResp.statusCode, 200)
         XCTAssertEqual(box.pin, "5678")
         XCTAssertEqual(box.clientName, "WIN-WORK")
+    }
+
+    func testRestartSunshineRecoversWhenSocketDropsBeforeHTTPResponse() async {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "sunshine", password: "secret")
+        let transport = StubRESTTransport()
+        let dropped = URLError(.networkConnectionLost)
+        transport.results = [
+            .failure(dropped),                      // POST /api/restart connection dropped by Sunshine
+            .failure(URLError(.cannotConnectToHost)), // 1st probe while restarting
+            .success((Data("{}".utf8), 200))        // 2nd probe back online and authenticated
+        ]
+
+        let client = SunshineAPIClient(
+            credentialStore: store,
+            transport: transport,
+            runningPIDsProvider: { [100] },
+            restartVerifyMaxAttempts: 3,
+            restartVerifyPollIntervalNanoseconds: 1_000_000
+        )
+        let res = await client.restartSunshine()
+        if case .failure(let err) = res {
+            XCTFail("Expected restart recovery success, got \(err)")
+        }
+        XCTAssertEqual(transport.requests.map { $0.url?.path }, ["/api/restart", "/api/config", "/api/config"])
+    }
+
+    func testRestartSunshineReturnsNonRetryableFailureOnUnauthorizedProbeAfterDrop() async {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "sunshine", password: "wrong")
+        let transport = StubRESTTransport()
+        transport.results = [
+            .failure(URLError(.networkConnectionLost)),
+            .success((Data("{\"error\":\"Unauthorized\"}".utf8), 401))
+        ]
+
+        let client = SunshineAPIClient(
+            credentialStore: store,
+            transport: transport,
+            runningPIDsProvider: { [100] },
+            restartVerifyMaxAttempts: 3,
+            restartVerifyPollIntervalNanoseconds: 1_000_000
+        )
+        let res = await client.restartSunshine()
+        guard case .failure(let err) = res else {
+            return XCTFail("Expected unauthorized failure")
+        }
+        XCTAssertFalse(err.error.retryable)
+    }
+
+    func testRestartSunshineReturnsRetryableFailureWhenServiceRemainsUnreachable() async {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "sunshine", password: "secret")
+        let transport = StubRESTTransport()
+        transport.results = [
+            .failure(URLError(.networkConnectionLost)),
+            .failure(URLError(.cannotConnectToHost)),
+            .failure(URLError(.cannotConnectToHost))
+        ]
+
+        let client = SunshineAPIClient(
+            credentialStore: store,
+            transport: transport,
+            runningPIDsProvider: { [] },
+            restartVerifyMaxAttempts: 2,
+            restartVerifyPollIntervalNanoseconds: 1_000_000
+        )
+        let res = await client.restartSunshine()
+        guard case .failure(let err) = res else {
+            return XCTFail("Expected retryable failure")
+        }
+        XCTAssertTrue(err.error.retryable)
     }
 }

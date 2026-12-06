@@ -48,13 +48,31 @@ public struct DefaultCommandRunner: CommandRunning {
 
                 do {
                     try process.run()
+
+                    final class PipeDataBox: @unchecked Sendable {
+                        var outData = Data()
+                        var errData = Data()
+                    }
+                    let box = PipeDataBox()
+                    let readGroup = DispatchGroup()
+
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        box.outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        readGroup.leave()
+                    }
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        box.errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        readGroup.leave()
+                    }
+
                     process.waitUntilExit()
+                    readGroup.wait()
                     timeoutItem.cancel()
 
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let stdout = String(data: outData, encoding: .utf8) ?? ""
-                    let stderr = String(data: errData, encoding: .utf8) ?? ""
+                    let stdout = String(data: box.outData, encoding: .utf8) ?? ""
+                    let stderr = String(data: box.errData, encoding: .utf8) ?? ""
 
                     lock.lock()
                     defer { lock.unlock() }

@@ -135,17 +135,26 @@ public final class SunshineAPIClient: @unchecked Sendable {
     private let credentialStore: SunshineCredentialStoring
     private let transport: SunshineRESTTransport
     private let logger: StructuredLogger?
+    private let runningPIDsProvider: @Sendable () -> [Int32]
+    private let restartVerifyMaxAttempts: Int
+    private let restartVerifyPollIntervalNanoseconds: UInt64
 
     public init(
         baseURL: URL = SunshineAPIClient.defaultBaseURL,
         credentialStore: SunshineCredentialStoring = KeychainSunshineCredentialStore(),
         transport: SunshineRESTTransport = DefaultSunshineRESTTransport(),
-        logger: StructuredLogger? = nil
+        logger: StructuredLogger? = nil,
+        runningPIDsProvider: @escaping @Sendable () -> [Int32] = { SystemDiagnostics.findRunningSunshinePIDs() },
+        restartVerifyMaxAttempts: Int = 10,
+        restartVerifyPollIntervalNanoseconds: UInt64 = 500_000_000
     ) {
         self.baseURL = baseURL
         self.credentialStore = credentialStore
         self.transport = transport
         self.logger = logger
+        self.runningPIDsProvider = runningPIDsProvider
+        self.restartVerifyMaxAttempts = max(1, restartVerifyMaxAttempts)
+        self.restartVerifyPollIntervalNanoseconds = restartVerifyPollIntervalNanoseconds
     }
 
     public func probeAuthState(credentials: SunshineCredentials? = nil) async -> SunshineAuthProbeState {
@@ -196,6 +205,8 @@ public final class SunshineAPIClient: @unchecked Sendable {
         request.httpMethod = "POST"
         request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
 
+        let beforePIDs = runningPIDsProvider()
+
         do {
             let (_, statusCode) = try await transport.send(request)
             if (200..<300).contains(statusCode) {
@@ -215,6 +226,29 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 retryable: true
             ))
         } catch {
+            // macOS Sunshine frequently tears down its HTTP server immediately on /api/restart
+            // before completing the response; verify whether Sunshine comes back authenticated.
+            for _ in 0..<restartVerifyMaxAttempts {
+                try? await Task.sleep(nanoseconds: restartVerifyPollIntervalNanoseconds)
+                switch await probeAuthState(credentials: creds) {
+                case .authenticated:
+                    let afterPIDs = runningPIDsProvider()
+                    logger?.info(
+                        "sunshine.api_restart_confirmed",
+                        "Confirmed Sunshine recovered after /api/restart connection close.",
+                        fields: ["pid_changed": .bool(!beforePIDs.isEmpty && afterPIDs != beforePIDs)]
+                    )
+                    return .success(())
+                case .unauthorized:
+                    return .failure(IPCErrorResponse(
+                        code: .controlApplyFailed,
+                        message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                        retryable: false
+                    ))
+                case .unconfigured, .unreachable:
+                    continue
+                }
+            }
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
                 message: "连接本机 Sunshine 服务失败，请确认其正在运行。",

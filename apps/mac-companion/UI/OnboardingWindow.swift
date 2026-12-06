@@ -31,6 +31,7 @@ final class OnboardingWindowController {
 
     func show(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate, initialStep: OnboardingStep = .intent) {
         selectedStepModel.step = initialStep
+        selectedStepModel.sessionNonce &+= 1
         delegate.refreshDiagnostics()
 
         if let existing = window {
@@ -94,6 +95,7 @@ final class OnboardingWindowController {
 @MainActor
 private final class OnboardingStepState: ObservableObject {
     @Published var step: OnboardingStep = .intent
+    @Published var sessionNonce: Int = 0
 }
 
 private enum AutoSetupPhase: Equatable {
@@ -155,6 +157,17 @@ private struct OnboardingWindowView: View {
         .onAppear {
             initialPairedCount = model.syncState.pairedClients.count
             if stepState.step == .autoSetup && !setupStartedOnce {
+                startAutoSetupPipeline()
+            }
+        }
+        .onChange(of: stepState.sessionNonce) { _ in
+            qualityPreset = SunDeckMacPreferences.qualityPreset()
+            remoteIntent = SunDeckMacPreferences.remoteAccessIntent()
+            setupStartedOnce = false
+            autoSetupPhase = .idle
+            tailscaleStatus = nil
+            rollbackFeedback = nil
+            if stepState.step == .autoSetup {
                 startAutoSetupPipeline()
             }
         }
@@ -239,6 +252,8 @@ private struct OnboardingWindowView: View {
                 ) {
                     qualityPreset = .office
                     SunDeckMacPreferences.setQualityPreset(.office)
+                    setupStartedOnce = false
+                    autoSetupPhase = .idle
                 }
                 choiceRow(
                     title: "影音 / 省流量（更流畅）",
@@ -247,6 +262,8 @@ private struct OnboardingWindowView: View {
                 ) {
                     qualityPreset = .smooth
                     SunDeckMacPreferences.setQualityPreset(.smooth)
+                    setupStartedOnce = false
+                    autoSetupPhase = .idle
                 }
             }
 
@@ -262,6 +279,9 @@ private struct OnboardingWindowView: View {
                 ) {
                     remoteIntent = false
                     SunDeckMacPreferences.setRemoteAccessIntent(false)
+                    setupStartedOnce = false
+                    autoSetupPhase = .idle
+                    tailscaleStatus = nil
                 }
                 choiceRow(
                     title: "在公司 / 外出远程连",
@@ -270,6 +290,9 @@ private struct OnboardingWindowView: View {
                 ) {
                     remoteIntent = true
                     SunDeckMacPreferences.setRemoteAccessIntent(true)
+                    setupStartedOnce = false
+                    autoSetupPhase = .idle
+                    tailscaleStatus = nil
                 }
             }
         }
@@ -728,8 +751,9 @@ private struct OnboardingWindowView: View {
             sunshineBinaryPath: diag.binaryPath
         )
 
+        let applyResult: SunshineConfigApplyResult
         do {
-            _ = try delegate.applySunshinePreset(qualityPreset)
+            applyResult = try delegate.applySunshinePreset(qualityPreset)
         } catch {
             autoSetupPhase = .failed("自动写入画面预设失败：\(error.localizedDescription)")
             return
@@ -745,6 +769,22 @@ private struct OnboardingWindowView: View {
         }
 
         autoSetupProgress = 0.9
+        if applyResult.changedKeys.isEmpty && diag.isRunning {
+            switch await delegate.sunshineAPIClient.probeAuthState() {
+            case .authenticated:
+                finishAutoSetup("本机已自动配置完成！")
+                return
+            case .unauthorized:
+                presentExistingCredentialEntry("本机 Sunshine 管理凭据校验未通过，请重新授权。")
+                return
+            case .unconfigured:
+                presentExistingCredentialEntry("Sunshine 尚未完成初始化，请先确认管理凭据。")
+                return
+            case .unreachable:
+                break
+            }
+        }
+
         let restartRes = await delegate.sunshineAPIClient.restartSunshine()
         switch restartRes {
         case .success:

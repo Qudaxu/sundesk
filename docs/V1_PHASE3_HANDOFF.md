@@ -149,6 +149,15 @@ Windows Release 标准构建成功，CTest **63/63**、前端回归 **4/4**。�
 
 **验收范围确认**：按用户要求，当前路由不可达的跨子网环境不阻塞 Phase 3。可互通局域网内的首次配置与配对已用同子网真机验证；可达的不同子网拓扑未实测。下一项为干净 macOS 首次引导，验证 Sunshine 官方装配、首次凭据与预设初始化、权限就绪和 6 位码显示。在隔离的 macOS 环境操作，保留主系统的 Sunshine、钥匙串和同子网配对。4 位 PIN 沿用历史验证。
 
+**现有 Mac 上的 Sunshine 重装引导（2026-12-06，通过）**
+
+- 环境为 Apple Silicon Mac、macOS 27.2.1（26B131）。使用仓库内现有的 `dist/SunDeck.app`（0.1.0，构建号 1，主程序时间 15:21:03 JST），从该路径重启后确认进程存活。本轮未重建。仓库基线为 `main` 的 `9e421cd`，工作区原有四处产品文件改动及 `.vscode/` 均保留，现有构建与工作区源代码的精确对应关系未核实。
+- 旧安装为 `/Applications/Sunshine.app`，版本 2026.914.233613，签名来自 LizardByte。PATH、两个 Homebrew 可执行文件路径及 LaunchAgent/Daemon 检查未发现其他 Sunshine。应用切换前有 UU 远程独立连接，Sunshine 端口仅监听，未发现活动串流连接。
+- 私有备份位于 `/Users/hongxu/SunDeckAcceptanceBackups/phase3-sunshine-20261206-152319-gOTJql`。已核对 `~/.config/sunshine/` 副本的目录内容、权限和属主，历史 Application Support 配置目录不存在。SunDeck 与 Sunshine 退出后，把旧应用原包移入备份，核实同一文件系统、原目录项消失、备份签名有效及 Sunshine 进程未重新出现。
+- SunDeck 从“只在家里 / 同一 Wi-Fi”流程自动下载并打开官方 `Sunshine-macOS-arm64.dmg`，日志于 15:27:27 JST 记录 `setup.sunshine_installer_launched`。安装环节唯一的人工操作是把 DMG 内的 `Sunshine.app` 拖到“应用程序”。新应用版本为 2026.914.233613，与旧版相同，签名验证通过，并确认与备份包是不同的文件系统目录项。
+- 向导自动识别新安装并继续准备。日志于 15:27:30 JST 记录预设应用，15:27:34 JST 确认自动重启成功。用户未报告再次点击“重新自动准备”、手动重启、打开 Sunshine Web 或重输管理凭据。用户在本机确认向导经过权限页并进入 6 位码配对页，复用既有权限，验收停在配对页。
+- Sunshine 当前从 `/Applications/Sunshine.app` 运行，本机 `/serverinfo` 返回 HTTP 200。Sunshine 配对状态文件和现有证书材料与备份逐字节一致。旧应用与配置备份保留，当前无需回退。首次凭据初始化、首次权限授权和干净 macOS 验收继续维持原状态。同子网 Windows 首次配对和 Desktop 沿用本节既有记录，4 位 PIN 沿用开发阶段验证。当前跨子网不互通不影响本项结论。
+
 **实测进度回填（2026-12-05，Windows + 当前 Mac 环境）**：
 
 | 验收项 | 当前实测结果 |
