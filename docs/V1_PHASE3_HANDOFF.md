@@ -1,10 +1,21 @@
 # SunDeck V1.0 Phase 3 交付报告与 Windows 机验收交接清单
 
 > **阶段**：Phase 3 — 零配置“傻瓜式”引导与官方依赖自动装配 + 低延迟配置调优 + 画质预设接入  
-> **日期**：2026-12-05  
+> **日期**：2026-12-06  
 > **前置基线**：`a454c0b`（Phase 2 闭环收尾，Mac `70/70 + 3/3`、Win `51/51`）  
-> **验收状态（截至 2026-12-06）**：Windows 在可恢复重置后的干净应用状态下通过官方 Moonlight 装配、预设写入、首次 6 位码配对和同子网 Desktop 启动；现有 Mac 通过官方 Sunshine ARM64 DMG 重装引导。Windows Release CTest **63/63**、前端回归 **4/4**。4 位 PIN 自动代配对沿用开发阶段验证。干净 macOS 的首次凭据初始化和权限授权、可互通的不同子网闭环、兼容硬件的 120 FPS/4:4:4 尚未验证。热点 + Tailscale 串流仍不稳定，列为后续专项。
+> **提交链路**：Phase 2 `a454c0b` → Phase 3 实现 `8a33ca4` → 联调与验收修复 `2233c4f..39eec60` → 验收回填 `ba65f98` → Phase 3 闭环收尾  
+> **当前状态**：✅ **Phase 3 已正式收尾闭环（可进入 Phase 4）** — 双端核心构建与全量自动化回归通过（Mac `SunDeckCoreTests` **91/91** + `SunDeckCLITests` **3/3** + 最新 `dist/SunDeck.app`、Windows Release CTest **63/63**、Windows 前端回归 **4/4** + `tsc/vite build`、Draft 2020-12 Schema **11/11**）；Windows 在可恢复重置后的干净应用状态下完成官方 Moonlight 装配、预设写入、首次 6 位码配对与同子网 Desktop 启动，现有 Mac 完成官方 Sunshine ARM64 DMG 重装引导、配置回滚及重启恢复闭环，且悬浮控制坞子面板画质切换、Windows 离线兜底与 Tailscale 三态均已实机通过。用户确认的非阻断后续专项（热点 + Tailscale DERP 串流与双向漫游、干净 macOS 首次凭据与权限初始化/可互通跨子网/120 FPS & 4:4:4 兼容 GPU 复验、Mac 离线时 Windows 解除配对偶发异常退出 `0xc0000409`）已归档至 §5，不阻塞进入 Phase 4。  
 > **实施依据**：[V1_PHASE3_PLAN.md](./V1_PHASE3_PLAN.md)、[V1_PHASE2_HANDOFF.md](./V1_PHASE2_HANDOFF.md)、[V1_COMMERCIAL_ROADMAP.md](./V1_COMMERCIAL_ROADMAP.md)（§3 Phase 3）、[V1_UX_AND_DESIGN_SPEC.md](./V1_UX_AND_DESIGN_SPEC.md)（§3.4, §4）、[PROTOCOL.md](./PROTOCOL.md)（§3.3, §3.4）、[AGENTS.md](../AGENTS.md)。
+
+### 当前状态与收尾结论
+
+- **已全面完成并验证**：
+  - **自动化验证与构建**：Mac 端 `./scripts/build-mac.sh`（`SunDeckCoreTests` **91/91**、`SunDeckCLITests` **3/3**、Release `dist/SunDeck.app` 组装）、Python Draft 2020-12 全部 11 份 Schema 校验（`ALL_SCHEMAS_VALIDATED_OK (11 schemas)`）、Windows 前端 `npx tsc --noEmit && npm run build` 与 `tests/onboarding-tailscale.test.mjs`（**4/4**），以及 Windows MSVC Release CMake + Catch2 CTest（**63/63**）。
+  - **双端真机验收范围**：Windows 可恢复重置干净应用状态下的 Moonlight 6.2.0 装配、注册表备份还原、最佳预设写入、首次 6 位码配对与同子网 Desktop 首帧；现有 Mac 官方 Sunshine ARM64 DMG 重装引导、配置备份回滚与重写重连；控制坞子面板 1 画质切换（办公清晰 40000 kbps / 影音流畅 20000 kbps）+ `[立即重连]`；先装 Windows 离线兜底；Tailscale 3 态（A/B/C）全部真机通过；双端日志脱敏复核无命中。
+- **用户确认的非阻断后续专项与待补测项**（详见 §4.3 与 §5，不阻塞 Phase 4）：
+  1. 热点 + Tailscale DERP 串流与双向漫游专项。
+  2. 隔离/硬件条件补测项：全新 macOS 首次凭据初始化与权限授权、可互通跨子网链路、具备 HEVC 4:4:4 硬解与 ≥120Hz 显示能力的硬件自检（以及未配对 Sunshine 实例的新鲜 4 位 PIN 握手复录）。
+  3. 已知待定位非阻断缺陷：Mac 离线时 Windows 点击“解除配对并撤销本设备”偶发异常退出（`0xc0000409`）。
 
 ---
 
@@ -34,15 +45,15 @@
 ### 2.2 Mac 端（`apps/mac-companion`）
 | 文件 | 变更 | 说明 |
 | :--- | :---: | :--- |
-| `Core/Setup/DependencyInstaller.swift` | 新增 | 官方 Sunshine（GitHub Release `.pkg`/`.dmg` → Homebrew → 官方页降级轮询）与按需 Tailscale 安装及 `tailscale status --json` 解析。 |
-| `Core/Sunshine/SunshineAPIClient.swift` | 新增 | Keychain `com.sundeck.sunshine.api` CRUD、本机 REST 认证探测、保存前凭据预检与重新授权、`/api/restart` 与 `/api/pin` 代理；兼容新版 `GET /api/pin` + `pairing_id` 审批及旧版 `pin`/`name` 回退。 |
+| `Core/Setup/DependencyInstaller.swift` | 新增 | 官方 Sunshine（GitHub Release `.pkg`/`.dmg` → Homebrew → 官方页降级轮询）与按需 Tailscale 安装及 `tailscale status --json` 解析；子进程 stdout/stderr 并发排空防 >64 KiB 管道阻塞。 |
+| `Core/Sunshine/SunshineAPIClient.swift` | 新增 | Keychain `com.sundeck.sunshine.api` CRUD、本机 REST 认证探测、保存前凭据预检与重新授权、`/api/restart`（兼容 macOS Sunshine 断连重启并轮询 `/api/config` 验证就绪）与 `/api/pin` 代理；兼容新版 `GET /api/pin` + `pairing_id` 审批及旧版 `pin`/`name` 回退。 |
 | `Core/Sunshine/SunshineConfigManager.swift` | 更新 | 新增 `MacQualityPreset`（`office`/`smooth`）、`SunDeckMacPreferences`、防覆盖 `initializeCredentialsIfNeeded`（CSPRNG + `--creds`）、`applyPreset` 强制 `encoder=videotoolbox`/`vt_realtime=enabled`/`hevc_mode=3`/`global_prep_cmd` 及 `launchSunshineIfNeeded`。 |
 | `Core/SyncServer/NetworkAddressDiscovery.swift` & `PairingManager.swift` | 更新 | `buildNetworkProfile(from:remoteAccessIntent:)` 按用户意图控制 `remote_access_enabled`，避免家庭公网 IPv6 误触跨网引导。 |
 | `Core/SyncServer/SyncModels.swift`, `HTTPWebSocketCodec.swift`, `TLSIdentityManager.swift`, `SyncServer.swift` | 更新 | 新增 `SunshinePairRequest`/`SunshinePairResponse`、502/503 状态行、`allowLocalEndpointReuse = true`、Bonjour `_sundeck._tcp` 广播及 `POST /api/v1/sunshine/pair` 路由。 |
-| `Core/VirtualDisplay/DisplayTopologyManager.swift` | 更新 | `hasExactMatchingMode` 校验高刷刷新率（防止 60Hz→120Hz 原地切屏回退 60Hz），抽取可测描述符匹配逻辑。 |
+| `Core/VirtualDisplay/DisplayTopologyManager.swift` & `SunshineWatchdog.swift` | 更新 | `hasExactMatchingMode` 校验高刷刷新率（防止 60Hz→120Hz 原地切屏回退 60Hz），抽取可测描述符匹配逻辑；Watchdog 要求明确串流活动证据后才恢复待机计数。 |
 | `Core/Logging/StructuredLogger.swift` | 更新 | 新增 `Basic `、`--creds` 与 JSON `"password"` 脱敏。 |
-| `UI/OnboardingWindow.swift` & `UI/SunDeckApp.swift` | 重构/更新 | D6 线性 4 步去术语化零配置向导（`520×560pt`：场景与网络意图 → 自动装配与静默配置 → 1.5s 权限轮询 → 6 位 PIN/QR 连入自动完成），接线 `SyncServer` 意图与代配对回调；既有 Sunshine 凭据保存前预检且可重新授权，Prep Command 从当前 App Bundle 动态解析 `sundeck-cli`。 |
-| `Tests/SunDeckCoreTests/{DependencyInstallerTests,SunshineAutoSetupTests,NetworkProfileAnd120HzTests}.swift` | 新增 | 覆盖官方资产筛选/降级、Tailscale JSON 解析、凭据防覆盖、日志脱敏、REST `/api/pin`、原子备份回滚、`POST /api/v1/sunshine/pair` 集成测试、网络意图与 120Hz 刷新率匹配。 |
+| `UI/OnboardingWindow.swift` & `UI/SunDeckApp.swift` | 重构/更新 | D6 线性 4 步去术语化零配置向导（`520×560pt`：场景与网络意图 → 自动装配与静默配置 → 1.5s 权限轮询 → 6 位 PIN/QR 连入自动完成），接线 `SyncServer` 意图与代配对回调；既有 Sunshine 凭据保存前预检且可重新授权，支持 `sessionNonce` 重置与跳过多余重启，Prep Command 从当前 App Bundle 动态解析 `sundeck-cli`。 |
+| `Tests/SunDeckCoreTests/{DependencyInstallerTests,SunshineAutoSetupTests,NetworkProfileAnd120HzTests}.swift` & `{SunshineConfigManagerTests,SunshineWatchdogTests}.swift` | 新增/更新 | 覆盖官方资产筛选/降级、Tailscale JSON 解析、凭据防覆盖、`restartSunshine` 断连重启恢复与失败边界、日志脱敏、REST `/api/pin`、原子备份回滚、`POST /api/v1/sunshine/pair` 集成测试、网络意图、Watchdog 活动证据与 120Hz 刷新率匹配。 |
 
 ### 2.3 Windows 端 C++ 与前端（`apps/win-companion`）
 | 文件 | 变更 | 说明 |
@@ -54,22 +65,22 @@
 | `src/setup/MoonlightConfigurator.{hpp,cpp}` | 新增 | `IRegistryStore`、`moonlight_reg_backup.json` 原子备份与 `RestoreBackup()`、`LaunchMoonlightStream`、`PairMoonlightWithSunshine`（`list` 预检；CSPRNG 4 位 PIN；异步代提交期间持续排空输出管道；最终握手后再次以官方 `list` 验证持久化配对，再正常关闭 pair 进程）与 `ReconnectMoonlight`。 |
 | `src/setup/DependencyInstaller.{hpp,cpp}` | 新增 | `winget` 优先 → GitHub Release 官方 `.exe` 下载拉起 → 官方页降级，含按需 Tailscale 装配。 |
 | `src/setup/LanDiscovery.{hpp,cpp}` | 新增 | 原生 Win32 DNS-SD（`windns.h` + `dnsapi`）发现 `_sundeck._tcp.local` 与短超时 `ProbeHostPort`。 |
-| `src/sync/{CredentialStore,ProtocolMessages,SyncHttpClient,SyncClientService}.{hpp,cpp}` & `src/logging/Redactor.cpp` | 更新 | DPAPI 持久化 `network_profile`；新增 `SubmitSunshinePin`；Asio 800ms LAN 优先非阻塞候选漫游重连；补齐 `Basic ` 与 `"password"` 脱敏。 |
+| `src/sync/{ConnectionRoutes,CredentialStore,ProtocolMessages,SyncHttpClient,SyncClientService}.{hpp,cpp}` & `src/logging/Redactor.cpp` | 新增/更新 | `ConnectionRoutes`（私网 IPv4 优先绑定物理网卡、规避 TUN 路由回退）；DPAPI 持久化 `network_profile`；新增 `SubmitSunshinePin`；Asio 800ms LAN 优先非阻塞候选漫游重连与返家切回 LAN 探测；补齐 `Basic ` 与 `"password"` 脱敏。 |
 | `src/ui/AppMessages.hpp`, `src/main.cpp`, `CMakeLists.txt` | 更新 | 新增 `WM_SUNDECK_ASYNC_TASK` 异步任务调度、开机/向导状态持久化、mDNS/Tailscale 探测定时器与全部 Phase 3 WebView2 指令。 |
 | `frontend/src/{bridge.ts,App.tsx}` & `frontend/src/onboarding/OnboardingWizard.tsx` | 更新/新增 | 迁出旧四步卡片为 D6 3 步线性向导（自动装配 → 并行扫描/`network_profile` 继承/Tailscale 3 态/兜底出口 → 悬浮坞引导与一键连接）；主控台新增“连接我的 Mac”、画质预设与折叠“高级与诊断”微调。 |
-| `frontend/src/dock/DisplayPanel.tsx` | 更新 | 补齐悬浮控制坞子面板 1 画质场景预设（`办公清晰` / `影音流畅`）、GPU 4:4:4 降级提示与 `[立即重连]`。 |
-| `tests/{MoonlightPresetLogicTests,EndpointSelectorTests,TailscaleStatusParserTests,MoonlightConfiguratorTests}.cpp` & `{RedactorTests,ProtocolMessagesTests}.cpp` | 新增/更新 | 覆盖 120Hz/4:4:4 策略、注册表孤立 HKCU 临时键读写/备份/回滚、端点漫游、Tailscale 3 态、脱敏与 `SunshinePair` 校验。 |
+| `frontend/src/dock/{DisplayPanel,FloatingDockApp}.tsx` | 更新 | 补齐悬浮控制坞子面板 1 画质场景预设（`办公清晰` / `影音流畅`）、GPU 4:4:4 降级提示与 `[立即重连]`，并保持展开态命中区域与布局同步。 |
+| `tests/{MoonlightPresetLogicTests,EndpointSelectorTests,TailscaleStatusParserTests,MoonlightConfiguratorTests}.cpp` & `{FloatingDockLayoutTests,RedactorTests,ProtocolMessagesTests}.cpp` & `frontend/tests/onboarding-tailscale.test.mjs` | 新增/更新 | 覆盖 120Hz/4:4:4 策略、注册表孤立 HKCU 临时键读写/备份/回滚、端点漫游、Tailscale 3 态前端与状态机回归、脱敏与 `SunshinePair` 校验。 |
 
 ---
 
-## 3. 本机（macOS）已实测验证结果
+## 3. 本机（macOS）已实测验证结果（2026-12-06 收尾复核）
 
 | 验证项 | 命令与条件 | 实际结果 |
 | :--- | :--- | :--- |
-| **Mac 端全量测试与打包** | `./scripts/build-mac.sh` | ✅ **Exit 0**：`SunDeckCoreTests` **82/82 passed (0 failures)**；`SunDeckCLITests` **3/3 passed (0 failures)**；Release 产物 `dist/SunDeck.app` 组装完成。 |
-| **Draft 2020-12 Schema 校验** | `mise x uv@0.13.9 -- uv run --offline --with jsonschema --with referencing` | ✅ **ALL_SCHEMAS_VALIDATED_OK (11 schemas)**（覆盖全部 10 份冻结 Schema + 新增 `sunshine-pair.schema.json`）。 |
-| **Windows 前端校验** | `cd apps/win-companion/frontend && npx tsc --noEmit && npm run build` | ✅ **Exit 0**：TypeScript 类型检查零错误，`vite build` 1.27s 完成输出。 |
-| **Windows C++ 静态编译项排查** | 人工核查全量新增/修改 C++ 文件 | ✅ 已补齐 `EndpointSelector.cpp` `<cctype>`、`MoonlightConfigurator.{hpp,cpp}` `<memory>`/`<cstring>`，并消除 `MoonlightConfigurator.cpp` 与 `LanDiscovery.cpp` 潜在 MSVC `/W4` C4189 警告。⚠️ **尚未在 Windows 机器运行 MSVC 编译与 Catch2 CTest**，需交由 §4 完成。 |
+| **Mac 端全量测试与打包** | `./scripts/build-mac.sh` | ✅ **Exit 0**：`SunDeckCoreTests` **91/91 passed (0 failures)**（含 `39eec60` `restartSunshine` 断连恢复 3 项回归）；`SunDeckCLITests` **3/3 passed (0 failures)**；Release 产物 `dist/SunDeck.app` 组装完成。 |
+| **Draft 2020-12 Schema 校验** | `mise x uv@0.13.9 -- uv run --offline --with jsonschema --with referencing` | ✅ **ALL_SCHEMAS_VALIDATED_OK (11 schemas)**（覆盖全部 10 份冻结 Schema + 新增 `sunshine-pair.schema.json` 及其 `SunshinePairRequest`/`SunshinePairResponse` 载荷）。 |
+| **Windows 前端构建与单测** | `cd apps/win-companion/frontend && npx tsc --noEmit && npm run build && node --test tests/onboarding-tailscale.test.mjs` | ✅ **Exit 0**：TypeScript 零错误、`vite build` 1.40s 输出成功，`onboarding-tailscale.test.mjs` **4/4 pass (0 fail)**。 |
+| **合规与阶段边界核查** | `git diff --name-status a454c0b..origin/main` + `Package.swift` / `vcpkg.json` / `package.json` + Hook 关键字扫描 | ✅ **通过**：依赖清单零变更，无任何 GPL-3.0 源码或上游二进制入库，Windows 零 Hook / 零 `SendInput`，无提前越界进入 Phase 4。 |
 
 ---
 
@@ -184,3 +195,29 @@ Windows Release 标准构建成功，CTest **63/63**、前端回归 **4/4**。�
 Mac 日志确认低负载 H.264 VideoToolbox 同样反复报告未生成 IDR。保持 720p@30、2500 kbps、H.264/SDR 与同一热点，Windows 改用软件解码后收到视频包并维持会话约 38 秒，但 Moonlight 统计网络丢帧 **96.85%**、平均网络延迟 **1640 ms**、实际渲染 **0.39 FPS**。主动结束该次测试后，Sunshine 状态接口仍返回 HTTP 200。官方预发布版 `v2026.1202.222431` 包含 macOS 原生 VideoToolbox 编码器（Sunshine PR #6086），该版本及可建立 Tailscale 直连的异网环境均待对照。
 
 切回家庭 Wi-Fi 后，SunDeck 原有同步连接仍留在 Tailscale。Windows 新版会在远程同步期间定期检测本机直连路由和 Mac 同步端口，并通过既有证书绑定机制切回 LAN。受控真机验收让测试版首次优先走 Tailscale，同一个 SunDeck 进程约 9 秒后迁回 LAN。串流另行验证：已恢复 3120×2080@60、40000 kbps，Moonlight 6.2 收到 LAN 地址参数后，仍使用其缓存的 Tailscale 本地地址。完整的串流双向切换待验收。
+
+---
+
+## 5. Phase 3 闭环收尾确认与非阻断遗留专项（Phase 4 前基线）
+
+### 5.1 Phase 4 进入基线（已验证，零退化门禁）
+
+| 端 / 模块 | 基线指标 | 说明 |
+| :--- | :--- | :--- |
+| **Mac 端 XCTest** | `SunDeckCoreTests` **91/91** + `SunDeckCLITests` **3/3** | 含 `restartSunshine` 断连重试、`NetworkProfile`、`120Hz`、`DependencyInstaller`、`Watchdog`、`SyncServer` 全量集成回归；Release `dist/SunDeck.app` 可完整组装。 |
+| **Windows 端 CTest** | Release Catch2 **63/63** | 含 Phase 2 `51/51` 与 Phase 3 新增的预设逻辑、端点漫游、Tailscale 3 态、Moonlight 注册表备份/回滚、脱敏与协议消息测试。 |
+| **Windows 前端** | `tsc --noEmit` + `vite build` + **4/4** `onboarding-tailscale.test.mjs` | 无类型错误，Tailscale 3 态及地址兜底状态机通过单测。 |
+| **协议与合规** | **11/11** Draft 2020-12 Schema + 零新增三方依赖 / 零 Hook | 保持 GPL-3.0 严格进程边界与原生系统 API 实现。 |
+
+### 5.2 非阻断后续专项与待补测清单（归档追踪）
+
+以下事项经实机验收如实记录、由用户确认不阻塞 Phase 3 收尾与 Phase 4 启动，后续按独立专项或目标硬件/隔离快照条件安排推进与验证：
+
+1. **热点 + Tailscale DERP 串流与双向漫游专项**
+   - 现象：手机热点经 Tailscale DERP 中继时 RTSP/UDP 47999 控制握手及 VideoToolbox IDR 易超时/高丢包（`96.85%`），`ping_timeout = 30000` 单变量实测仍高延迟；此外切回家庭 Wi-Fi 后 SunDeck 同步层已可自动迁回 LAN（~9s），但 Moonlight 6.2 会缓存此前 Tailscale 地址，完整串流层双向漫游策略与官方新版本（如含原生 VideoToolbox 编码器的 `v2026.1202.222431` / PR #6086）及 Tailscale P2P 直连异网环境待专项验证。
+2. **隔离环境 / 特定硬件补测项**
+   - 全新干净 macOS（无历史 Sunshine/Keychain/TCC 权限）下的首次凭据初始化（`--creds`）、首次屏幕录制与辅助功能授权引导及全新 Sunshine 实例的 4 位 PIN 自动化配对握手全流程。
+   - 可互通的不同子网（Router-to-Router 可达）拓扑下的首次 6 位码配对与 Desktop 启动。
+   - 支持 HEVC 4:4:4 硬解 GPU + ≥120Hz 显示链路下的 `yuv444="true"` 与 120fps 实机帧率/延迟（`Decoding time < 3ms`）自检。
+3. **已知非阻断缺陷待排查**
+   - Mac 同步端口不可达（离线）时，Windows 主控台点击“解除配对并撤销本设备”后本地凭据虽正常清除，但偶发进程异常退出（Windows Application 事件日志 `0xc0000409`），待后续独立复现定位。
