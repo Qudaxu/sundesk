@@ -809,6 +809,11 @@ void SyncClientService::SendLocalText(std::string text, std::string sha256) {
 void SyncClientService::SendLocalImage(std::vector<std::byte> png, std::string sha256) {
     auto credentials = Credentials();
     if (!credentials || clipboardPaused_) return;
+    if (!CurrentEntitlements().clipboard_image) {
+        EmitError("LICENSE_PRO_REQUIRED",
+                  "严格授权门控下剪贴板图片同步需要 SunDeck Pro 授权。");
+        return;
+    }
     EnqueueJob([this, credentials = *credentials, png = std::move(png),
                 sha256 = std::move(sha256)]() mutable {
         try {
@@ -1106,6 +1111,10 @@ void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
         return;
     }
     const bool uploadAllowed = CurrentEntitlements().file_upload;
+    if (!uploadAllowed) {
+        EmitError("LICENSE_PRO_REQUIRED",
+                  "严格授权门控下发送文件到 Mac 需要 SunDeck Pro 授权。");
+    }
     for (const auto& file : files) {
         const auto id = CredentialStore::NewUuid();
         const auto name = FilenameUtf8(file);

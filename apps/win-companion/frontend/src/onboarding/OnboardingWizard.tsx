@@ -114,17 +114,17 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
     <div className="mx-auto flex max-w-xl flex-col gap-5 px-6 py-8">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold text-slate-100">欢迎使用 SunDeck</h1>
-          <p className="mt-0.5 text-xs text-slate-400">只需 3 步，即可从 Windows 流畅控制你的 Mac</p>
+          <h1 className="text-lg font-semibold text-[var(--sd-text-primary)]">欢迎使用 SunDeck</h1>
+          <p className="mt-0.5 text-xs text-[var(--sd-text-secondary)]">只需 3 步，即可从 Windows 流畅控制你的 Mac</p>
         </div>
-        <span className="tabular-nums text-xs text-slate-400">第 {step} / 3 步</span>
+        <span className="tabular-nums text-xs text-[var(--sd-text-secondary)]">第 {step} / 3 步</span>
       </div>
 
       <div className="grid grid-cols-3 gap-1.5">
         {[1, 2, 3].map((idx) => (
           <div
             key={idx}
-            className={`h-1 rounded-full ${idx <= step ? 'bg-blue-500' : 'bg-slate-700'}`}
+            className={`h-1 rounded-full ${idx <= step ? 'bg-blue-500' : 'bg-[var(--sd-bg-hover)]'}`}
           />
         ))}
       </div>
@@ -139,7 +139,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
       )}
 
       {step === 1 && (
-        <section className="space-y-4 rounded-2xl border border-slate-700/60 bg-slate-800/50 p-5">
+        <section className="space-y-4 rounded-2xl border border-[var(--sd-border-subtle)] bg-[var(--sd-bg-surface)] p-5">
           <div className="flex items-start gap-3">
             {step1Ready ? (
               <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-400" size={20} />
@@ -147,32 +147,32 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               <LoaderCircle className="mt-0.5 shrink-0 animate-spin text-blue-400" size={20} />
             )}
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">
+              <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">
                 {step1Ready ? '本机远程环境已优化就绪' : '正在自动优化远程流畅度与键位…'}
               </h2>
-              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+              <p className="mt-1 text-xs leading-relaxed text-[var(--sd-text-secondary)]">
                 自动装配官方桌面串流组件，并备份原设置后写入低延迟全屏、鼠标直映与高刷适配参数。
               </p>
             </div>
           </div>
 
-          <div className="space-y-2 rounded-xl bg-slate-900/55 p-3.5 text-xs">
+          <div className="space-y-2 rounded-xl bg-[var(--sd-bg-subtle)]/55 p-3.5 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-slate-300">远程画面客户端组件</span>
+              <span className="text-[var(--sd-text-secondary)]">远程画面客户端组件</span>
               <span className={state.moonlight_installed ? 'text-emerald-300' : 'text-amber-300'}>
                 {state.moonlight_installed ? '已安装' : setup.moonlight_install_message || '准备中…'}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-300">低延迟画面与键盘适配</span>
-              <span className={setup.moonlight_preset_applied ? 'text-emerald-300' : 'text-slate-400'}>
+              <span className="text-[var(--sd-text-secondary)]">低延迟画面与键盘适配</span>
+              <span className={setup.moonlight_preset_applied ? 'text-emerald-300' : 'text-[var(--sd-text-secondary)]'}>
                 {setup.moonlight_preset_applied
                   ? `已就绪（${state.monitor_refresh_hz >= 120 ? '120Hz 高刷优先' : `${state.monitor_refresh_hz}Hz`}）`
                   : '等待组件就绪'}
               </span>
             </div>
             {setup.moonlight_backup_exists && (
-              <p className="text-[11px] text-slate-500">已自动备份原设置，随时可在高级设置中一键还原。</p>
+              <p className="text-[11px] text-[var(--sd-text-tertiary)]">已自动备份原设置，随时可在高级设置中一键还原。</p>
             )}
           </div>
 
@@ -190,7 +190,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                 <button
                   type="button"
                   onClick={startMoonlightInstall}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-600"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-xs text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]"
                 >
                   <RefreshCw size={12} />重试自动安装
                 </button>
@@ -202,7 +202,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             <button
               type="button"
               onClick={skipOnboardingForNow}
-              className="text-xs text-slate-400 hover:text-slate-200"
+              className="text-xs text-[var(--sd-text-secondary)] hover:text-[var(--sd-text-primary)]"
             >
               跳过向导
             </button>
@@ -219,22 +219,22 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
       )}
 
       {step === 2 && (
-        <section className="space-y-4 rounded-2xl border border-slate-700/60 bg-slate-800/50 p-5">
+        <section className="space-y-4 rounded-2xl border border-[var(--sd-border-subtle)] bg-[var(--sd-bg-surface)] p-5">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">寻找你的 Mac</h2>
-            <p className="mt-1 text-xs text-slate-400">
+            <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">寻找你的 Mac</h2>
+            <p className="mt-1 text-xs text-[var(--sd-text-secondary)]">
               建议先在 Mac 上打开 SunDeck；若 Mac 暂不在身边，也可以先完成本机准备，稍后再配对。
             </p>
           </div>
 
           {state.paired && !pairedHostReady && (
-            <div className="rounded-xl bg-slate-900/55 p-4 text-xs text-slate-300" role="status">
+            <div className="rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs text-[var(--sd-text-secondary)]" role="status">
               {state.sync_state !== 'connected'
                 ? '正在等待 Mac 上的 SunDeck 重新连接。'
                 : setup.sunshine_reachable === false
                   ? 'Mac 上的 SunDeck 已连接。请启动 Sunshine 以恢复远程画面。'
                   : '正在检查 Mac 上的 Sunshine 是否可用…'}
-              <p className="mt-1 text-slate-400">已保存配对，服务恢复后会自动继续。</p>
+              <p className="mt-1 text-[var(--sd-text-secondary)]">已保存配对，服务恢复后会自动继续。</p>
             </div>
           )}
 
@@ -243,8 +243,8 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               <div className="flex items-start gap-2.5">
                 <Globe className="mt-0.5 shrink-0 text-blue-300" size={16} />
                 <div>
-                  <p className="font-medium text-slate-100">你的 Mac 已开启外出远程，现在顺手为这台电脑开启跨网通道吗？</p>
-                  <p className="mt-1 text-slate-300">开启后无论在家同一 Wi-Fi 还是在公司/外出，都能直接连回这台 Mac。</p>
+                  <p className="font-medium text-[var(--sd-text-primary)]">你的 Mac 已开启外出远程，现在顺手为这台电脑开启跨网通道吗？</p>
+                  <p className="mt-1 text-[var(--sd-text-secondary)]">开启后无论在家同一 Wi-Fi 还是在公司/外出，都能直接连回这台 Mac。</p>
                 </div>
               </div>
               <div className="flex gap-2">
@@ -258,7 +258,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                 <button
                   type="button"
                   onClick={() => setSkipTailscaleInheritance(true)}
-                  className="rounded-lg bg-slate-700 px-3 py-1.5 text-slate-200 hover:bg-slate-600"
+                  className="rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]"
                 >
                   稍后在设置中开启
                 </button>
@@ -282,8 +282,8 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                       onClick={() => setSelectedMac(mac)}
                       className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs ${
                         active
-                          ? 'border-blue-400 bg-blue-500/15 text-slate-100'
-                          : 'border-slate-700 bg-slate-900/60 text-slate-300'
+                          ? 'border-blue-400 bg-blue-500/15 text-[var(--sd-text-primary)]'
+                          : 'border-[var(--sd-border-default)] bg-[var(--sd-bg-subtle)] text-[var(--sd-text-secondary)]'
                       }`}
                     >
                       <span className="flex items-center gap-2 font-medium">
@@ -306,8 +306,8 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                     }
                     className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs ${
                       selectedMac?.host === setup.tailscale_matched_host
-                        ? 'border-blue-400 bg-blue-500/15 text-slate-100'
-                        : 'border-slate-700 bg-slate-900/60 text-slate-300'
+                        ? 'border-blue-400 bg-blue-500/15 text-[var(--sd-text-primary)]'
+                        : 'border-[var(--sd-border-default)] bg-[var(--sd-bg-subtle)] text-[var(--sd-text-secondary)]'
                     }`}
                   >
                     <span className="flex items-center gap-2 font-medium">
@@ -326,7 +326,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                   value={pin}
                   onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
                   placeholder="输入 Mac 上显示的 6 位配对码"
-                  className="flex-1 rounded-lg border border-slate-600 bg-slate-900/80 px-3 py-2 text-center font-mono text-sm tracking-widest text-slate-100 outline-none focus:border-blue-400"
+                  className="flex-1 rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-3 py-2 text-center font-mono text-sm tracking-widest text-[var(--sd-text-primary)] outline-none focus:border-blue-400"
                 />
                 <button
                   type="button"
@@ -344,16 +344,16 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
           )}
 
           {!state.paired && setup.discovered_lan_macs.length === 0 && setup.tailscale_three_state !== 'found_online' && (
-            <div className="space-y-3 rounded-xl bg-slate-900/55 p-4 text-xs">
+            <div className="space-y-3 rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-2 text-slate-200">
+                <span className="flex items-center gap-2 text-[var(--sd-text-primary)]">
                   <LoaderCircle size={14} className="animate-spin text-blue-400" />
                   正在搜索同一 Wi-Fi 下的 Mac…
                 </span>
                 <button
                   type="button"
                   onClick={handleCopyMacDownload}
-                  className="inline-flex items-center gap-1 rounded-md bg-slate-800 px-2.5 py-1 text-[11px] text-blue-300 hover:bg-slate-700"
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--sd-bg-subtle)] px-2.5 py-1 text-[11px] text-blue-300 hover:bg-[var(--sd-bg-hover)]"
                 >
                   <Copy size={11} />{copiedMacLink ? '已复制 Mac 下载链接' : '复制 Mac 下载链接'}
                 </button>
@@ -363,24 +363,24 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
           )}
 
           {!state.paired && (
-              <div className="space-y-2 rounded-xl bg-slate-900/55 p-4 text-xs">
+              <div className="space-y-2 rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs">
                 <button
                   type="button"
                   onClick={() => setShowUriInput((v) => !v)}
-                  className="flex w-full items-center justify-between rounded-lg bg-slate-800/80 px-3 py-2 text-left text-slate-200 hover:bg-slate-700/70"
+                  className="flex w-full items-center justify-between rounded-lg bg-[var(--sd-bg-subtle)] px-3 py-2 text-left text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]/70"
                 >
                   <span>用 Mac 地址或一键配对口令连接</span>
-                  <span className="text-[11px] text-slate-400">{showUriInput ? '收起' : '展开'}</span>
+                  <span className="text-[11px] text-[var(--sd-text-secondary)]">{showUriInput ? '收起' : '展开'}</span>
                 </button>
 
                 {showUriInput && (
-                  <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900/70 p-3">
+                  <div className="space-y-2 rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] p-3">
                     <textarea
                       rows={2}
                       value={pairUri}
                       onChange={(e) => setPairUri(e.target.value)}
                       placeholder="粘贴 Mac 上复制的一键配对口令"
-                      className="w-full resize-none rounded-lg border border-slate-600 bg-slate-950/70 p-2 font-mono text-[11px] text-slate-200 outline-none focus:border-blue-400"
+                      className="w-full resize-none rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] p-2 font-mono text-[11px] text-[var(--sd-text-primary)] outline-none focus:border-blue-400"
                     />
                     {uriNeedsTailscaleHint && (
                       <div className="space-y-2 rounded-lg bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
@@ -404,14 +404,14 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                         配对这台 Mac
                       </button>
                     </div>
-                    <form className="space-y-2 border-t border-slate-700 pt-2"
+                    <form className="space-y-2 border-t border-[var(--sd-border-default)] pt-2"
                       onSubmit={(e) => { e.preventDefault(); handlePairSelected(manualHost.trim(), 0); }}>
                       <input
                         value={manualHost}
                         onChange={(e) => setManualHost(e.target.value)}
                         placeholder="Mac IP 地址或主机名"
                         aria-label="Mac 地址"
-                        className="w-full rounded-lg border border-slate-600 bg-slate-950/70 px-2.5 py-1.5 text-slate-200"
+                        className="w-full rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-2.5 py-1.5 text-[var(--sd-text-primary)]"
                       />
                       <div className="flex gap-2">
                         <input
@@ -422,7 +422,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                           onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
                           placeholder="6 位配对码"
                           aria-label="手动连接配对码"
-                          className="min-w-0 flex-1 rounded-lg border border-slate-600 bg-slate-950/70 px-2.5 py-1.5 text-slate-200"
+                          className="min-w-0 flex-1 rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-2.5 py-1.5 text-[var(--sd-text-primary)]"
                         />
                         <button type="submit" disabled={!manualHost.trim() || pin.length !== 6 || pairingBusy}
                           className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white disabled:opacity-50">
@@ -439,14 +439,14 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             <button
               type="button"
               onClick={() => setShowLocalSetup(true)}
-              className="text-xs text-slate-400 hover:text-slate-200"
+              className="text-xs text-[var(--sd-text-secondary)] hover:text-[var(--sd-text-primary)]"
             >
               上一步
             </button>
             <button
               type="button"
               onClick={skipOnboardingForNow}
-              className="rounded-lg border border-slate-600 px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-700/60"
+              className="rounded-lg border border-[var(--sd-border-default)] px-3.5 py-2 text-xs text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]/60"
             >
               先完成本机准备，稍后再配对
             </button>
@@ -455,24 +455,24 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
       )}
 
       {step === 3 && (
-        <section className="space-y-4 rounded-2xl border border-slate-700/60 bg-slate-800/50 p-5">
+        <section className="space-y-4 rounded-2xl border border-[var(--sd-border-subtle)] bg-[var(--sd-bg-surface)] p-5">
           <div className="flex items-start gap-3">
             <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-400" size={20} />
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">一切准备就绪！</h2>
-              <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                进入全屏远程桌面后，把鼠标移至屏幕<strong className="text-slate-200">右上角微弱竖条</strong>，即可呼出悬浮控制坞调节清晰度、切换键位、收发文件或一键切回 Windows。
+              <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">一切准备就绪！</h2>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--sd-text-secondary)]">
+                进入全屏远程桌面后，把鼠标移至屏幕<strong className="text-[var(--sd-text-primary)]">右上角微弱竖条</strong>，即可呼出悬浮控制坞调节清晰度、切换键位、收发文件或一键切回 Windows。
               </p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--sd-text-secondary)]">
                 若 Moonlight 捕获了鼠标，按 Ctrl+Alt+Shift+Z 释放，再操作控制坞。
               </p>
             </div>
           </div>
 
-          <div className="rounded-xl bg-slate-900/55 p-4 text-xs text-slate-300">
+          <div className="rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs text-[var(--sd-text-secondary)]">
             <div className="flex items-center justify-between">
               <span>已配对 Mac</span>
-              <span className="font-medium text-slate-100">{state.server_name || 'Mac'}</span>
+              <span className="font-medium text-[var(--sd-text-primary)]">{state.server_name || 'Mac'}</span>
             </div>
             <div className="mt-2 flex items-center justify-between">
               <span>连接方式</span>
@@ -486,7 +486,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             <button
               type="button"
               onClick={completeOnboarding}
-              className="text-xs text-slate-400 hover:text-slate-200"
+              className="text-xs text-[var(--sd-text-secondary)] hover:text-[var(--sd-text-primary)]"
             >
               进入主控台
             </button>
@@ -506,22 +506,22 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
       )}
 
       {step !== 1 && (
-        <section className="space-y-2.5 rounded-2xl border border-slate-700/60 bg-slate-800/50 px-5 py-4 text-xs">
+        <section className="space-y-2.5 rounded-2xl border border-[var(--sd-border-subtle)] bg-[var(--sd-bg-surface)] px-5 py-4 text-xs">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--sd-text-primary)]">
               <Globe size={15} />Tailscale 跨网扫描
             </h2>
             <button
               type="button"
               onClick={scanMacs}
               disabled={setup.tailscale_scan_in_progress}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-700 px-3 py-1.5 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)] disabled:opacity-50"
             >
               <RefreshCw size={13} className={setup.tailscale_scan_in_progress ? 'animate-spin' : undefined} />
               重新扫描
             </button>
           </div>
-          <p className="text-slate-300" role="status">
+          <p className="text-[var(--sd-text-secondary)]" role="status">
             {setup.tailscale_three_state === null
               ? '正在扫描 Tailscale 网络…'
               : tailscaleMessages[setup.tailscale_three_state]}

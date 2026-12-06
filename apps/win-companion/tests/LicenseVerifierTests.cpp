@@ -148,6 +148,7 @@ TEST_CASE("LicenseEntitlements computes strict-gate vs soft-gate capabilities", 
     CHECK_FALSE(strictFree.uu_office_keymap);
     CHECK_FALSE(strictFree.clipboard_image);
     CHECK_FALSE(strictFree.file_upload);
+    CHECK_FALSE(strictFree.file_download);
     CHECK(strictFree.max_controllers == 1);
 
     const auto strictPro = LicenseEntitlements::Compute(proRes, true);
@@ -156,6 +157,7 @@ TEST_CASE("LicenseEntitlements computes strict-gate vs soft-gate capabilities", 
     CHECK(strictPro.uu_office_keymap);
     CHECK(strictPro.clipboard_image);
     CHECK(strictPro.file_upload);
+    CHECK(strictPro.file_download);
     CHECK_FALSE(strictPro.max_controllers.has_value());
 
     const auto softFree = LicenseEntitlements::Compute(expiredRes, false);
@@ -164,7 +166,9 @@ TEST_CASE("LicenseEntitlements computes strict-gate vs soft-gate capabilities", 
     CHECK(softFree.uu_office_keymap);
     CHECK(softFree.clipboard_image);
     CHECK(softFree.file_upload);
+    CHECK(softFree.file_download);
     CHECK_FALSE(softFree.max_controllers.has_value());
+    CHECK_NOTHROW(LicenseVerifier::DefaultPublicKey());
 }
 
 TEST_CASE("Redactor masks offline SUNDECK1 license keys", "[license][logging]") {

@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import ServiceManagement
 import SunDeckCore
 import SwiftUI
 
@@ -15,29 +16,49 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
     @Published var fileDropDockEnabled: Bool = UserDefaults.standard.object(forKey: "SunDeckMacFileDropDockEnabled") as? Bool ?? true
+    @Published var appearancePreference: SunDeckAppearancePreference = SunDeckAppearancePreference.load()
+    @Published var launchAtLoginEnabled: Bool = (SMAppService.mainApp.status == .enabled)
+    @Published private(set) var onboardingCompleted: Bool = UserDefaults.standard.bool(forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
 
     fileprivate func updateDisplayState(_ state: VirtualDisplayStateSnapshot) {
+        guard displayState != state else { return }
         displayState = state
     }
 
     fileprivate func updateInputState(_ state: MacInputStateSnapshot) {
+        guard inputState != state else { return }
         inputState = state
     }
 
     fileprivate func updateSyncState(_ state: SyncServerSnapshot) {
+        guard syncState != state else { return }
         syncState = state
     }
 
     fileprivate func updatePowerState(_ state: PowerAssertionSnapshot) {
+        guard powerState != state else { return }
         powerState = state
     }
 
     fileprivate func updateLicenseState(_ state: LicenseStatusSnapshot) {
+        guard licenseState != state else { return }
         licenseState = state
     }
 
     fileprivate func updateDiagnostics(_ report: FullSystemDiagnosticsReport) {
+        // Ignore checkedAt timestamp so unchanged polling ticks never emit objectWillChange
+        // and never tear down an open macOS MenuBarExtra submenu.
+        let unchanged = diagnostics.permissions == report.permissions
+            && diagnostics.sunshine == report.sunshine
+            && diagnostics.network == report.network
+            && diagnostics.configAudit == report.configAudit
+        guard !unchanged else { return }
         diagnostics = report
+    }
+
+    fileprivate func updateOnboardingCompleted(_ completed: Bool) {
+        guard onboardingCompleted != completed else { return }
+        onboardingCompleted = completed
     }
 
     fileprivate func updateServerStatus(running: Bool, socketPath: String, error: String? = nil) {
@@ -60,7 +81,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var sunshineConfigManager: SunshineConfigManager?
     private(set) var dependencyInstaller = DependencyInstaller()
     private(set) var sunshineAPIClient = SunshineAPIClient()
-    private var pairingWindowController: PairingWindowController?
+    private var settingsWindowController: SettingsWindowController?
     private var onboardingWindowController: OnboardingWindowController?
     private var fileDropDockController: MacFileDropDockController?
     private var signalSources: [DispatchSourceSignal] = []
@@ -80,6 +101,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        model.appearancePreference.saveAndApply()
 
         let logURL = StructuredLogger.defaultLogFileURL(fileName: "companion.log")
         let logger = StructuredLogger(logFileURL: logURL, component: "mac-companion")
@@ -153,7 +175,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.sunshineConfigManager = sunshineMgr
         self.dependencyInstaller = DependencyInstaller(logger: logger)
         self.sunshineAPIClient = SunshineAPIClient(logger: logger)
-        self.pairingWindowController = PairingWindowController()
+        self.settingsWindowController = SettingsWindowController()
         self.onboardingWindowController = OnboardingWindowController()
         self.fileDropDockController = MacFileDropDockController(
             onSendFiles: { [weak self] urls in
@@ -284,8 +306,38 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func openSettingsWindow(tab: SettingsTab = .general) {
+        settingsWindowController?.show(model: model, delegate: self, tab: tab)
+    }
+
     func openPairingWindow() {
-        pairingWindowController?.show(model: model, delegate: self)
+        openSettingsWindow(tab: .pairing)
+    }
+
+    func setAppearancePreference(_ preference: SunDeckAppearancePreference) {
+        model.appearancePreference = preference
+        preference.saveAndApply()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            model.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+        } catch {
+            logger?.warn("app.launch_at_login_failed", "Failed to update launch at login: \(error.localizedDescription)")
+            model.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+        }
+    }
+
+    func setDisplayScaleMode(_ mode: ScaleMode) {
+        guard let manager = displayManager else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = manager.applyScaleMode(mode)
+        }
     }
 
     func refreshPairingPin() {
@@ -425,7 +477,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openLicenseWindow() {
-        onboardingWindowController?.showLicenseWindow(model: model, delegate: self)
+        openSettingsWindow(tab: .license)
     }
 
     func applySunshinePreset(_ preset: MacQualityPreset) throws -> SunshineConfigApplyResult {
@@ -439,11 +491,13 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func markOnboardingCompleted() {
         UserDefaults.standard.set(true, forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
+        model.updateOnboardingCompleted(true)
         logger?.info("onboarding.completed", "User completed onboarding wizard.")
     }
 
     func skipOnboarding() {
         UserDefaults.standard.set(true, forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
+        model.updateOnboardingCompleted(true)
         logger?.info("onboarding.skipped", "User skipped onboarding wizard.")
     }
 
@@ -591,195 +645,8 @@ struct SunDeckApp: App {
 
     var body: some Scene {
         MenuBarExtra("SunDeck", systemImage: appDelegate.model.displayState.activeDisplayId != nil ? "display.2" : "display") {
-            SunDeckMenuContent(model: appDelegate.model, delegate: appDelegate)
+            SunDeckMenuBarView(model: appDelegate.model, delegate: appDelegate)
         }
         .menuBarExtraStyle(.menu)
-    }
-}
-
-private struct SunDeckMenuContent: View {
-    @ObservedObject var model: SunDeckCompanionModel
-    let delegate: SunDeckAppDelegate
-
-    var body: some View {
-        Text("SunDeck Mac Companion v\(SunDeckVersion.current)")
-        Divider()
-
-        if let displayId = model.displayState.activeDisplayId,
-           let w = model.displayState.logicalWidth,
-           let h = model.displayState.logicalHeight {
-            let hidpiLabel = model.displayState.hiDPI ? "HiDPI" : "1x"
-            let fpsLabel = model.displayState.refreshRate.map { "\($0)Hz" } ?? ""
-            if model.displayState.isStandby {
-                Text("Virtual Display: Standby (#\(displayId))")
-            } else {
-                Text("Virtual Display: Streaming (#\(displayId))")
-            }
-            Text("Resolution: \(w)×\(h) \(hidpiLabel) \(fpsLabel)")
-        } else {
-            Text("Virtual Display: Inactive")
-        }
-
-        Text(model.ipcServerRunning ? "IPC Socket: Listening" : "IPC Socket: Stopped")
-        Text("Power Assertion: \(model.powerState.sessionAssertionActive ? "Session Active" : (model.powerState.idleKeepAwakeEnabled ? "Idle Keep-Awake" : "Idle"))")
-        Text("License: \(model.licenseState.statusSummaryText)")
-        Text("Tip: Launch SunDeck before Sunshine")
-        if let hint = model.displayState.sunshineRestartHint {
-            Text("⚠️ \(hint)")
-        }
-        if let err = model.lastError {
-            Text("Error: \(err)")
-        }
-
-        Divider()
-
-        Button("Setup Wizard & Diagnostics...") {
-            delegate.openOnboardingWindow(initialStep: .intent)
-        }
-
-        Button("License & Pro Activation...") {
-            delegate.openLicenseWindow()
-        }
-
-        Button((model.powerState.idleKeepAwakeEnabled ? "✓ " : "   ") + "Prevent System Idle Sleep") {
-            delegate.toggleIdleKeepAwake()
-        }
-
-        Divider()
-
-        if model.displayState.activeDisplayId == nil {
-            Button("Ensure Standby Display") {
-                delegate.ensureStandbyDisplay()
-            }
-        }
-
-        Button("Test HiDPI Switch (2560×1600)") {
-            delegate.createTestDisplay()
-        }
-
-        if model.displayState.activeDisplayId != nil && !model.displayState.isStandby {
-            Button("Return to Standby") {
-                delegate.returnToStandby()
-            }
-        }
-
-        Button("Destroy Virtual Display") {
-            delegate.destroyVirtualDisplay()
-        }
-        .disabled(model.displayState.activeDisplayId == nil)
-
-        Divider()
-
-        if !model.inputState.accessibilityTrusted {
-            Text("⚠️ Input Engine: Needs Accessibility Permission")
-            Button("Open Accessibility Settings...") {
-                delegate.openAccessibilitySettings()
-            }
-            Button("Retry Input Engine") {
-                delegate.retryInputInterceptor()
-            }
-        } else if !model.inputState.tapRunning {
-            Text("⚠️ Input Engine: Stopped")
-            Button("Retry Input Engine") {
-                delegate.retryInputInterceptor()
-            }
-        } else if model.inputState.isPaused {
-            Text("Input Engine: Paused (\(model.inputState.activeMode.displayName))")
-        } else {
-            Text("Input Engine: \(model.inputState.activeMode.displayName)")
-        }
-
-        ForEach(MacKeymapMode.allCases, id: \.rawValue) { mode in
-            let lockedByStrictGate = (mode == .uuOffice && !model.licenseState.entitlements.uuOfficeKeymap)
-            Button((model.inputState.activeMode == mode ? "✓ " : "   ") + mode.displayName + (lockedByStrictGate ? " (Pro)" : "")) {
-                delegate.setKeymapMode(mode)
-            }
-            .disabled(lockedByStrictGate)
-        }
-
-        Text("   Switch Mode: Ctrl+Alt+K")
-
-        Button((model.inputState.isPaused ? "✓ " : "   ") + "Pause Keymap (Ctrl+Alt+P)") {
-            delegate.togglePauseInput()
-        }
-
-        Button((model.inputState.terminalBypassEnabled ? "✓ " : "   ") + "Terminal Auto-Bypass") {
-            delegate.toggleTerminalBypass()
-        }
-
-        Button((model.inputState.cursorGuardEnabled ? "✓ " : "   ") + "Remote Cursor Guard") {
-            delegate.toggleCursorGuard()
-        }
-
-        Divider()
-
-        if let portErr = model.syncState.portConflictError {
-            Text("⚠️ Sync Server: \(portErr)")
-            Button("Switch Sync Port to \(SyncProtocolConstants.fallbackPort)") {
-                delegate.changeSyncPort(SyncProtocolConstants.fallbackPort)
-            }
-        } else if model.syncState.isListening {
-            Text("Sync Server: [::]:\(model.syncState.listenPort) (\(model.syncState.connectedClientCount) online)")
-        } else {
-            Text("Sync Server: Stopped")
-        }
-
-        Button("Pair New Device (PIN / QR)...") {
-            delegate.openPairingWindow()
-        }
-
-        Button((model.syncState.clipboardSyncEnabled ? "✓ " : "   ") + "Clipboard Sync (Text & Image)") {
-            delegate.toggleClipboardSync()
-        }
-
-        Button("Open SunDeckInbox") {
-            delegate.openInboxFolder()
-        }
-
-        let fileDownloadLocked = !model.licenseState.entitlements.fileDownload
-        Button("发送文件到 Windows..." + (fileDownloadLocked ? " (Pro)" : "")) {
-            delegate.chooseAndSendFilesToWindows()
-        }
-        .disabled(model.syncState.connectedClientCount == 0 || fileDownloadLocked)
-
-        Button((model.fileDropDockEnabled ? "✓ " : "   ") + "显示文件发送悬浮坞") {
-            delegate.toggleFileDropDock()
-        }
-
-        if !model.syncState.outgoingFiles.isEmpty {
-            Menu("最近发送文件 (\(model.syncState.outgoingFiles.count))") {
-                ForEach(model.syncState.outgoingFiles.prefix(5)) { record in
-                    let pct = Int((record.progressFraction * 100).rounded())
-                    if record.phase == .offered || record.phase == .streaming || record.phase == .hashing {
-                        Button("取消: \(record.fileName) (\(pct)%)") {
-                            delegate.cancelOutgoingTransfer(transferId: record.id)
-                        }
-                    } else {
-                        Text("\(record.fileName) · \(record.phase.rawValue)")
-                    }
-                }
-            }
-        }
-
-        if !model.syncState.recentFiles.isEmpty {
-            Menu("Recent Received Files (\(model.syncState.recentFiles.count))") {
-                ForEach(model.syncState.recentFiles.prefix(5)) { record in
-                    Button("\(record.savedName) (\(ByteCountFormatter.string(fromByteCount: Int64(record.sizeBytes), countStyle: .file)))") {
-                        delegate.revealReceivedFile(record)
-                    }
-                }
-            }
-        }
-
-        Divider()
-
-        Button("Open Logs Folder") {
-            delegate.openLogsFolder()
-        }
-
-        Button("Quit SunDeck") {
-            NSApp.terminate(nil)
-        }
-        .keyboardShortcut("q")
     }
 }

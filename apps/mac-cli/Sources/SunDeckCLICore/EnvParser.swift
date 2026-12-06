@@ -130,7 +130,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable, Sendable {
 }
 
 public enum EnvParser {
-    public static let cliVersion = "0.1.0"
+    public static let cliVersion = "1.0.0-beta.1"
 
     public static func defaultSocketPath(
         environment: [String: String] = ProcessInfo.processInfo.environment

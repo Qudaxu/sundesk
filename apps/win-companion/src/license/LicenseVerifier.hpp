@@ -68,9 +68,14 @@ public:
     using Clock = std::function<std::int64_t()>;
 
     static constexpr std::string_view kPrefix = "SUNDECK1";
-    // Replaceable 32-byte production Ed25519 public key placeholder (private key is NEVER stored in repo).
+    // Replaceable 32-byte production Ed25519 public key (private key is NEVER stored in repo).
+    // May also be overridden at build time via -DSUNDECK_LICENSE_PUBKEY_HEX="\"<64-hex>\"".
+#ifdef SUNDECK_LICENSE_PUBKEY_HEX
+    static constexpr std::string_view kDefaultPublicKeyHex = SUNDECK_LICENSE_PUBKEY_HEX;
+#else
     static constexpr std::string_view kDefaultPublicKeyHex =
         "8237eb4fe6a19199566fe8767f6893cd9b86fe843b5a76c94c90074bac641773";
+#endif
 
     explicit LicenseVerifier(
         std::array<unsigned char, 32> publicKey = DefaultPublicKey(),

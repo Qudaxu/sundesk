@@ -20,7 +20,7 @@ const std::regex& LicensePattern() {
 }
 
 const std::regex& PinPattern() {
-    static const std::regex pattern(R"((\bpin["'\s:=]+\s*"?)(\d{6}))",
+    static const std::regex pattern(R"((\bpin["'\s:=]+\s*"?)(\d{4,8}))",
                                     std::regex_constants::icase | std::regex_constants::optimize);
     return pattern;
 }

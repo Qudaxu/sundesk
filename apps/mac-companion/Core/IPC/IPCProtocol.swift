@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SunDeckVersion {
-    public static let current = "0.1.0"
+    public static let current = "1.0.0-beta.1"
 }
 
 public enum ScaleMode: String, Codable, Sendable, CaseIterable {

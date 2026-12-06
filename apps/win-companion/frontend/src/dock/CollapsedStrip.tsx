@@ -3,11 +3,18 @@ import { dockSetTopOffset } from '../bridge';
 import { hasDroppedDirectory } from './dockHelpers';
 
 interface CollapsedStripProps {
+  connected: boolean;
+  hasUnreadFiles: boolean;
   onExpand: () => void;
   onExpandFilesWithDrop: (files: File[], hasFolder: boolean) => void;
 }
 
-export function CollapsedStrip({ onExpand, onExpandFilesWithDrop }: CollapsedStripProps) {
+export function CollapsedStrip({
+  connected,
+  hasUnreadFiles,
+  onExpand,
+  onExpandFilesWithDrop,
+}: CollapsedStripProps) {
   const [hovered, setHovered] = useState(false);
   const [draggingVertically, setDraggingVertically] = useState(false);
   const hoverTimerRef = useRef<number | null>(null);
@@ -30,7 +37,7 @@ export function CollapsedStrip({ onExpand, onExpandFilesWithDrop }: CollapsedStr
 
   return (
     <div
-      className="flex h-[52px] w-[10px] items-center justify-end"
+      className="flex h-[56px] w-[14px] items-center justify-end"
       style={{ cursor: draggingVertically ? 'ns-resize' : 'pointer' }}
       title="悬停或点击展开 SunDeck 控制坞；按住可上下拖动位置；拖入文件直接发往 Mac"
       onMouseEnter={() => {
@@ -88,16 +95,33 @@ export function CollapsedStrip({ onExpand, onExpandFilesWithDrop }: CollapsedStr
       }}
     >
       <div
-        className="h-[44px] w-[5px] rounded-l-[3px] transition-opacity duration-150"
+        className="flex flex-col items-center justify-center gap-1 rounded-l-[6px] transition-all duration-150"
         style={{
-          opacity: hovered || draggingVertically ? 0.9 : 0.3,
-          background: 'rgba(248, 250, 252, 0.92)',
-          borderTop: '1px solid rgba(15, 23, 42, 0.45)',
-          borderBottom: '1px solid rgba(15, 23, 42, 0.45)',
-          borderLeft: '1px solid rgba(15, 23, 42, 0.45)',
-          boxShadow: '0 1px 4px rgba(0, 0, 0, 0.25)',
+          height: 48,
+          width: hovered || draggingVertically ? 10 : 7,
+          opacity: hovered || draggingVertically ? 0.96 : 0.42,
+          background: 'var(--sd-bg-dock)',
+          borderTop: '1px solid var(--sd-border-default)',
+          borderBottom: '1px solid var(--sd-border-default)',
+          borderLeft: '1px solid var(--sd-border-default)',
+          boxShadow: '0 2px 8px rgba(0, 0, 0, 0.28)',
         }}
-      />
+      >
+        <span
+          className="size-[4px] rounded-full"
+          style={{
+            background: hasUnreadFiles
+              ? 'var(--sd-accent)'
+              : connected
+                ? 'var(--sd-success)'
+                : 'var(--sd-warning)',
+          }}
+        />
+        <span
+          className="h-[12px] w-[2px] rounded-full"
+          style={{ background: 'var(--sd-text-tertiary)' }}
+        />
+      </div>
     </div>
   );
 }

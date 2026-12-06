@@ -3,6 +3,8 @@
 
 #include "ui/SettingsWindow.hpp"
 
+#include <dwmapi.h>
+
 #include <atomic>
 #include <functional>
 #include <utility>
@@ -14,25 +16,52 @@ namespace sundeck::win {
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"SunDeckSettingsWindow";
-constexpr wchar_t kWindowTitle[] = L"SunDeck 设置";
-constexpr int kWindowWidth = 980;
-constexpr int kWindowHeight = 780;
+constexpr wchar_t kWindowTitle[] = L"SunDeck";
+constexpr int kLogicalWindowWidth = 540;
+constexpr int kLogicalWindowHeight = 640;
+constexpr int kLogicalMinWidth = 480;
+constexpr int kLogicalMinHeight = 560;
 constexpr wchar_t kVirtualHost[] = L"app.sundeck.local";
+
+bool SystemPrefersDarkTheme() {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    const LSTATUS status = ::RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size);
+    return status == ERROR_SUCCESS && value == 0;
+}
+
+void ApplyNativeTitleBarTheme(HWND hwnd) {
+    if (hwnd == nullptr) return;
+    const BOOL darkMode = SystemPrefersDarkTheme() ? TRUE : FALSE;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win10 20H1+/Win11, fallback 19).
+    if (FAILED(::DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode)))) {
+        (void)::DwmSetWindowAttribute(hwnd, 19, &darkMode, sizeof(darkMode));
+    }
+}
+
+int ScaleForDpi(int logicalPx, UINT dpi) {
+    return ::MulDiv(logicalPx, static_cast<int>(dpi), 96);
+}
 
 // Fallback page shown when frontend/dist has not been copied to ui\ yet.
 const wchar_t* kFallbackPage =
     LR"html(<html><head><meta charset="utf-8"><title>SunDeck</title>
-<style>body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
-background:#0f172a;color:#e2e8f0;font-family:"Segoe UI",system-ui,sans-serif}
-.card{max-width:560px;padding:40px;border-radius:16px;background:#1e293b;box-shadow:0 8px 32px rgba(0,0,0,.4)}
-h1{font-size:20px;margin:0 0 12px}p{line-height:1.6;color:#94a3b8;margin:8px 0}
-code{background:#0f172a;padding:2px 6px;border-radius:6px;color:#7dd3fc;font-size:13px}</style></head>
-<body><div class="card"><h1>SunDeck 设置页资源未就绪</h1>
-<p>设置页前端（React）尚未构建或未复制到程序目录的 <code>ui\</code> 文件夹。</p>
-<p>请在仓库的 <code>apps\win-companion\frontend</code> 目录执行：</p>
-<p><code>npm install</code><br><code>npm run build</code></p>
-<p>随后重新构建或运行 <code>scripts\build-win.ps1</code>，再重新打开本窗口。</p>
-<p>同步服务不受影响，仍在后台运行。</p></div></body></html>)html";
+<style>:root{color-scheme:light dark}body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+background:#F7F8FA;color:#111318;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+@media(prefers-color-scheme:dark){body{background:#111214;color:#F2F4F8}.card{background:#181A1E;border-color:rgba(255,255,255,.1)}}
+.card{max-width:440px;padding:28px;border-radius:12px;background:#FFFFFF;border:1px solid rgba(15,23,42,.1)}
+h1{font-size:16px;margin:0 0 10px}p{line-height:1.6;opacity:.78;margin:8px 0;font-size:13px}
+code{padding:2px 6px;border-radius:5px;font-size:12px}</style></head>
+<body><div class="card"><h1>SunDeck 界面资源未就绪</h1>
+<p>前端资源尚未复制到程序目录的 <code>ui\</code> 文件夹。</p>
+<p>请运行 <code>scripts\build-win.ps1</code> 后重新打开本窗口。后台同步服务不受影响。</p></div></body></html>)html";
 
 std::filesystem::path ModuleDirectory() {
     wchar_t path[MAX_PATH] = {};
@@ -183,7 +212,8 @@ bool SettingsWindow::Create(HINSTANCE instance) {
         // the React page instead of a pure-black flash. Class brushes live as
         // long as the class, so the brush intentionally leaks for the process
         // lifetime.
-        static const HBRUSH kBackdrop = ::CreateSolidBrush(RGB(11, 18, 32));
+        static const HBRUSH kBackdrop = ::CreateSolidBrush(
+            SystemPrefersDarkTheme() ? RGB(17, 18, 20) : RGB(247, 248, 250));
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -199,16 +229,20 @@ bool SettingsWindow::Create(HINSTANCE instance) {
         classRegistered = true;
     }
 
-    const int x = (::GetSystemMetrics(SM_CXSCREEN) - kWindowWidth) / 2;
-    const int y = (::GetSystemMetrics(SM_CYSCREEN) - kWindowHeight) / 2;
+    const UINT sysDpi = ::GetDpiForSystem();
+    const int winW = ScaleForDpi(kLogicalWindowWidth, sysDpi);
+    const int winH = ScaleForDpi(kLogicalWindowHeight, sysDpi);
+    const int x = (::GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
+    const int y = (::GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
     hwnd_ = ::CreateWindowExW(
         0, kWindowClassName, kWindowTitle,
-        WS_OVERLAPPEDWINDOW & ~(WS_MAXIMIZEBOX | WS_THICKFRAME),
-        x > 0 ? x : 64, y > 0 ? y : 64, kWindowWidth, kWindowHeight, nullptr,
+        WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
+        x > 0 ? x : 64, y > 0 ? y : 64, winW, winH, nullptr,
         nullptr, instance, this);
     if (hwnd_ == nullptr) {
         return false;
     }
+    ApplyNativeTitleBarTheme(hwnd_);
 
     uiDir_ = ModuleDirectory() / L"ui";
 
@@ -436,10 +470,14 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 (void)controller_->put_IsVisible(wParam != FALSE ? TRUE : FALSE);
             }
             return 0;
+        case WM_SETTINGCHANGE:
+            ApplyNativeTitleBarTheme(hwnd);
+            return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 640;
-            mmi->ptMinTrackSize.y = 480;
+            const UINT dpi = hwnd != nullptr ? ::GetDpiForWindow(hwnd) : ::GetDpiForSystem();
+            mmi->ptMinTrackSize.x = ScaleForDpi(kLogicalMinWidth, dpi);
+            mmi->ptMinTrackSize.y = ScaleForDpi(kLogicalMinHeight, dpi);
             return 0;
         }
         case WM_CLOSE:

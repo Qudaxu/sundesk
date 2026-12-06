@@ -26,12 +26,12 @@ public enum OnboardingStep: Int, CaseIterable, Identifiable {
 @MainActor
 final class OnboardingWindowController {
     private var window: NSWindow?
-    private var licenseWindow: NSWindow?
     private let selectedStepModel = OnboardingStepState()
 
     func show(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate, initialStep: OnboardingStep = .intent) {
         selectedStepModel.step = initialStep
         selectedStepModel.sessionNonce &+= 1
+        selectedStepModel.isWindowVisible = true
         delegate.refreshDiagnostics()
 
         if let existing = window {
@@ -45,6 +45,7 @@ final class OnboardingWindowController {
             delegate: delegate,
             stepState: selectedStepModel,
             onCloseWindow: { [weak self] in
+                self?.selectedStepModel.isWindowVisible = false
                 self?.window?.close()
             }
         )
@@ -55,33 +56,16 @@ final class OnboardingWindowController {
         win.setContentSize(NSSize(width: 520, height: 560))
         win.center()
         win.isReleasedWhenClosed = false
-        self.window = win
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func showLicenseWindow(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate) {
-        if let existing = licenseWindow {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let rootView = LicenseActivationSheetView(
-            model: model,
-            delegate: delegate,
-            onClose: { [weak self] in
-                self?.licenseWindow?.close()
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.selectedStepModel.isWindowVisible = false
             }
-        )
-        let hosting = NSHostingController(rootView: rootView)
-        let win = NSWindow(contentViewController: hosting)
-        win.title = "SunDeck 授权激活"
-        win.styleMask = [.titled, .closable]
-        win.setContentSize(NSSize(width: 460, height: 340))
-        win.center()
-        win.isReleasedWhenClosed = false
-        self.licenseWindow = win
+        }
+        self.window = win
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -96,6 +80,7 @@ final class OnboardingWindowController {
 private final class OnboardingStepState: ObservableObject {
     @Published var step: OnboardingStep = .intent
     @Published var sessionNonce: Int = 0
+    @Published var isWindowVisible: Bool = false
 }
 
 private enum AutoSetupPhase: Equatable {
@@ -182,6 +167,7 @@ private struct OnboardingWindowView: View {
             }
         }
         .onReceive(pollTimer) { _ in
+            guard stepState.isWindowVisible else { return }
             delegate.refreshDiagnostics()
             handlePollingTick()
         }
@@ -1027,76 +1013,6 @@ private struct OnboardingWindowView: View {
     }
 
     private func generateQRCode(from text: String) -> NSImage? {
-        let context = CIContext()
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else { return nil }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
-        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: 140, height: 140))
-    }
-}
-
-private struct LicenseActivationSheetView: View {
-    @ObservedObject var model: SunDeckCompanionModel
-    let delegate: SunDeckAppDelegate
-    let onClose: () -> Void
-
-    @State private var licenseInput = ""
-    @State private var feedback: String?
-    @State private var isError = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("SunDeck 离线授权（Free / Pro 永久买断）")
-                .font(.headline)
-            Text(model.licenseState.statusSummaryText)
-                .font(.subheadline)
-                .foregroundStyle(model.licenseState.isPro ? .green : .secondary)
-
-            TextField("粘贴 SUNDECK1... 格式离线激活码", text: $licenseInput)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.caption, design: .monospaced))
-
-            HStack {
-                Button("验证并激活") {
-                    let res = delegate.importLicenseKey(licenseInput)
-                    switch res {
-                    case .activated(let payload):
-                        licenseInput = ""
-                        feedback = "授权激活成功（\(payload.tier.rawValue.uppercased())）。"
-                        isError = false
-                    case .rejected(let reason):
-                        feedback = "激活失败：\(reason)"
-                        isError = true
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(licenseInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                if model.licenseState.hasStoredKey {
-                    Button("移除授权", role: .destructive) {
-                        delegate.clearLicense()
-                        feedback = "已移除本地授权。"
-                        isError = false
-                    }
-                }
-
-                Spacer()
-
-                Button("关闭", action: onClose)
-            }
-
-            if let feedback {
-                Text(feedback)
-                    .font(.caption)
-                    .foregroundStyle(isError ? .red : .green)
-            }
-
-            Spacer()
-        }
-        .padding(20)
-        .frame(width: 460, height: 260)
+        SDQRCodeGenerator.makeImage(from: text, size: 140)
     }
 }

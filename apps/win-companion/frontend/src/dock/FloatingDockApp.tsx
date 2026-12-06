@@ -159,7 +159,7 @@ export default function FloatingDockApp() {
         panel: 'panel',
       };
       if (viewMode === 'collapsed') {
-        dockResize('collapsed', 10, 52);
+        dockResize('collapsed', 14, 56);
         return;
       }
       const el = containerRef.current;
@@ -216,6 +216,8 @@ export default function FloatingDockApp() {
     return (
       <div className="flex h-full w-full items-start justify-end">
         <CollapsedStrip
+          connected={state.sync_state === 'connected'}
+          hasUnreadFiles={unreadDownloadIds.length > 0}
           onExpand={() => {
             clearCollapseTimer();
             setActivePanel(null);
@@ -262,14 +264,27 @@ export default function FloatingDockApp() {
               activePanel={activePanel}
               hasUnreadFiles={unreadDownloadIds.length > 0}
               onTogglePanel={handleTogglePanel}
+              onCollapse={() => {
+                clearCollapseTimer();
+                setActivePanel(null);
+                setViewMode('collapsed');
+              }}
               onExpandFilesWithDrop={handleExpandFilesWithDrop}
             />
-            {viewMode === 'panel' && activePanel === 'display' && <DisplayPanel state={state} />}
-            {viewMode === 'panel' && activePanel === 'keymap' && <KeymapPanel state={state} />}
-            {viewMode === 'panel' && activePanel === 'files' && (
-              <FilesPanel state={state} externalFolderNotice={externalFolderNotice} />
+            {viewMode === 'panel' && activePanel === 'display' && (
+              <div className="sd-animate-panel"><DisplayPanel state={state} /></div>
             )}
-            {viewMode === 'panel' && activePanel === 'session' && <SessionPanel state={state} />}
+            {viewMode === 'panel' && activePanel === 'keymap' && (
+              <div className="sd-animate-panel"><KeymapPanel state={state} /></div>
+            )}
+            {viewMode === 'panel' && activePanel === 'files' && (
+              <div className="sd-animate-panel">
+                <FilesPanel state={state} externalFolderNotice={externalFolderNotice} />
+              </div>
+            )}
+            {viewMode === 'panel' && activePanel === 'session' && (
+              <div className="sd-animate-panel"><SessionPanel state={state} /></div>
+            )}
           </>
         )}
       </div>
