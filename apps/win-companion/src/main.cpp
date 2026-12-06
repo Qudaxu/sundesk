@@ -29,6 +29,7 @@
 #include "setup/MoonlightPresetLogic.hpp"
 #include "setup/TailscaleStatusParser.hpp"
 #include "sync/FileDownloadReceiver.hpp"
+#include "sync/SafeJson.hpp"
 #include "sync/SyncClientService.hpp"
 #include "sync/SyncError.hpp"
 #include "ui/AppMessages.hpp"
@@ -463,12 +464,12 @@ bool CheckFileSend(AppContext& ctx, bool showDialog) {
     if (ctx.deviceChanging) {
         ctx.lastErrorCode = "DEVICE_BUSY";
         ctx.lastError = "正在更新配对设备。请稍后再发送文件。";
-    } else if (!ctx.paired) {
+    } else if (!ctx.paired || !ctx.sync) {
         ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
         ctx.lastError = "请先配对一台 Mac，再发送文件。";
     } else if (!ctx.sync->CanUploadFiles()) {
         ctx.lastErrorCode = "LICENSE_PRO_REQUIRED";
-        ctx.lastError = "文件互传需要 SunDeck Pro。";
+        ctx.lastError = "Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。";
     } else if (ctx.syncState != "connected") {
         ctx.lastErrorCode = "NETWORK_UNAVAILABLE";
         ctx.lastError = "当前 Mac 离线。重新连接后再发送文件。";
@@ -478,7 +479,7 @@ bool CheckFileSend(AppContext& ctx, bool showDialog) {
     RefreshUi(ctx);
     if (showDialog) {
         if (ctx.lastErrorCode == "LICENSE_PRO_REQUIRED") {
-            if (::MessageBoxW(ctx.window, L"文件互传需要 SunDeck Pro。要打开授权页吗？",
+            if (::MessageBoxW(ctx.window, L"Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。要打开授权页吗？",
                               L"SunDeck", MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES) {
                 ++ctx.openLicenseRequest;
                 OpenSettingsNow(ctx);
@@ -500,7 +501,7 @@ void EnqueueFiles(AppContext& ctx, const std::vector<std::wstring>& files, bool 
 }
 
 void SendFilesWithDialog(AppContext& ctx) {
-    if (!CheckFileSend(ctx, true)) return;
+    if (!CheckFileSend(ctx, true) || !ctx.sync) return;
     const auto generation = ctx.sync->DeviceGeneration();
     ctx.dockPinnedForDialog = true;
     const auto chosen = sundeck::win::ChooseFilesWithDialog(ctx.window);
@@ -566,7 +567,15 @@ void PostMainTask(AppContext& ctx, std::function<void()> task) {
 void SpawnSetupWorker(AppContext& ctx, std::function<void()> work) {
     if (ctx.shuttingDown.load()) return;
     std::lock_guard lock(ctx.workersMutex);
-    ctx.setupWorkers.emplace_back(std::move(work));
+    ctx.setupWorkers.emplace_back([work = std::move(work)] {
+        try {
+            if (work) work();
+        } catch (const std::exception& error) {
+            sundeck::log::Log()->error("setup worker exception: {}", error.what());
+        } catch (...) {
+            sundeck::log::Log()->error("setup worker unknown exception");
+        }
+    });
 }
 
 sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx) {
@@ -647,7 +656,14 @@ void ProbeOnboardingSunshine(AppContext& ctx) {
     if (ctx.onboardingProbeWorker.joinable()) ctx.onboardingProbeWorker.join();
     const int timeout = ctx.connectionRoute == "lan" ? kLanSunshineProbeMs : kRemoteSunshineProbeMs;
     ctx.onboardingProbeWorker = std::thread([&ctx, host = ctx.host, clientId = ctx.clientId, timeout] {
-        const bool reachable = sundeck::setup::MoonlightConfigurator::ProbeSunshine(host, timeout);
+        bool reachable = false;
+        try {
+            reachable = sundeck::setup::MoonlightConfigurator::ProbeSunshine(host, timeout);
+        } catch (const std::exception& error) {
+            sundeck::log::Log()->warn("onboarding Sunshine probe exception: {}", error.what());
+        } catch (...) {
+            sundeck::log::Log()->warn("onboarding Sunshine probe unknown exception");
+        }
         PostMainTask(ctx, [&ctx, host, clientId, reachable] {
             ctx.onboardingProbeInFlight = false;
             if (ctx.onboardingCompleted || ctx.syncState != "connected" ||
@@ -669,49 +685,63 @@ void ScanMacsAndTailscale(AppContext& ctx) {
     RefreshUi(ctx);
     if (ctx.macScanWorker.joinable()) ctx.macScanWorker.join();
     ctx.macScanWorker = std::thread([&ctx] {
-        const auto snap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
-        std::optional<std::string> reachableIp;
-        std::optional<std::string> reachableName;
-        if (snap.logged_in) {
-            for (const auto& peer : snap.mac_peers) {
-                for (const auto& ip : peer.tailscale_ips) {
-                    if (sundeck::setup::LanDiscovery::ProbeHostPort(ip, 48100, 700)) {
-                        reachableIp = ip;
-                        reachableName = peer.host_name.empty() ? peer.dns_name : peer.host_name;
-                        break;
-                    }
-                }
-                if (reachableIp) break;
-            }
-        }
-        const auto eval = sundeck::setup::EvaluateTailscaleThreeState(snap, reachableIp, reachableName);
-        PostMainTask(ctx, [&ctx, snap, eval] {
-            ctx.macScanInFlight = false;
-            ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
-            switch (eval.state) {
-                case sundeck::setup::TailscaleThreeState::NotInstalled:
-                    ctx.tailscaleThreeState = "not_installed";
-                    break;
-                case sundeck::setup::TailscaleThreeState::NeedsLogin:
-                    ctx.tailscaleThreeState = "needs_login";
-                    break;
-                case sundeck::setup::TailscaleThreeState::FoundMacSunDeckOnline:
-                    ctx.tailscaleThreeState = "found_online";
-                    break;
-                case sundeck::setup::TailscaleThreeState::MacFoundSunDeckOffline:
-                    ctx.tailscaleThreeState = "mac_offline";
-                    break;
-                case sundeck::setup::TailscaleThreeState::NoMacInTailnet:
-                    ctx.tailscaleThreeState = "no_mac";
-                    break;
-            }
-            ctx.tailscaleMatchedHost = eval.matched_host.value_or("");
-            ctx.tailscaleMatchedName = eval.matched_name.value_or("");
+        try {
+            const auto snap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
+            std::optional<std::string> reachableIp;
+            std::optional<std::string> reachableName;
             if (snap.logged_in) {
-                ctx.tailscaleInstallStatus = "ready";
+                for (const auto& peer : snap.mac_peers) {
+                    for (const auto& ip : peer.tailscale_ips) {
+                        if (sundeck::setup::LanDiscovery::ProbeHostPort(ip, 48100, 700)) {
+                            reachableIp = ip;
+                            reachableName = peer.host_name.empty() ? peer.dns_name : peer.host_name;
+                            break;
+                        }
+                    }
+                    if (reachableIp) break;
+                }
             }
-            RefreshUi(ctx);
-        });
+            const auto eval = sundeck::setup::EvaluateTailscaleThreeState(snap, reachableIp, reachableName);
+            PostMainTask(ctx, [&ctx, snap, eval] {
+                ctx.macScanInFlight = false;
+                ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
+                switch (eval.state) {
+                    case sundeck::setup::TailscaleThreeState::NotInstalled:
+                        ctx.tailscaleThreeState = "not_installed";
+                        break;
+                    case sundeck::setup::TailscaleThreeState::NeedsLogin:
+                        ctx.tailscaleThreeState = "needs_login";
+                        break;
+                    case sundeck::setup::TailscaleThreeState::FoundMacSunDeckOnline:
+                        ctx.tailscaleThreeState = "found_online";
+                        break;
+                    case sundeck::setup::TailscaleThreeState::MacFoundSunDeckOffline:
+                        ctx.tailscaleThreeState = "mac_offline";
+                        break;
+                    case sundeck::setup::TailscaleThreeState::NoMacInTailnet:
+                        ctx.tailscaleThreeState = "no_mac";
+                        break;
+                }
+                ctx.tailscaleMatchedHost = eval.matched_host.value_or("");
+                ctx.tailscaleMatchedName = eval.matched_name.value_or("");
+                if (snap.logged_in) {
+                    ctx.tailscaleInstallStatus = "ready";
+                }
+                RefreshUi(ctx);
+            });
+        } catch (const std::exception& error) {
+            sundeck::log::Log()->error("macScanWorker exception: {}", error.what());
+            PostMainTask(ctx, [&ctx] {
+                ctx.macScanInFlight = false;
+                RefreshUi(ctx);
+            });
+        } catch (...) {
+            sundeck::log::Log()->error("macScanWorker unknown exception");
+            PostMainTask(ctx, [&ctx] {
+                ctx.macScanInFlight = false;
+                RefreshUi(ctx);
+            });
+        }
     });
 }
 
@@ -809,6 +839,8 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
             }
         } catch (const std::exception& error) {
             launchErr = error.what();
+        } catch (...) {
+            launchErr = "连接远程桌面时发生未知异常。";
         }
 
         PostMainTask(ctx, [&ctx, launched, launchErr, applyRes] {
@@ -1020,6 +1052,11 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
         ctx.lastErrorCode = "PROTO_BAD_REQUEST";
         ctx.lastError = error.what();
         RefreshUi(ctx);
+    } catch (...) {
+        ctx.lastErrorCode = "PROTO_INTERNAL_ERROR";
+        ctx.lastError = "处理界面指令时发生未知异常。";
+        sundeck::log::Log()->error("HandleUiCommand caught unknown exception");
+        RefreshUi(ctx);
     }
 }
 
@@ -1056,17 +1093,18 @@ nlohmann::json* FindDownload(AppContext& ctx, const std::string& id) {
 }
 
 void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
-    const auto type = event.value("type", "");
+    using namespace sundeck::sync;
+    const auto type = JsonString(event, "type");
     if (type == "devices") {
-        ctx.pairedDevices = event.at("devices");
-        ctx.legacyLicenseAvailable = event.value("legacy_license_available", false);
+        ctx.pairedDevices = JsonArray(event, "devices");
+        ctx.legacyLicenseAvailable = JsonBool(event, "legacy_license_available", false);
     } else if (type == "pairing_result") {
-        ctx.pairingResult = event.value("status", "");
+        ctx.pairingResult = JsonString(event, "status");
         if (ctx.pairingResult != "pairing") ctx.deviceChanging = false;
     } else if (type == "device_action_done") {
         ctx.deviceChanging = false;
     } else if (type == "credentials") {
-        ctx.activeDeviceId = event.value("server_id", "");
+        ctx.activeDeviceId = JsonString(event, "server_id");
         ctx.syncState = "disconnected";
         ctx.rttMs.reset();
         ctx.networkProfile = nullptr;
@@ -1079,15 +1117,15 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.onboardingSunshineReachable.reset();
         ctx.lastError.clear();
         ctx.lastErrorCode.clear();
-        ctx.paired = event.value("paired", false);
+        ctx.paired = JsonBool(event, "paired", false);
         if (ctx.paired) {
-            ctx.serverName = event.value("server_name", "");
-            ctx.host = event.value("host", "");
-            ctx.port = event.value("port", static_cast<std::uint16_t>(48100));
-            ctx.certSha256 = event.value("cert_sha256", "");
-            ctx.clientId = event.value("client_id", "");
-            if (event.contains("network_profile")) {
-                ctx.networkProfile = event.at("network_profile");
+            ctx.serverName = JsonString(event, "server_name");
+            ctx.host = JsonString(event, "host");
+            ctx.port = JsonUint16(event, "port", 48100);
+            ctx.certSha256 = JsonString(event, "cert_sha256");
+            ctx.clientId = JsonString(event, "client_id");
+            if (event.is_object() && event.contains("network_profile")) {
+                ctx.networkProfile = JsonValueOrNull(event, "network_profile");
             }
             ctx.connectionRoute = sundeck::setup::IsLanIPv4Address(ctx.host) ? "lan" : "remote";
             ctx.lastError.clear();
@@ -1103,56 +1141,61 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.rttMs.reset();
         }
     } else if (type == "network_profile") {
-        ctx.networkProfile = event.at("network_profile");
+        ctx.networkProfile = JsonValueOrNull(event, "network_profile");
     } else if (type == "connection_route") {
-        if (event.value("host", ctx.host) != ctx.host) ctx.onboardingSunshineReachable.reset();
-        ctx.host = event.value("host", ctx.host);
-        ctx.connectionRoute = event.value("route", ctx.connectionRoute);
+        const auto nextHost = JsonString(event, "host", ctx.host);
+        if (nextHost != ctx.host) ctx.onboardingSunshineReachable.reset();
+        ctx.host = nextHost;
+        ctx.connectionRoute = JsonString(event, "route", ctx.connectionRoute);
     } else if (type == "sync_state") {
-        ctx.syncState = event.value("state", "disconnected");
+        ctx.syncState = JsonString(event, "state", "disconnected");
         if (ctx.syncState != "connected") ctx.rttMs.reset();
         if (ctx.syncState != "connected") ctx.onboardingSunshineReachable.reset();
-        if (event.contains("code") && !event.at("code").get<std::string>().empty()) {
-            ctx.lastErrorCode = event.at("code").get<std::string>();
+        const auto code = JsonString(event, "code");
+        if (!code.empty()) {
+            ctx.lastErrorCode = code;
         }
     } else if (type == "sync_rtt") {
-        ctx.rttMs = event.value("rtt_ms", 0);
+        ctx.rttMs = JsonInt(event, "rtt_ms", 0);
     } else if (type == "remote_state_sync") {
-        ctx.remoteState = event.at("state");
-        const auto status = event.value("status", "sync");
+        ctx.remoteState = JsonValueOrNull(event, "state");
+        const auto status = JsonString(event, "status", "sync");
         if (status == "rejected") {
+            const auto* errObj = JsonObjectOrNull(event, "error");
             ctx.remoteControlFeedback = {
                 {"ok", false},
-                {"code", event.value("error", nlohmann::json::object()).value("code", "CONTROL_APPLY_FAILED")},
-                {"message", event.value("error", nlohmann::json::object()).value("message", "远程控制操作被拒绝")},
-                {"rejected_fields", event.value("rejected_fields", nlohmann::json::array())}
+                {"code", errObj ? JsonString(*errObj, "code", "CONTROL_APPLY_FAILED")
+                                : std::string("CONTROL_APPLY_FAILED")},
+                {"message", errObj ? JsonString(*errObj, "message", "远程控制操作被拒绝")
+                                   : std::string("远程控制操作被拒绝")},
+                {"rejected_fields", JsonArray(event, "rejected_fields")}
             };
         } else if (status == "applied" || status == "sync") {
             ctx.remoteControlFeedback = nullptr;
         }
         sundeck::sync::ClearRecoveredRemoteControlError(status, ctx.lastErrorCode, ctx.lastError);
     } else if (type == "error") {
-        ctx.lastErrorCode = event.value("code", "PROTO_INTERNAL_ERROR");
-        ctx.lastError = event.value("message", "Unknown error");
+        ctx.lastErrorCode = JsonString(event, "code", "PROTO_INTERNAL_ERROR");
+        ctx.lastError = JsonString(event, "message", "Unknown error");
         ctx.tray.ShowBalloon(L"SunDeck 同步提示", Utf8ToWide(ctx.lastError));
     } else if (type == "clipboard") {
         ctx.lastClipboard = event;
     } else if (type == "license") {
-        nlohmann::json clean = event;
+        nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
         ctx.license = std::move(clean);
     } else if (type == "license_feedback") {
-        nlohmann::json clean = event;
+        nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
         ctx.licenseFeedback = std::move(clean);
     } else if (type.starts_with("upload_")) {
-        const auto id = event.value("id", "");
+        const auto id = JsonString(event, "id");
         auto* upload = FindUpload(ctx, id);
         if (type == "upload_queued") {
             if (upload == nullptr) {
-                ctx.uploads.push_back({{"id", id}, {"name", event.value("name", "")},
+                ctx.uploads.push_back({{"id", id}, {"name", JsonString(event, "name")},
                                        {"state", "queued"}, {"sent_bytes", 0},
-                                       {"total_bytes", event.value("size_bytes", 0)},
+                                       {"total_bytes", JsonUint64(event, "size_bytes", 0)},
                                        {"sha256", nullptr}});
                 upload = &ctx.uploads.back();
             }
@@ -1160,58 +1203,61 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         if (upload != nullptr) {
             if (type == "upload_progress") {
                 (*upload)["state"] = "uploading";
-                (*upload)["sent_bytes"] = event.value("sent_bytes", 0ULL);
-                (*upload)["total_bytes"] = event.value("total_bytes", 0ULL);
+                (*upload)["sent_bytes"] = JsonUint64(event, "sent_bytes", 0);
+                (*upload)["total_bytes"] = JsonUint64(event, "total_bytes", 0);
             } else if (type == "upload_complete") {
                 (*upload)["state"] = "complete";
-                (*upload)["saved_name"] = event.value("saved_name", "");
-                (*upload)["sha256"] = event.value("sha256", "");
-                (*upload)["sent_bytes"] = event.value("size_bytes", 0ULL);
-                (*upload)["total_bytes"] = event.value("size_bytes", 0ULL);
+                (*upload)["saved_name"] = JsonString(event, "saved_name");
+                (*upload)["sha256"] = JsonString(event, "sha256");
+                const auto sizeBytes = JsonUint64(event, "size_bytes", 0);
+                (*upload)["sent_bytes"] = sizeBytes;
+                (*upload)["total_bytes"] = sizeBytes;
             } else if (type == "upload_error") {
                 (*upload)["state"] = "error";
-                (*upload)["code"] = event.value("code", "");
-                (*upload)["error"] = event.value("message", "Upload failed");
+                (*upload)["code"] = JsonString(event, "code");
+                (*upload)["error"] = JsonString(event, "message", "Upload failed");
             }
         }
         if (ctx.uploads.size() > 20) ctx.uploads.erase(ctx.uploads.begin());
     } else if (type.starts_with("download_")) {
-        const auto id = event.value("id", "");
+        const auto id = JsonString(event, "id");
         auto* dl = FindDownload(ctx, id);
         if (type == "download_started") {
             if (dl == nullptr) {
                 ctx.downloads.push_back({
                     {"id", id},
-                    {"name", event.value("name", "")},
+                    {"name", JsonString(event, "name")},
                     {"state", "downloading"},
                     {"received_bytes", 0},
-                    {"total_bytes", event.value("total_bytes", 0ULL)},
-                    {"started_at", event.value("timestamp", 0LL)},
-                    {"sha256", event.value("sha256", "")}
+                    {"total_bytes", JsonUint64(event, "total_bytes", 0)},
+                    {"started_at", JsonInt64(event, "timestamp", 0)},
+                    {"sha256", JsonString(event, "sha256")}
                 });
             }
         } else if (dl != nullptr) {
             if (type == "download_progress") {
                 (*dl)["state"] = "downloading";
-                (*dl)["received_bytes"] = event.value("received_bytes", 0ULL);
-                (*dl)["total_bytes"] = event.value("total_bytes", 0ULL);
+                (*dl)["received_bytes"] = JsonUint64(event, "received_bytes", 0);
+                (*dl)["total_bytes"] = JsonUint64(event, "total_bytes", 0);
             } else if (type == "download_complete") {
                 (*dl)["state"] = "complete";
-                (*dl)["saved_name"] = event.value("saved_name", "");
-                (*dl)["saved_path"] = event.value("saved_path", "");
-                (*dl)["received_bytes"] = event.value("size_bytes", 0ULL);
-                (*dl)["total_bytes"] = event.value("size_bytes", 0ULL);
+                const auto savedName = JsonString(event, "saved_name");
+                (*dl)["saved_name"] = savedName;
+                (*dl)["saved_path"] = JsonString(event, "saved_path");
+                const auto sizeBytes = JsonUint64(event, "size_bytes", 0);
+                (*dl)["received_bytes"] = sizeBytes;
+                (*dl)["total_bytes"] = sizeBytes;
                 if (ctx.dock && ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
                     ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
                 } else {
                     ctx.tray.ShowBalloon(
                         L"已收到 Mac 文件",
-                        Utf8ToWide(event.value("saved_name", "") + " 已保存至 SunDeckInbox"));
+                        Utf8ToWide(savedName + " 已保存至 SunDeckInbox"));
                 }
             } else if (type == "download_error") {
                 (*dl)["state"] = "error";
-                (*dl)["code"] = event.value("code", "");
-                (*dl)["error"] = event.value("message", "Download failed");
+                (*dl)["code"] = JsonString(event, "code");
+                (*dl)["error"] = JsonString(event, "message", "Download failed");
                 if (ctx.dock && ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
                     ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
                 }
@@ -1221,12 +1267,12 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         } else if (type == "download_error") {
             ctx.downloads.push_back({
                 {"id", id},
-                {"name", event.value("name", "")},
+                {"name", JsonString(event, "name")},
                 {"state", "error"},
                 {"received_bytes", 0},
                 {"total_bytes", 0},
-                {"code", event.value("code", "")},
-                {"error", event.value("message", "Download failed")}
+                {"code", JsonString(event, "code")},
+                {"error", JsonString(event, "message", "Download failed")}
             });
         }
         if (ctx.downloads.size() > 20) ctx.downloads.erase(ctx.downloads.begin());
@@ -1237,134 +1283,160 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ctx = g_ctx;
     if (ctx == nullptr) return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-    if (msg == ctx->taskbarCreatedMsg && ctx->taskbarCreatedMsg != 0) {
-        ctx->tray.HandleTaskbarRestart();
-        return 0;
-    }
-    switch (msg) {
-        case sundeck::win::WM_SUNDECK_TRAY:
-            if (lParam == WM_LBUTTONDBLCLK) {
-                OpenSettingsNow(*ctx);
-            } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
-                const int command = ctx->tray.ShowContextMenu(
-                    {ctx->syncState == "connected", ctx->clipboardPaused,
-                     ctx->dockEnabled, ctx->moonlightRunning});
-                if (command == sundeck::win::kTrayCmdReturnToRemote) {
-                    (void)sundeck::win::ReturnToMoonlight();
+    try {
+        if (msg == ctx->taskbarCreatedMsg && ctx->taskbarCreatedMsg != 0) {
+            ctx->tray.HandleTaskbarRestart();
+            return 0;
+        }
+        switch (msg) {
+            case sundeck::win::WM_SUNDECK_TRAY:
+                if (lParam == WM_LBUTTONDBLCLK) {
+                    OpenSettingsNow(*ctx);
+                } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                    const int command = ctx->tray.ShowContextMenu(
+                        {ctx->syncState == "connected", ctx->clipboardPaused,
+                         ctx->dockEnabled, ctx->moonlightRunning});
+                    if (command == sundeck::win::kTrayCmdReturnToRemote) {
+                        (void)sundeck::win::ReturnToMoonlight();
+                    }
+                    if (command == sundeck::win::kTrayCmdSettings) OpenSettingsNow(*ctx);
+                    if (command == sundeck::win::kTrayCmdSendFiles) SendFilesWithDialog(*ctx);
+                    if (command == sundeck::win::kTrayCmdToggleDock) SetDockEnabled(*ctx, !ctx->dockEnabled);
+                    if (command == sundeck::win::kTrayCmdClipboardPause) SetClipboardPaused(*ctx, !ctx->clipboardPaused);
+                    if (command == sundeck::win::kTrayCmdExit) ::DestroyWindow(hwnd);
                 }
-                if (command == sundeck::win::kTrayCmdSettings) OpenSettingsNow(*ctx);
-                if (command == sundeck::win::kTrayCmdSendFiles) SendFilesWithDialog(*ctx);
-                if (command == sundeck::win::kTrayCmdToggleDock) SetDockEnabled(*ctx, !ctx->dockEnabled);
-                if (command == sundeck::win::kTrayCmdClipboardPause) SetClipboardPaused(*ctx, !ctx->clipboardPaused);
-                if (command == sundeck::win::kTrayCmdExit) ::DestroyWindow(hwnd);
-            }
-            return 0;
-        case sundeck::win::WM_SUNDECK_SYNC_EVENT: {
-            std::unique_ptr<nlohmann::json> event(reinterpret_cast<nlohmann::json*>(lParam));
-            if (event->value("device_generation", std::uint64_t{0}) == ctx->sync->DeviceGeneration()) {
-                HandleSyncEvent(*ctx, *event);
-            }
-            return 0;
-        }
-        case sundeck::win::WM_SUNDECK_REMOTE_TEXT: {
-            std::unique_ptr<RemoteTextPayload> payload(reinterpret_cast<RemoteTextPayload*>(lParam));
-            if (wParam != ctx->sync->DeviceGeneration()) return 1;
-            try {
-                ctx->clipboard.ApplyRemoteText(payload->text, payload->sha256);
                 return 0;
-            } catch (const std::exception&) {
-                return 1;
-            }
-        }
-        case sundeck::win::WM_SUNDECK_REMOTE_IMAGE: {
-            std::unique_ptr<RemoteImagePayload> payload(reinterpret_cast<RemoteImagePayload*>(lParam));
-            if (wParam != ctx->sync->DeviceGeneration()) return 1;
-            try {
-                ctx->clipboard.ApplyRemoteImage(payload->bytes, payload->mime, payload->sha256);
+            case sundeck::win::WM_SUNDECK_SYNC_EVENT: {
+                std::unique_ptr<nlohmann::json> event(reinterpret_cast<nlohmann::json*>(lParam));
+                if (!event || !ctx->sync) return 0;
+                try {
+                    const auto gen = sundeck::sync::JsonUint64(*event, "device_generation", 0);
+                    if (gen == ctx->sync->DeviceGeneration()) {
+                        HandleSyncEvent(*ctx, *event);
+                    }
+                } catch (const std::exception& error) {
+                    sundeck::log::Log()->error("WM_SUNDECK_SYNC_EVENT exception: {}", error.what());
+                } catch (...) {
+                    sundeck::log::Log()->error("WM_SUNDECK_SYNC_EVENT unknown exception");
+                }
                 return 0;
-            } catch (const std::exception&) {
-                return 1;
             }
-        }
-        case sundeck::win::WM_SUNDECK_ASYNC_TASK: {
-            std::unique_ptr<std::function<void()>> task(reinterpret_cast<std::function<void()>*>(lParam));
-            if (task && *task) (*task)();
-            return 0;
-        }
-        case WM_CLIPBOARDUPDATE:
-            ctx->clipboard.HandleClipboardUpdate();
-            return 0;
-        case WM_HOTKEY:
-            if (wParam == sundeck::win::kFileHotkeyId) {
-                if (CheckFileSend(*ctx, true)) {
-                    const auto generation = ctx->sync->DeviceGeneration();
-                    const auto files = sundeck::win::ExplorerSelectionOrDialog(hwnd);
-                    if (generation == ctx->sync->DeviceGeneration()) EnqueueFiles(*ctx, files, true);
+            case sundeck::win::WM_SUNDECK_REMOTE_TEXT: {
+                std::unique_ptr<RemoteTextPayload> payload(reinterpret_cast<RemoteTextPayload*>(lParam));
+                if (!payload || !ctx->sync || wParam != ctx->sync->DeviceGeneration()) return 1;
+                try {
+                    ctx->clipboard.ApplyRemoteText(payload->text, payload->sha256);
+                    return 0;
+                } catch (const std::exception&) {
+                    return 1;
+                } catch (...) {
+                    return 1;
                 }
             }
-            return 0;
-        case WM_TIMER:
-            if (wParam == kFocusTimer) {
-                const auto moonlightInfo = sundeck::win::FindMoonlightWindow();
-                const bool running = moonlightInfo.has_value();
-                const bool streaming = moonlightInfo && moonlightInfo->streaming;
-                const bool minimized = moonlightInfo.has_value() ? moonlightInfo->minimized : false;
-                const bool focused = moonlightInfo.has_value() ? moonlightInfo->foreground : false;
-
-                if (focused && ctx->moonlightPath.empty()) {
-                    if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
-                        ctx->moonlightPath = *detected;
-                        SaveSettings(*ctx);
+            case sundeck::win::WM_SUNDECK_REMOTE_IMAGE: {
+                std::unique_ptr<RemoteImagePayload> payload(reinterpret_cast<RemoteImagePayload*>(lParam));
+                if (!payload || !ctx->sync || wParam != ctx->sync->DeviceGeneration()) return 1;
+                try {
+                    ctx->clipboard.ApplyRemoteImage(payload->bytes, payload->mime, payload->sha256);
+                    return 0;
+                } catch (const std::exception&) {
+                    return 1;
+                } catch (...) {
+                    return 1;
+                }
+            }
+            case sundeck::win::WM_SUNDECK_ASYNC_TASK: {
+                std::unique_ptr<std::function<void()>> task(reinterpret_cast<std::function<void()>*>(lParam));
+                try {
+                    if (task && *task) (*task)();
+                } catch (const std::exception& error) {
+                    sundeck::log::Log()->error("WM_SUNDECK_ASYNC_TASK exception: {}", error.what());
+                } catch (...) {
+                    sundeck::log::Log()->error("WM_SUNDECK_ASYNC_TASK unknown exception");
+                }
+                return 0;
+            }
+            case WM_CLIPBOARDUPDATE:
+                ctx->clipboard.HandleClipboardUpdate();
+                return 0;
+            case WM_HOTKEY:
+                if (wParam == sundeck::win::kFileHotkeyId) {
+                    if (CheckFileSend(*ctx, true) && ctx->sync) {
+                        const auto generation = ctx->sync->DeviceGeneration();
+                        const auto files = sundeck::win::ExplorerSelectionOrDialog(hwnd);
+                        if (generation == ctx->sync->DeviceGeneration()) EnqueueFiles(*ctx, files, true);
                     }
                 }
-                const bool monitorChanged = moonlightInfo && ctx->dockMonitor != moonlightInfo->monitor;
-                if (monitorChanged && ctx->dock) {
-                    ctx->dockMonitor = moonlightInfo->monitor;
-                    ctx->dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx->dockTopOffset);
-                }
+                return 0;
+            case WM_TIMER:
+                if (wParam == kFocusTimer) {
+                    const auto moonlightInfo = sundeck::win::FindMoonlightWindow();
+                    const bool running = moonlightInfo.has_value();
+                    const bool streaming = moonlightInfo && moonlightInfo->streaming;
+                    const bool minimized = moonlightInfo.has_value() ? moonlightInfo->minimized : false;
+                    const bool focused = moonlightInfo.has_value() ? moonlightInfo->foreground : false;
 
-                const bool changed = monitorChanged || (running != ctx->moonlightRunning) ||
-                                     (streaming != ctx->moonlightStreaming) ||
-                                     (minimized != ctx->moonlightMinimized) ||
-                                     (focused != ctx->moonlightFocused);
-                ctx->moonlightRunning = running;
-                ctx->moonlightMinimized = minimized;
-                ctx->moonlightFocused = focused;
-                ctx->moonlightStreaming = streaming;
-                SyncDockVisibility(*ctx);
-                if (changed) {
-                    RefreshUi(*ctx);
-                }
-            } else if (wParam == kDiscoveryTimer) {
-                ProbeOnboardingSunshine(*ctx);
-                bool needRefresh = false;
-                if (ctx->moonlightPath.empty()) {
-                    if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
-                        ctx->moonlightPath = *detected;
-                        ctx->moonlightInstallStatus = "ready";
-                        ctx->moonlightInstallMessage = "已检测到官方 Moonlight";
-                        (void)ApplyMoonlightPresetSync(*ctx, false);
+                    if (focused && ctx->moonlightPath.empty()) {
+                        if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
+                            ctx->moonlightPath = *detected;
+                            SaveSettings(*ctx);
+                        }
+                    }
+                    const bool monitorChanged = moonlightInfo && ctx->dockMonitor != moonlightInfo->monitor;
+                    if (monitorChanged && ctx->dock) {
+                        ctx->dockMonitor = moonlightInfo->monitor;
+                        ctx->dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx->dockTopOffset);
+                    }
+
+                    const bool changed = monitorChanged || (running != ctx->moonlightRunning) ||
+                                         (streaming != ctx->moonlightStreaming) ||
+                                         (minimized != ctx->moonlightMinimized) ||
+                                         (focused != ctx->moonlightFocused);
+                    ctx->moonlightRunning = running;
+                    ctx->moonlightMinimized = minimized;
+                    ctx->moonlightFocused = focused;
+                    ctx->moonlightStreaming = streaming;
+                    SyncDockVisibility(*ctx);
+                    if (changed) {
+                        RefreshUi(*ctx);
+                    }
+                } else if (wParam == kDiscoveryTimer) {
+                    ProbeOnboardingSunshine(*ctx);
+                    bool needRefresh = false;
+                    if (ctx->moonlightPath.empty()) {
+                        if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
+                            ctx->moonlightPath = *detected;
+                            ctx->moonlightInstallStatus = "ready";
+                            ctx->moonlightInstallMessage = "已检测到官方 Moonlight";
+                            (void)ApplyMoonlightPresetSync(*ctx, false);
+                            needRefresh = true;
+                        }
+                    }
+                    const auto snapshot = ctx->lanDiscovery.Snapshot();
+                    if (snapshot.size() != ctx->discoveredLanMacs.size()) {
+                        ctx->discoveredLanMacs = snapshot;
                         needRefresh = true;
                     }
+                    if (needRefresh) {
+                        RefreshUi(*ctx);
+                    }
                 }
-                const auto snapshot = ctx->lanDiscovery.Snapshot();
-                if (snapshot.size() != ctx->discoveredLanMacs.size()) {
-                    ctx->discoveredLanMacs = snapshot;
-                    needRefresh = true;
-                }
-                if (needRefresh) {
-                    RefreshUi(*ctx);
-                }
-            }
-            return 0;
-        case WM_ENDSESSION:
-            if (wParam != 0) ::DestroyWindow(hwnd);
-            return 0;
-        case WM_DESTROY:
-            ::PostQuitMessage(0);
-            return 0;
-        default:
-            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+                return 0;
+            case WM_ENDSESSION:
+                if (wParam != 0) ::DestroyWindow(hwnd);
+                return 0;
+            case WM_DESTROY:
+                ::PostQuitMessage(0);
+                return 0;
+            default:
+                return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    } catch (const std::exception& error) {
+        sundeck::log::Log()->error("HiddenWndProc unhandled exception (msg={}): {}", msg, error.what());
+        return 0;
+    } catch (...) {
+        sundeck::log::Log()->error("HiddenWndProc unhandled unknown exception (msg={})", msg);
+        return 0;
     }
 }
 
@@ -1542,5 +1614,19 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
-    return RunSundeck(instance, cmdLine);
+    try {
+        return RunSundeck(instance, cmdLine);
+    } catch (const std::exception& error) {
+        if (auto* log = sundeck::log::Log()) {
+            log->error("RunSundeck unhandled exception: {}", error.what());
+        }
+        sundeck::log::Shutdown();
+        return 1;
+    } catch (...) {
+        if (auto* log = sundeck::log::Log()) {
+            log->error("RunSundeck unhandled unknown exception");
+        }
+        sundeck::log::Shutdown();
+        return 1;
+    }
 }

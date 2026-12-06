@@ -77,6 +77,7 @@ add_executable(sundeck_win_tests
     tests/ProtocolMessagesTests.cpp
     tests/ReconnectBackoffTests.cpp
     tests/RedactorTests.cpp
+    tests/SafeJsonTests.cpp
     tests/Sha256Tests.cpp
     tests/TailscaleStatusParserTests.cpp
 )
@@ -99,19 +100,24 @@ if(WIN32)
         tests/CredentialStoreTests.cpp
         tests/MoonlightConfiguratorTests.cpp
         tests/MoonlightDetectorTests.cpp
+        tests/SyncClientServiceTests.cpp
         tests/SyncHttpClientTests.cpp
         src/hook/MoonlightDetector.cpp
         src/license/LicenseStore.cpp
+        src/logging/AsyncLogger.cpp
+        src/setup/LanDiscovery.cpp
         src/setup/MoonlightConfigurator.cpp
         src/sync/ConnectionRoutes.cpp
         src/sync/CredentialStore.cpp
+        src/sync/SyncClientService.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
     )
     target_link_libraries(sundeck_win_tests PRIVATE
         Boost::beast
         OpenSSL::SSL
-        ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi
+        spdlog::spdlog
+        ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi dnsapi
     )
     target_compile_definitions(sundeck_win_tests PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)

@@ -85,6 +85,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindowController: OnboardingWindowController?
     private var fileDropDockController: MacFileDropDockController?
     private var signalSources: [DispatchSourceSignal] = []
+    private var trialCheckTimer: DispatchSourceTimer?
+    private var wakeObserver: NSObjectProtocol?
     private var wasStreamingSession = false
 
     private var currentBundleCLIPath: String {
@@ -110,18 +112,22 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         let powerMgr = PowerAssertionManager(logger: logger)
         let manager = VirtualDisplayManager(
             powerManager: powerMgr,
+            virtualDisplayCreationAllowed: { [weak licenseMgr] in
+                licenseMgr?.currentSnapshot().entitlements.virtualDisplayEnabled ?? true
+            },
             dynamicHiDPIAllowed: { [weak licenseMgr] in
                 licenseMgr?.currentSnapshot().entitlements.dynamicHiDPI ?? true
             },
             logger: logger
         )
+        let initialLicense = licenseMgr.currentSnapshot()
         let interceptor = MacInputInterceptor(
             logger: logger,
-            uuOfficeAllowed: licenseMgr.currentSnapshot().entitlements.uuOfficeKeymap
+            uuOfficeAllowed: initialLicense.entitlements.uuOfficeKeymap
         )
         let socketPath = IPCServer.defaultSocketPath()
 
-        model.updateLicenseState(licenseMgr.currentSnapshot())
+        model.updateLicenseState(initialLicense)
         model.updatePowerState(powerMgr.currentSnapshot())
 
         powerMgr.onStateChange = { [weak self] state in
@@ -135,10 +141,43 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         licenseMgr.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let wasExpired = self.model.licenseState.trialState.isExpired
                 self.model.updateLicenseState(state)
                 self.inputInterceptor?.setUUOfficeAllowed(state.entitlements.uuOfficeKeymap)
+                self.inputInterceptor?.setTrialSuspended(!state.entitlements.keymapEnabled)
                 self.fileDropDockController?.update(syncState: self.model.syncState, licenseState: state)
-                self.syncServer?.broadcastHostState(reason: .licenseChanged)
+
+                if !state.entitlements.virtualDisplayEnabled {
+                    let mgr = self.displayManager
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        _ = mgr?.destroyVirtualDisplay(reason: "trial_expired")
+                    }
+                } else if let mgr = self.displayManager,
+                          mgr.persistentStandby,
+                          mgr.currentState().activeDisplayId == nil {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        mgr.ensureStandbyDisplay()
+                    }
+                }
+
+                if !state.entitlements.syncServiceEnabled {
+                    self.syncServer?.broadcastHostState(reason: .licenseChanged)
+                    self.syncServer?.stop()
+                    if let sync = self.syncServer {
+                        self.model.updateSyncState(sync.currentSnapshot())
+                    }
+                } else if let sync = self.syncServer {
+                    if !sync.currentSnapshot().isListening {
+                        try? sync.start()
+                        self.model.updateSyncState(sync.currentSnapshot())
+                    }
+                    sync.broadcastHostState(reason: .licenseChanged)
+                }
+
+                if !wasExpired && state.trialState.isExpired,
+                   ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
+                    self.openSettingsWindow(tab: .license)
+                }
             }
         }
 
@@ -190,7 +229,11 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         )
         self.fileDropDockController?.setEnabled(model.fileDropDockEnabled)
 
-        _ = interceptor.start()
+        if initialLicense.entitlements.keymapEnabled {
+            _ = interceptor.start()
+        } else {
+            interceptor.setTrialSuspended(true)
+        }
         model.updateInputState(interceptor.currentSnapshot())
 
         do {
@@ -210,18 +253,25 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             interceptor: interceptor,
             powerManager: powerMgr,
             licenseManager: licenseMgr,
-            logger: logger
+            logger: logger,
+            startImmediately: initialLicense.entitlements.syncServiceEnabled
         )
 
-        if manager.persistentStandby {
+        if manager.persistentStandby && initialLicense.entitlements.virtualDisplayEnabled {
             DispatchQueue.global(qos: .userInitiated).async {
                 manager.ensureStandbyDisplay()
             }
         }
 
         installSignalHandlers()
+        installTrialReevaluationObservers()
         refreshDiagnostics()
         maybeAutoPresentOnboarding()
+
+        if initialLicense.trialState.isExpired,
+           ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
+            openSettingsWindow(tab: .license)
+        }
 
         logger.info("app.launched", "SunDeck Mac Companion launched.", fields: [
             "version": .string(SunDeckVersion.current),
@@ -233,6 +283,12 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         logger?.info("app.terminating", "SunDeck Mac Companion shutting down gracefully.")
+        trialCheckTimer?.cancel()
+        trialCheckTimer = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         fileDropDockController?.shutdown()
         syncServer?.stop()
         inputInterceptor?.stop()
@@ -245,7 +301,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         interceptor: MacInputInterceptor,
         powerManager: PowerAssertionManager,
         licenseManager: LicenseManager,
-        logger: StructuredLogger
+        logger: StructuredLogger,
+        startImmediately: Bool
     ) {
         let statusProvider = SyncDisplayStatusProvider(
             virtualDisplayActive: { [weak manager] in
@@ -294,7 +351,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             self.syncServer = sync
-            try sync.start()
+            if startImmediately {
+                try sync.start()
+            }
             let initialSnap = sync.currentSnapshot()
             model.updateSyncState(initialSnap)
             fileDropDockController?.update(syncState: initialSnap, licenseState: model.licenseState)
@@ -623,6 +682,26 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         let dir = StructuredLogger.defaultLogDirectoryURL()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
+    }
+
+    private func installTrialReevaluationObservers() {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 3600, repeating: 3600)
+        timer.setEventHandler { [weak self] in
+            self?.licenseManager?.reevaluate()
+        }
+        timer.resume()
+        trialCheckTimer = timer
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.licenseManager?.reevaluate()
+            }
+        }
     }
 
     private func installSignalHandlers() {

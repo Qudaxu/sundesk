@@ -645,6 +645,41 @@ private struct LicenseSettingsView: View {
     @State private var feedback: String?
     @State private var isError = false
 
+    private var statusTitle: String {
+        switch model.licenseState.trialState {
+        case .licensed:
+            return "SunDeck 永久授权"
+        case .active(let daysRemaining, _):
+            return "7 天全功能试用中（剩余 \(daysRemaining) 天）"
+        case .reminder(let daysRemaining, _):
+            return "试用即将到期（剩余 \(daysRemaining) 天）"
+        case .expired:
+            return "7 天试用已结束"
+        }
+    }
+
+    private var statusIconName: String {
+        switch model.licenseState.trialState {
+        case .licensed:
+            return "checkmark.seal.fill"
+        case .active, .reminder:
+            return "clock.badge.checkmark"
+        case .expired:
+            return "exclamationmark.triangle"
+        }
+    }
+
+    private var statusIconColor: Color {
+        switch model.licenseState.trialState {
+        case .licensed:
+            return SDTheme.success
+        case .active:
+            return SDTheme.accent
+        case .reminder, .expired:
+            return SDTheme.warning
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("授权")
@@ -652,11 +687,11 @@ private struct LicenseSettingsView: View {
 
             SDSurfaceGroup {
                 HStack(spacing: 12) {
-                    Image(systemName: model.licenseState.isPro ? "checkmark.seal.fill" : "checkmark.seal")
+                    Image(systemName: statusIconName)
                         .font(.system(size: 22))
-                        .foregroundStyle(model.licenseState.isPro ? SDTheme.success : .secondary)
+                        .foregroundStyle(statusIconColor)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(model.licenseState.isPro ? "SunDeck Pro 永久授权" : "免费基础版")
+                        Text(statusTitle)
                             .font(.system(size: 14, weight: .semibold))
                         Text(model.licenseState.statusSummaryText)
                             .font(.system(size: 11.5))
@@ -665,6 +700,31 @@ private struct LicenseSettingsView: View {
                     Spacer()
                 }
                 .padding(16)
+            }
+
+            if model.licenseState.trialState.isExpired {
+                SDSurfaceGroup {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("虚拟屏创建、键位映射与同步服务已暂停；您仍可随时还原 Sunshine 原始配置或正常卸载。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+
+                        if model.diagnostics.configAudit.backupExists {
+                            Button("一键还原 Sunshine 原配置 (sunshine.conf.bak)") {
+                                do {
+                                    try delegate.restoreSunshineBackup()
+                                    feedback = "已还原 Sunshine 原始配置。"
+                                    isError = false
+                                } catch {
+                                    feedback = "还原失败：\(error.localizedDescription)"
+                                    isError = true
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(16)
+                }
             }
 
             SDSurfaceGroup {
@@ -681,7 +741,7 @@ private struct LicenseSettingsView: View {
                             switch res {
                             case .activated:
                                 licenseInput = ""
-                                feedback = "激活成功，已同步解锁 Pro 全部能力。"
+                                feedback = "激活成功，已解锁全部功能并支持同步到 Windows。"
                                 isError = false
                             case .rejected(let reason):
                                 feedback = "激活失败：\(reason)"

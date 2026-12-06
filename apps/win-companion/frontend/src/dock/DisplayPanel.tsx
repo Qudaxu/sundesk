@@ -159,7 +159,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
           <span className="truncate">
             {displayFeedback
               ? friendlyTransferError(feedback?.code, feedback?.message)
-              : '动态超清缩放为 Pro 功能'}
+              : '试用已到期，请激活 SunDeck 永久授权'}
           </span>
           {(localProHint || feedback?.code === 'LICENSE_PRO_REQUIRED') && (
             <button

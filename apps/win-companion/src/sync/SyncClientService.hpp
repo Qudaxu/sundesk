@@ -106,7 +106,12 @@ private:
                              std::optional<std::string> savedName = std::nullopt,
                              std::optional<ErrorDetail> error = std::nullopt);
     void HandleFileOffer(const FileOffer& offer);
-    void EnqueueJob(std::function<void()> job);
+    struct QueuedJob {
+        std::function<void()> fn;
+        bool counted = true;
+    };
+
+    void EnqueueJob(std::function<void()> job, bool countsAsActiveWork = true, bool enforceGeneration = true);
     void EnqueueDownloadJob(std::function<void()> job);
     void UploadLoop();
     void DownloadLoop();
@@ -122,6 +127,7 @@ private:
     boost::asio::io_context io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> workGuard_;
     std::thread ioThread_;
+    std::mutex sessionMutex_;
     std::shared_ptr<WebSocketSession> session_;
     SavedDevices savedDevices_;
     std::atomic<std::uint64_t> deviceGeneration_ = 0;
@@ -136,10 +142,11 @@ private:
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
     std::atomic<bool> strictLicenseEnforced_ = license::IsStrictLicenseEnforcementEnabled();
+    std::atomic<bool> hostTrialExpired_ = false;
 
     std::mutex jobsMutex_;
     std::condition_variable jobsReady_;
-    std::deque<std::function<void()>> jobs_;
+    std::deque<QueuedJob> jobs_;
     bool jobsStopped_ = false;
     std::thread uploadThread_;
 

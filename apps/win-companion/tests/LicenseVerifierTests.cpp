@@ -198,3 +198,86 @@ TEST_CASE("LicenseStore encrypts and reloads license key via DPAPI", "[license][
     CHECK_FALSE(store.Load().has_value());
 }
 #endif
+
+TEST_CASE("EvaluateTrialState transitions across Days 1-4, Days 5-7 reminder, Day 8 expired, and SUNDECK1 unlock",
+          "[license][trial]") {
+    using sundeck::license::EvaluateTrialState;
+    using sundeck::license::TrialAccessState;
+
+    const auto verifier = MakeTestVerifier(1750000000);
+    const auto unlicensed = sundeck::license::LicenseVerificationResult{};
+    constexpr std::int64_t kDay = 86400;
+    constexpr std::int64_t kFirstLaunch = 1750000000;
+
+    // Day 1 (+0s) -> TrialActive, 7 days remaining, all unlocked
+    const auto day1 = EvaluateTrialState(kFirstLaunch, kFirstLaunch, unlicensed);
+    CHECK(day1.state == TrialAccessState::TrialActive);
+    CHECK(day1.days_remaining == 7);
+    CHECK(day1.IsFullAccessUnlocked());
+    CHECK_FALSE(day1.IsReminder());
+    CHECK_FALSE(day1.IsExpired());
+    const auto day1Ent = LicenseEntitlements::ComputeForTrial(unlicensed, day1);
+    CHECK_FALSE(day1Ent.strict_gate_enforced);
+    CHECK(day1Ent.dynamic_hidpi);
+    CHECK(day1Ent.uu_office_keymap);
+    CHECK(day1Ent.clipboard_image);
+    CHECK(day1Ent.file_upload);
+    CHECK(day1Ent.file_download);
+    CHECK_FALSE(day1Ent.max_controllers.has_value());
+
+    // Day 4 (+3d 23h) -> TrialActive, 4 days remaining
+    const auto day4 = EvaluateTrialState(kFirstLaunch, kFirstLaunch + 4 * kDay - 3600, unlicensed);
+    CHECK(day4.state == TrialAccessState::TrialActive);
+    CHECK(day4.days_remaining == 4);
+    CHECK_FALSE(day4.IsReminder());
+
+    // Day 5 (+4d) -> TrialReminder, 3 days remaining, still unlocked
+    const auto day5 = EvaluateTrialState(kFirstLaunch, kFirstLaunch + 4 * kDay, unlicensed);
+    CHECK(day5.state == TrialAccessState::TrialReminder);
+    CHECK(day5.days_remaining == 3);
+    CHECK(day5.IsReminder());
+    CHECK(day5.IsFullAccessUnlocked());
+    CHECK_FALSE(LicenseEntitlements::ComputeForTrial(unlicensed, day5).strict_gate_enforced);
+
+    // Day 7 (+6d 23h) -> TrialReminder, 1 day remaining
+    const auto day7 = EvaluateTrialState(kFirstLaunch, kFirstLaunch + 7 * kDay - 3600, unlicensed);
+    CHECK(day7.state == TrialAccessState::TrialReminder);
+    CHECK(day7.days_remaining == 1);
+    CHECK(day7.IsFullAccessUnlocked());
+
+    // Day 8 (+7d) -> TrialExpired, 0 days remaining, strict gate enforced
+    const auto day8 = EvaluateTrialState(kFirstLaunch, kFirstLaunch + 7 * kDay, unlicensed);
+    CHECK(day8.state == TrialAccessState::TrialExpired);
+    CHECK(day8.days_remaining == 0);
+    CHECK(day8.IsExpired());
+    CHECK_FALSE(day8.IsFullAccessUnlocked());
+    const auto day8Ent = LicenseEntitlements::ComputeForTrial(unlicensed, day8);
+    CHECK(day8Ent.strict_gate_enforced);
+    CHECK_FALSE(day8Ent.dynamic_hidpi);
+    CHECK_FALSE(day8Ent.uu_office_keymap);
+    CHECK_FALSE(day8Ent.clipboard_image);
+    CHECK_FALSE(day8Ent.file_upload);
+    CHECK_FALSE(day8Ent.file_download);
+    CHECK(day8Ent.max_controllers == 1);
+
+    // Activate valid SUNDECK1 lifetime key on Day 8 -> immediately Licensed & unlocked
+    const auto proRes = verifier.Verify(kV1PerpetualPro);
+    const auto unlocked = EvaluateTrialState(kFirstLaunch, kFirstLaunch + 7 * kDay, proRes);
+    CHECK(unlocked.state == TrialAccessState::Licensed);
+    CHECK(unlocked.IsFullAccessUnlocked());
+    CHECK_FALSE(unlocked.IsExpired());
+    const auto unlockedEnt = LicenseEntitlements::ComputeForTrial(proRes, unlocked);
+    CHECK(unlockedEnt.effective_tier == "pro");
+    CHECK_FALSE(unlockedEnt.strict_gate_enforced);
+    CHECK(unlockedEnt.dynamic_hidpi);
+    CHECK(unlockedEnt.uu_office_keymap);
+    CHECK(unlockedEnt.clipboard_image);
+    CHECK(unlockedEnt.file_upload);
+    CHECK(unlockedEnt.file_download);
+    CHECK_FALSE(unlockedEnt.max_controllers.has_value());
+
+    // Clock rollback (now < firstLaunch) clamps safely to Day 1
+    const auto rolledBack = EvaluateTrialState(kFirstLaunch, kFirstLaunch - 3 * kDay, unlicensed);
+    CHECK(rolledBack.state == TrialAccessState::TrialActive);
+    CHECK(rolledBack.days_remaining == 7);
+}

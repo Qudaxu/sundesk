@@ -61,7 +61,7 @@ export function friendlyTransferError(code?: string, fallback?: string): string 
     case 'FILE_HASH_MISMATCH':
       return '文件完整性校验失败，请重试';
     case 'LICENSE_PRO_REQUIRED':
-      return '该功能为 Pro 专享，请先激活授权';
+      return '试用已到期，请激活 SunDeck 永久授权';
     case 'CONTROL_DISPLAY_NOT_ACTIVE':
       return 'Mac 虚拟屏当前未激活，请先建立桌面会话';
     default:

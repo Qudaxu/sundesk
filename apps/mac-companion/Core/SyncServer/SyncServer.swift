@@ -293,6 +293,12 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func start() throws {
+        lock.lock()
+        let alreadyListening = isListening
+        lock.unlock()
+        if alreadyListening {
+            return
+        }
         try startListener(port: config.listenPort)
         clipboardMonitor.start(pollInterval: 0.3)
         startHeartbeatTimer()

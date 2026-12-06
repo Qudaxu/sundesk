@@ -48,6 +48,31 @@ struct LicenseVerificationResult {
     }
 };
 
+enum class TrialAccessState {
+    TrialActive,    // Days 1-4
+    TrialReminder,  // Days 5-7
+    TrialExpired,   // Day 8+
+    Licensed        // Valid SUNDECK1 license
+};
+
+struct TrialStatus {
+    TrialAccessState state = TrialAccessState::TrialActive;
+    int days_remaining = 7;
+    std::int64_t first_launch_at = 0;
+
+    [[nodiscard]] bool IsFullAccessUnlocked() const noexcept {
+        return state != TrialAccessState::TrialExpired;
+    }
+
+    [[nodiscard]] bool IsReminder() const noexcept {
+        return state == TrialAccessState::TrialReminder;
+    }
+
+    [[nodiscard]] bool IsExpired() const noexcept {
+        return state == TrialAccessState::TrialExpired;
+    }
+};
+
 struct LicenseEntitlements {
     std::string effective_tier = "free";
     bool strict_gate_enforced = false;
@@ -61,7 +86,16 @@ struct LicenseEntitlements {
     [[nodiscard]] static LicenseEntitlements Compute(
         const LicenseVerificationResult& verification,
         bool strictGateEnforced);
+
+    [[nodiscard]] static LicenseEntitlements ComputeForTrial(
+        const LicenseVerificationResult& verification,
+        const TrialStatus& trial);
 };
+
+[[nodiscard]] TrialStatus EvaluateTrialState(
+    std::int64_t firstLaunchEpoch,
+    std::int64_t nowEpoch,
+    const LicenseVerificationResult& verification) noexcept;
 
 class LicenseVerifier {
 public:

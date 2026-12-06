@@ -434,7 +434,7 @@ private struct MacFileDropDockView: View {
                     Text(model.mode == .dragging ? "松手发送到 Windows" : "发送文件到 Windows")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text(model.isProBlocked ? "需激活 Pro 后发送文件" : "将 Mac 文件拖到此处，或点选文件")
+                    Text(model.isProBlocked ? "试用已到期，激活授权后发送文件" : "将 Mac 文件拖到此处，或点选文件")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

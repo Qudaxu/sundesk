@@ -59,6 +59,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
     private var frontmostBundleID: String?
     private var tapRunning = false
     private var accessibilityTrusted = false
+    private var trialSuspended = false
     private var lastError: String?
 
     private let lifecycleLock = NSLock()
@@ -115,6 +116,12 @@ public final class MacInputInterceptor: @unchecked Sendable {
 
     @discardableResult
     public func start() -> Bool {
+        stateLock.lock()
+        let isTrialSuspended = trialSuspended
+        stateLock.unlock()
+        if isTrialSuspended {
+            return false
+        }
         lifecycleLock.lock()
         if tapThread != nil {
             lifecycleLock.unlock()
@@ -208,6 +215,12 @@ public final class MacInputInterceptor: @unchecked Sendable {
 
     @discardableResult
     public func startIfNeeded() -> Bool {
+        stateLock.lock()
+        let isTrialSuspended = trialSuspended
+        stateLock.unlock()
+        if isTrialSuspended {
+            return false
+        }
         lifecycleLock.lock()
         stateLock.lock()
         let alreadyRunning = (tapThread != nil && tapRunning)
@@ -262,6 +275,22 @@ public final class MacInputInterceptor: @unchecked Sendable {
         tapRunning = false
         stateLock.unlock()
         notifyStateChange()
+    }
+
+    public func setTrialSuspended(_ suspended: Bool) {
+        stateLock.lock()
+        let changed = (trialSuspended != suspended)
+        trialSuspended = suspended
+        stateLock.unlock()
+
+        guard changed || suspended else { return }
+        if suspended {
+            stop()
+            logger.info("input.trial_suspended", "Suspended B2 CGEventTap because 7-day trial expired.")
+        } else {
+            _ = startIfNeeded()
+            logger.info("input.trial_resumed", "Resumed B2 CGEventTap after license activation.")
+        }
     }
 
     public func setUUOfficeAllowed(_ allowed: Bool) {

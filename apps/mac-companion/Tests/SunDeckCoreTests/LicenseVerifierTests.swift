@@ -237,4 +237,342 @@ final class LicenseVerifierTests: XCTestCase {
         XCTAssertFalse(text.contains("qELK7FdL7aG0DcTlj9lnVwUfPn0wv6DXNPG83"))
         XCTAssertTrue(text.contains("[REDACTED]"))
     }
+
+    func testTrialStateActiveReminderExpiredAndImmediateLicenseRecovery() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-trial-state-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let baseEpoch: TimeInterval = 1_750_000_000
+        let clock = TrialMutableClock(epoch: baseEpoch)
+        let pk = try XCTUnwrap(Ed25519LicenseVerifier.dataFromHex(Self.testPublicKeyHex))
+        let verifier = try Ed25519LicenseVerifier(publicKeyRaw: pk, now: { clock.now })
+        let keychainAnchor = InMemoryTrialAnchorStore()
+        let defaultsAnchor = InMemoryTrialAnchorStore()
+
+        let manager = LicenseManager(
+            storageURL: tmpDir.appendingPathComponent("license.key"),
+            verifier: verifier,
+            strictGateEnforced: false,
+            trialKeychainStore: keychainAnchor,
+            trialDefaultsStore: defaultsAnchor,
+            now: { clock.now }
+        )
+
+        // Day 1 (+0d): Trial active, full capabilities unlocked.
+        var snap = manager.currentSnapshot()
+        if case .active(let days, _) = snap.trialState {
+            XCTAssertEqual(days, 7)
+        } else {
+            return XCTFail("Expected .active on Day 1")
+        }
+        XCTAssertFalse(snap.trialState.isTrialReminder)
+        XCTAssertFalse(snap.trialState.isExpired)
+        XCTAssertTrue(snap.entitlements.virtualDisplayEnabled)
+        XCTAssertTrue(snap.entitlements.keymapEnabled)
+        XCTAssertTrue(snap.entitlements.syncServiceEnabled)
+        XCTAssertTrue(snap.entitlements.dynamicHiDPI)
+        XCTAssertTrue(snap.entitlements.uuOfficeKeymap)
+        XCTAssertTrue(snap.entitlements.clipboardImage)
+        XCTAssertTrue(snap.entitlements.fileUpload)
+        XCTAssertTrue(snap.entitlements.fileDownload)
+        XCTAssertFalse(snap.entitlements.strictGateEnforced)
+
+        // Day 4 (+3.9d): Still active without reminder.
+        clock.epoch = baseEpoch + 3.9 * 86_400
+        manager.reevaluate()
+        snap = manager.currentSnapshot()
+        if case .active(let days, _) = snap.trialState {
+            XCTAssertEqual(days, 4)
+        } else {
+            return XCTFail("Expected .active on Day 4")
+        }
+        XCTAssertFalse(snap.trialState.isTrialReminder)
+        XCTAssertTrue(snap.entitlements.isFullAccessUnlocked)
+
+        // Day 5 (+4d): Reminder state, all features remain unlocked.
+        clock.epoch = baseEpoch + 4.0 * 86_400
+        manager.reevaluate()
+        snap = manager.currentSnapshot()
+        if case .reminder(let days, _) = snap.trialState {
+            XCTAssertEqual(days, 3)
+        } else {
+            return XCTFail("Expected .reminder on Day 5")
+        }
+        XCTAssertTrue(snap.trialState.isTrialReminder)
+        XCTAssertTrue(snap.entitlements.isFullAccessUnlocked)
+
+        // Day 7 (+6.5d): Final reminder day, still unlocked.
+        clock.epoch = baseEpoch + 6.5 * 86_400
+        manager.reevaluate()
+        snap = manager.currentSnapshot()
+        if case .reminder(let days, _) = snap.trialState {
+            XCTAssertEqual(days, 1)
+        } else {
+            return XCTFail("Expected .reminder on Day 7")
+        }
+        XCTAssertTrue(snap.entitlements.isFullAccessUnlocked)
+
+        // Day 8 (+7d): Trial expired -> active features paused.
+        clock.epoch = baseEpoch + 7.0 * 86_400
+        manager.reevaluate()
+        snap = manager.currentSnapshot()
+        XCTAssertTrue(snap.trialState.isExpired)
+        XCTAssertEqual(snap.trialState.daysRemaining, 0)
+        XCTAssertFalse(snap.entitlements.virtualDisplayEnabled)
+        XCTAssertFalse(snap.entitlements.keymapEnabled)
+        XCTAssertFalse(snap.entitlements.syncServiceEnabled)
+        XCTAssertFalse(snap.entitlements.dynamicHiDPI)
+        XCTAssertFalse(snap.entitlements.uuOfficeKeymap)
+        XCTAssertFalse(snap.entitlements.clipboardImage)
+        XCTAssertFalse(snap.entitlements.fileUpload)
+        XCTAssertFalse(snap.entitlements.fileDownload)
+        XCTAssertTrue(snap.entitlements.strictGateEnforced)
+        XCTAssertNil(manager.syncLicenseInfo().licenseKey)
+
+        // Import valid SUNDECK1 lifetime key -> immediately unlocks all features.
+        let importResult = manager.importKey(Self.v1PerpetualPro)
+        guard case .activated = importResult else {
+            return XCTFail("Expected lifetime key activation to succeed")
+        }
+        snap = manager.currentSnapshot()
+        XCTAssertEqual(snap.trialState, .licensed)
+        XCTAssertTrue(snap.trialState.isLicensed)
+        XCTAssertTrue(snap.entitlements.virtualDisplayEnabled)
+        XCTAssertTrue(snap.entitlements.keymapEnabled)
+        XCTAssertTrue(snap.entitlements.syncServiceEnabled)
+        XCTAssertTrue(snap.entitlements.dynamicHiDPI)
+        XCTAssertTrue(snap.entitlements.uuOfficeKeymap)
+        XCTAssertTrue(snap.entitlements.clipboardImage)
+        XCTAssertTrue(snap.entitlements.fileUpload)
+        XCTAssertTrue(snap.entitlements.fileDownload)
+        XCTAssertFalse(snap.entitlements.strictGateEnforced)
+        XCTAssertEqual(manager.syncLicenseInfo().licenseKey, Self.v1PerpetualPro)
+
+        // Clearing license on Day 8 immediately returns to expired state.
+        manager.clearLicense()
+        snap = manager.currentSnapshot()
+        XCTAssertTrue(snap.trialState.isExpired)
+        XCTAssertFalse(snap.entitlements.virtualDisplayEnabled)
+    }
+
+    func testTrialDualAnchorPersistenceAndAntiTamperHealing() throws {
+        let baseEpoch: Int64 = 1_750_000_000
+        let clock = TrialMutableClock(epoch: TimeInterval(baseEpoch + 2 * 86_400))
+
+        // Case 1: UserDefaults cleared -> Keychain heals UserDefaults.
+        let k1 = InMemoryTrialAnchorStore(initialTimestamp: baseEpoch)
+        let d1 = InMemoryTrialAnchorStore(initialTimestamp: nil)
+        let tracker1 = DualAnchorTrialTracker(primary: k1, secondary: d1)
+        let resolved1 = tracker1.resolveFirstLaunchDate(now: clock.now)
+        XCTAssertEqual(Int64(resolved1.timeIntervalSince1970), baseEpoch)
+        XCTAssertEqual(d1.readTimestamp(), baseEpoch)
+
+        // Case 2: Keychain cleared -> UserDefaults heals Keychain.
+        let k2 = InMemoryTrialAnchorStore(initialTimestamp: nil)
+        let d2 = InMemoryTrialAnchorStore(initialTimestamp: baseEpoch)
+        let tracker2 = DualAnchorTrialTracker(primary: k2, secondary: d2)
+        let resolved2 = tracker2.resolveFirstLaunchDate(now: clock.now)
+        XCTAssertEqual(Int64(resolved2.timeIntervalSince1970), baseEpoch)
+        XCTAssertEqual(k2.readTimestamp(), baseEpoch)
+
+        // Case 3: Newer tampered UserDefaults timestamp -> adopts min (Keychain) and heals UserDefaults.
+        let k3 = InMemoryTrialAnchorStore(initialTimestamp: baseEpoch)
+        let d3 = InMemoryTrialAnchorStore(initialTimestamp: baseEpoch + 5 * 86_400)
+        let tracker3 = DualAnchorTrialTracker(primary: k3, secondary: d3)
+        let resolved3 = tracker3.resolveFirstLaunchDate(now: clock.now)
+        XCTAssertEqual(Int64(resolved3.timeIntervalSince1970), baseEpoch)
+        XCTAssertEqual(d3.readTimestamp(), baseEpoch)
+
+        // Case 4: Clock rollback before firstLaunchAt clamps safely to Day 1 (7 days remaining).
+        let rolledBack = TrialState.evaluate(
+            firstLaunchAt: Date(timeIntervalSince1970: TimeInterval(baseEpoch)),
+            now: Date(timeIntervalSince1970: TimeInterval(baseEpoch - 3 * 86_400))
+        )
+        if case .active(let days, _) = rolledBack {
+            XCTAssertEqual(days, 7)
+        } else {
+            XCTFail("Expected clock rollback to clamp safely to Day 1 active")
+        }
+    }
+
+    func testTrialExpiredPausesVirtualDisplayAndInputWhilePreservingSunshineRollback() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-trial-pause-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let firstLaunchEpoch: Int64 = 1_750_000_000
+        let clock = TrialMutableClock(epoch: TimeInterval(firstLaunchEpoch + 7 * 86_400))
+        let pk = try XCTUnwrap(Ed25519LicenseVerifier.dataFromHex(Self.testPublicKeyHex))
+        let verifier = try Ed25519LicenseVerifier(publicKeyRaw: pk, now: { clock.now })
+
+        let licenseManager = LicenseManager(
+            storageURL: tmpDir.appendingPathComponent("license.key"),
+            verifier: verifier,
+            strictGateEnforced: false,
+            trialKeychainStore: InMemoryTrialAnchorStore(initialTimestamp: firstLaunchEpoch),
+            trialDefaultsStore: InMemoryTrialAnchorStore(initialTimestamp: firstLaunchEpoch),
+            now: { clock.now }
+        )
+        XCTAssertTrue(licenseManager.currentSnapshot().trialState.isExpired)
+
+        // 1) VirtualDisplayManager skips standby & rejects sessionStart when expired, then recovers on activation.
+        let logger = StructuredLogger(logFileURL: tmpDir.appendingPathComponent("pause.log"), component: "test")
+        let displayDriver = TrialTestMockDisplayDriver()
+        let displayManager = VirtualDisplayManager(
+            driver: displayDriver,
+            powerManager: PowerAssertionManager(driver: TrialTestNoOpPowerDriver(), logger: logger),
+            virtualDisplayCreationAllowed: { licenseManager.currentSnapshot().entitlements.virtualDisplayEnabled },
+            dynamicHiDPIAllowed: { licenseManager.currentSnapshot().entitlements.dynamicHiDPI },
+            logger: logger,
+            persistentStandby: true
+        )
+        defer { displayManager.shutdown() }
+
+        displayManager.ensureStandbyDisplay()
+        XCTAssertNil(displayManager.currentState().activeDisplayId)
+
+        let blockedResp = displayManager.sessionStart(
+            SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 120, scaleMode: .auto),
+            enableWatchdog: false
+        )
+        if case .error(let err) = blockedResp {
+            XCTAssertEqual(err.error.code, .licenseProRequired)
+        } else {
+            XCTFail("Expected VirtualDisplayManager.sessionStart to be paused when trial expired")
+        }
+
+        // 2) MacInputInterceptor suspends when trial expired and resumes when activated.
+        let interceptor = MacInputInterceptor(
+            logger: logger,
+            store: MacInputPreferencesStore(fileURL: tmpDir.appendingPathComponent("input.json")),
+            uuOfficeAllowed: licenseManager.currentSnapshot().entitlements.uuOfficeKeymap,
+            accessibilityTrustedProvider: { true },
+            permissionPollInterval: 0.05
+        )
+        interceptor.tapLoopRunnerForTesting = { markRunning, waitForStop in
+            markRunning()
+            waitForStop()
+            return true
+        }
+        interceptor.setTrialSuspended(!licenseManager.currentSnapshot().entitlements.keymapEnabled)
+        XCTAssertFalse(interceptor.start())
+        XCTAssertFalse(interceptor.currentSnapshot().tapRunning)
+
+        // 3) SunshineConfigManager rollback ALWAYS works even while trial is expired.
+        let confURL = tmpDir.appendingPathComponent("sunshine.conf")
+        let appsURL = tmpDir.appendingPathComponent("apps.json")
+        let originalConf = "# user original config\nsunshine_name = MyMac\n"
+        try originalConf.write(to: confURL, atomically: true, encoding: .utf8)
+        let sunshineConfig = SunshineConfigManager(
+            configURL: confURL,
+            appsJSONURL: appsURL,
+            cliExecutablePath: "/Applications/SunDeck.app/Contents/MacOS/sundeck-cli"
+        )
+        _ = try sunshineConfig.applyOfficePreset()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sunshineConfig.backupURL.path))
+        XCTAssertNotEqual(try String(contentsOf: confURL, encoding: .utf8), originalConf)
+
+        try sunshineConfig.restoreFromBackup()
+        XCTAssertEqual(try String(contentsOf: confURL, encoding: .utf8), originalConf)
+
+        // 4) Activating valid SUNDECK1 key immediately restores VirtualDisplayManager and MacInputInterceptor.
+        guard case .activated = licenseManager.importKey(Self.v1PerpetualPro) else {
+            return XCTFail("Expected activation to succeed")
+        }
+        interceptor.setTrialSuspended(!licenseManager.currentSnapshot().entitlements.keymapEnabled)
+        XCTAssertTrue(interceptor.currentSnapshot().tapRunning)
+        interceptor.stop()
+
+        let recoveredResp = displayManager.sessionStart(
+            SessionStartRequest(clientWidth: 2560, clientHeight: 1600, clientFPS: 120, scaleMode: .auto),
+            enableWatchdog: false
+        )
+        if case .sessionStart = recoveredResp {
+            // expected
+        } else {
+            XCTFail("Expected VirtualDisplayManager.sessionStart to succeed after license activation")
+        }
+    }
+}
+
+private final class TrialMutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _epoch: TimeInterval
+
+    init(epoch: TimeInterval) {
+        self._epoch = epoch
+    }
+
+    var epoch: TimeInterval {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _epoch
+        }
+        set {
+            lock.lock()
+            _epoch = newValue
+            lock.unlock()
+        }
+    }
+
+    var now: Date {
+        Date(timeIntervalSince1970: epoch)
+    }
+}
+
+private final class TrialTestNoOpPowerDriver: IOPMAssertionDriver, @unchecked Sendable {
+    private var nextID: UInt32 = 1
+    func createAssertion(kind: PowerAssertionKind, reason: String) throws -> UInt32 {
+        defer { nextID += 1 }
+        return nextID
+    }
+    func releaseAssertion(id: UInt32) -> Bool { true }
+}
+
+private final class TrialTestMockDisplayDriver: VirtualDisplayDriver, @unchecked Sendable {
+    var nextID: CGDirectDisplayID = 500
+    func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool { true }
+    func captureTopologySnapshot(excluding displayID: CGDirectDisplayID?) -> DisplaySnapshot? { nil }
+
+    func createAndActivateDisplay(
+        plan: VirtualDisplayPlan,
+        backingCanvasSize: (width: Int, height: Int)?,
+        makeMain: Bool,
+        onSystemTermination: @escaping @Sendable (CGDirectDisplayID) -> Void
+    ) throws -> CreatedVirtualDisplayResult {
+        let id = nextID
+        nextID += 1
+        let maxW = max(plan.maxPixelsWide, backingCanvasSize?.width ?? plan.maxPixelsWide)
+        let maxH = max(plan.maxPixelsHigh, backingCanvasSize?.height ?? plan.maxPixelsHigh)
+        return CreatedVirtualDisplayResult(
+            displayID: id,
+            appliedLogicalWidth: plan.targetLogicalWidth,
+            appliedLogicalHeight: plan.targetLogicalHeight,
+            hiDPI: plan.hiDPI,
+            appliedRefreshRate: plan.refreshRate,
+            maxPixelsWide: maxW,
+            maxPixelsHigh: maxH,
+            applyPlanInPlace: { newPlan, _ in
+                AppliedDisplayMode(
+                    logicalWidth: newPlan.targetLogicalWidth,
+                    logicalHeight: newPlan.targetLogicalHeight,
+                    pixelWidth: newPlan.targetLogicalWidth * (newPlan.hiDPI ? 2 : 1),
+                    pixelHeight: newPlan.targetLogicalHeight * (newPlan.hiDPI ? 2 : 1),
+                    hiDPI: newPlan.hiDPI,
+                    refreshRate: newPlan.refreshRate
+                )
+            },
+            invalidate: {}
+        )
+    }
+
+    @discardableResult
+    func restoreTopologySnapshot(
+        _ snapshot: DisplaySnapshot?,
+        excludingVirtualDisplayID: CGDirectDisplayID?,
+        waitForVirtualDisplayOffline: Bool
+    ) -> Bool { true }
 }

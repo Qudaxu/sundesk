@@ -109,9 +109,10 @@ public:
     }
 
     void Stop() {
+        stopped_.store(true);
         auto self = shared_from_this();
         asio::post(io_, [self] {
-            self->stopped_ = true;
+            self->stopped_.store(true);
             self->connectTimer_.cancel();
             self->retryTimer_.cancel();
             self->heartbeatTimer_.cancel();
@@ -207,38 +208,48 @@ private:
             routes_ = ConnectionRoutes(endpoints);
             routeIndex_ = 0;
             ConnectCurrentRoute();
-        } catch (const std::exception&) {
+        } catch (const std::exception& routeError) {
+            sundeck::log::Log()->warn("WebSocket route discovery failed: {}", routeError.what());
+            AdvanceOrRetry();
+        } catch (...) {
+            sundeck::log::Log()->warn("WebSocket route discovery failed with unknown exception");
             AdvanceOrRetry();
         }
     }
 
     void ConnectCurrentRoute() {
         CloseTransport();
-        boost::system::error_code error;
-        while (routeIndex_ < routes_.size()) {
-            transport_ = std::make_shared<Transport>(io_, credentials_);
-            const auto& route = routes_[routeIndex_];
-            auto& socket = transport_->ws.next_layer().next_layer();
-            OpenRouteSocket(socket, route, error);
-            if (!error) {
-                const auto attemptId = attemptSerial_;
-                const auto timeout = (candidates_[candidateIndex_].route == "lan" && candidates_.size() > 1)
-                    ? std::chrono::milliseconds(800) : std::chrono::milliseconds(3000);
-                connectTimer_.expires_after(timeout);
-                connectTimer_.async_wait([self = shared_from_this(), attemptId](const boost::system::error_code& ec) {
-                    if (!ec && !self->stopped_ && !self->connected_ && self->attemptSerial_ == attemptId) {
-                        self->AdvanceRoute();
-                    }
-                });
-                socket.async_connect(route.endpoint,
-                    [self = shared_from_this(), transport = transport_, attemptId](
-                        const boost::system::error_code& connectError) {
-                        if (self->attemptSerial_ != attemptId) return;
-                        self->OnConnected(connectError, attemptId);
+        try {
+            boost::system::error_code error;
+            while (routeIndex_ < routes_.size()) {
+                transport_ = std::make_shared<Transport>(io_, credentials_);
+                const auto& route = routes_[routeIndex_];
+                auto& socket = transport_->ws.next_layer().next_layer();
+                OpenRouteSocket(socket, route, error);
+                if (!error) {
+                    const auto attemptId = attemptSerial_;
+                    const auto timeout = (candidates_[candidateIndex_].route == "lan" && candidates_.size() > 1)
+                        ? std::chrono::milliseconds(800) : std::chrono::milliseconds(3000);
+                    connectTimer_.expires_after(timeout);
+                    connectTimer_.async_wait([self = shared_from_this(), attemptId](const boost::system::error_code& ec) {
+                        if (!ec && !self->stopped_ && !self->connected_ && self->attemptSerial_ == attemptId) {
+                            self->AdvanceRoute();
+                        }
                     });
-                return;
+                    socket.async_connect(route.endpoint,
+                        [self = shared_from_this(), transport = transport_, attemptId](
+                            const boost::system::error_code& connectError) {
+                            if (self->attemptSerial_ != attemptId) return;
+                            self->OnConnected(connectError, attemptId);
+                        });
+                    return;
+                }
+                ++routeIndex_;
             }
-            ++routeIndex_;
+        } catch (const std::exception& routeError) {
+            sundeck::log::Log()->warn("WebSocket connect attempt failed: {}", routeError.what());
+        } catch (...) {
+            sundeck::log::Log()->warn("WebSocket connect attempt failed with unknown exception");
         }
         AdvanceOrRetry();
     }
@@ -247,13 +258,17 @@ private:
         ++routeIndex_;
         try {
             ConnectCurrentRoute();
-        } catch (const std::exception&) {
+        } catch (const std::exception& routeError) {
+            sundeck::log::Log()->warn("WebSocket advance route failed: {}", routeError.what());
+            AdvanceOrRetry();
+        } catch (...) {
+            sundeck::log::Log()->warn("WebSocket advance route failed with unknown exception");
             AdvanceOrRetry();
         }
     }
 
     void OnConnected(const boost::system::error_code& error, std::uint64_t attemptId) {
-        if (stopped_ || attemptSerial_ != attemptId) return;
+        if (stopped_ || attemptSerial_ != attemptId || !transport_) return;
         if (error) {
             AdvanceRoute();
             return;
@@ -267,7 +282,7 @@ private:
     }
 
     void OnTlsHandshake(const boost::system::error_code& error, std::uint64_t attemptId) {
-        if (stopped_ || attemptSerial_ != attemptId) return;
+        if (stopped_ || attemptSerial_ != attemptId || !transport_) return;
         if (error) {
             if (transport_->tls.fingerprintMismatch()) {
                 State("error", std::string(kFingerprintMismatchError));
@@ -310,7 +325,7 @@ private:
 
     void OnWsHandshake(const boost::system::error_code& error) {
         connectTimer_.cancel();
-        if (stopped_) return;
+        if (stopped_ || !transport_) return;
         if (error) {
             if (transport_->handshakeResponse.result_int() == 401) {
                 authFailed_ = true;
@@ -338,7 +353,7 @@ private:
     }
 
     void Read() {
-        if (!connected_ || stopped_) return;
+        if (!connected_ || stopped_ || !transport_) return;
         transport_->ws.async_read(transport_->readBuffer,
             [self = shared_from_this(), transport = transport_, attemptId = attemptSerial_](
                 const boost::system::error_code& error, std::size_t bytes) {
@@ -348,7 +363,7 @@ private:
     }
 
     void OnRead(const boost::system::error_code& error, std::size_t /*bytes*/) {
-        if (stopped_) return;
+        if (stopped_ || !transport_) return;
         if (error) {
             if (error == websocket::error::closed &&
                 transport_->ws.reason().code == websocket::close_code::policy_error) {
@@ -367,12 +382,14 @@ private:
             if (callbacks_.message) callbacks_.message(nlohmann::json::parse(text));
         } catch (const std::exception& parseError) {
             sundeck::log::Log()->warn("WebSocket frame rejected: {}", parseError.what());
+        } catch (...) {
+            sundeck::log::Log()->warn("WebSocket frame rejected with unknown exception");
         }
         Read();
     }
 
     void WriteNext() {
-        if (!connected_ || writing_ || writes_.empty() || stopped_) return;
+        if (!connected_ || writing_ || writes_.empty() || stopped_ || !transport_) return;
         writing_ = true;
         transport_->ws.text(true);
         const auto message = writes_.front();
@@ -491,7 +508,7 @@ private:
     bool pingPending_ = false;
     bool connected_ = false;
     bool writing_ = false;
-    bool stopped_ = false;
+    std::atomic<bool> stopped_ = false;
     bool authFailed_ = false;
 };
 
@@ -506,21 +523,26 @@ SyncClientService::SyncClientService(
 
 SyncClientService::~SyncClientService() {
     stopped_ = true;
-    if (session_) {
-        auto session = session_;
-        session_->Stop();
-        session_.reset();
+    std::shared_ptr<WebSocketSession> activeSession;
+    {
+        std::lock_guard lock(sessionMutex_);
+        activeSession = std::move(session_);
+    }
+    if (activeSession) {
+        activeSession->Stop();
     }
     workGuard_.reset();
     io_.stop();
     {
         std::lock_guard lock(jobsMutex_);
         jobsStopped_ = true;
+        jobs_.clear();
     }
     jobsReady_.notify_all();
     {
         std::lock_guard lock(downloadJobsMutex_);
         downloadJobsStopped_ = true;
+        downloadJobs_.clear();
     }
     downloadJobsReady_.notify_all();
     {
@@ -540,6 +562,9 @@ void SyncClientService::Start() {
     } catch (const std::exception& error) {
         storeReadable_ = false;
         ReportException(error);
+    } catch (...) {
+        storeReadable_ = false;
+        EmitError("FILE_IO_ERROR", "读取已配对设备时发生未知异常。");
     }
     try {
         const auto legacyLicense = licenseStore_.Load();
@@ -563,14 +588,33 @@ void SyncClientService::Start() {
         }
     } catch (const std::exception& error) {
         sundeck::log::Log()->warn("device migration failed: {}", error.what());
+    } catch (...) {
+        sundeck::log::Log()->warn("device migration failed with unknown exception");
     }
     LoadActiveDevice();
     if (!storeReadable_) EmitError("FILE_IO_ERROR", "无法读取已配对设备。原有凭据已保留。");
     uploadThread_ = std::thread([this] { UploadLoop(); });
     downloadThread_ = std::thread([this] { DownloadLoop(); });
     ioThread_ = std::thread([this] {
-        if (credentials_) CreateSession();
-        io_.run();
+        try {
+            if (Credentials()) CreateSession();
+        } catch (const std::exception& error) {
+            sundeck::log::Log()->error("SyncClientService initial CreateSession failed: {}", error.what());
+        } catch (...) {
+            sundeck::log::Log()->error("SyncClientService initial CreateSession failed with unknown exception");
+        }
+        while (!stopped_.load()) {
+            try {
+                io_.run();
+                break;
+            } catch (const std::exception& error) {
+                sundeck::log::Log()->error("SyncClientService io_context unhandled exception: {}", error.what());
+            } catch (...) {
+                sundeck::log::Log()->error("SyncClientService io_context unhandled unknown exception");
+            }
+            if (stopped_.load()) break;
+            io_.restart();
+        }
     });
 }
 
@@ -583,11 +627,17 @@ std::uint64_t SyncClientService::EventGeneration() const noexcept {
 }
 
 void SyncClientService::Emit(std::string type, nlohmann::json payload) {
-    if (!callbacks_.onEvent) return;
-    nlohmann::json event = std::move(payload);
-    event["type"] = std::move(type);
-    event["device_generation"] = EventGeneration();
-    callbacks_.onEvent(event);
+    if (stopped_.load() || !callbacks_.onEvent) return;
+    try {
+        nlohmann::json event = std::move(payload);
+        event["type"] = std::move(type);
+        event["device_generation"] = EventGeneration();
+        callbacks_.onEvent(event);
+    } catch (const std::exception& error) {
+        sundeck::log::Log()->error("SyncClientService Emit callback failed: {}", error.what());
+    } catch (...) {
+        sundeck::log::Log()->error("SyncClientService Emit callback failed with unknown exception");
+    }
 }
 
 void SyncClientService::EmitError(const std::string& code, const std::string& message) {
@@ -603,25 +653,35 @@ void SyncClientService::ReportException(const std::exception& error) {
 }
 
 void SyncClientService::PairWithUri(std::string uri) {
+    if (stopped_.load()) return;
     asio::post(io_, [this, uri = std::move(uri)] {
+        if (stopped_.load()) return;
         try {
             const auto pairing = ParsePairingUri(uri);
             DoPair(pairing, pairing.pin, pairing.cert_sha256);
         } catch (const std::exception& error) {
             ReportException(error);
             Emit("pairing_result", {{"status", "failed"}});
+        } catch (...) {
+            EmitError("PROTO_INTERNAL_ERROR", "解析配对二维码时发生未知异常。");
+            Emit("pairing_result", {{"status", "failed"}});
         }
     });
 }
 
 void SyncClientService::PairManual(std::string host, std::uint16_t port, std::string pin) {
+    if (stopped_.load()) return;
     asio::post(io_, [this, host = std::move(host), port, pin = std::move(pin)] {
+        if (stopped_.load()) return;
         try {
             auto target = ParsePairingTarget(host);
             if (port != 0) target.port = port;
             DoPair(target, pin, std::nullopt);
         } catch (const std::exception& error) {
             ReportException(error);
+            Emit("pairing_result", {{"status", "failed"}});
+        } catch (...) {
+            EmitError("PROTO_INTERNAL_ERROR", "手动配对时发生未知异常。");
             Emit("pairing_result", {{"status", "failed"}});
         }
     });
@@ -688,6 +748,10 @@ void SyncClientService::DoPair(PairingTarget target, std::string pin,
         ReportException(error);
         Emit("pairing_result", {{"status", "failed"}});
         if (!previous) Emit("sync_state", {{"state", "disconnected"}});
+    } catch (...) {
+        EmitError("PROTO_INTERNAL_ERROR", "配对过程中发生未知异常。");
+        Emit("pairing_result", {{"status", "failed"}});
+        if (!previous) Emit("sync_state", {{"state", "disconnected"}});
     }
 }
 
@@ -711,7 +775,9 @@ void SyncClientService::CommitDevices(SavedDevices devices) {
 }
 
 void SyncClientService::SelectDevice(std::string serverId) {
+    if (stopped_.load()) return;
     asio::post(io_, [this, serverId = std::move(serverId)] {
+        if (stopped_.load()) return;
         if (savedDevices_.activeId == serverId || !savedDevices_.devices.contains(serverId) || !CanChangeDevice()) {
             Emit("device_action_done");
             return;
@@ -724,21 +790,26 @@ void SyncClientService::SelectDevice(std::string serverId) {
             CreateSession();
         } catch (const std::exception& error) {
             ReportException(error);
+        } catch (...) {
+            EmitError("PROTO_INTERNAL_ERROR", "切换设备时发生未知异常。");
         }
         Emit("device_action_done");
     });
 }
 
 void SyncClientService::RemoveDevice(std::string serverId) {
+    if (stopped_.load()) return;
     asio::post(io_, [this, serverId = std::move(serverId)] {
-        const auto it = savedDevices_.devices.find(serverId);
-        const bool active = serverId == savedDevices_.activeId;
-        if (it == savedDevices_.devices.end() || (active && !CanChangeDevice())) {
-            Emit("device_action_done");
-            return;
-        }
-        const auto removed = it->second;
+        if (stopped_.load()) return;
+        std::optional<SyncCredentials> removed;
         try {
+            const auto it = savedDevices_.devices.find(serverId);
+            const bool active = serverId == savedDevices_.activeId;
+            if (it == savedDevices_.devices.end() || (active && !CanChangeDevice())) {
+                Emit("device_action_done");
+                return;
+            }
+            removed = it->second;
             auto next = savedDevices_;
             next.devices.erase(serverId);
             if (active) next.activeId.clear();
@@ -747,6 +818,8 @@ void SyncClientService::RemoveDevice(std::string serverId) {
                 licenseStore_.ForDevice(serverId).Clear();
             } catch (const std::exception& error) {
                 sundeck::log::Log()->warn("removed device license cleanup failed: {}", error.what());
+            } catch (...) {
+                sundeck::log::Log()->warn("removed device license cleanup failed with unknown exception");
             }
             if (active) LoadActiveDevice();
             else EmitDeviceList();
@@ -754,22 +827,38 @@ void SyncClientService::RemoveDevice(std::string serverId) {
             ReportException(error);
             Emit("device_action_done");
             return;
+        } catch (...) {
+            EmitError("PROTO_INTERNAL_ERROR", "移除设备时发生未知异常。");
+            Emit("device_action_done");
+            return;
         }
         Emit("device_action_done");
-        EnqueueJob([this, removed] {
+        if (!removed) return;
+        EnqueueJob([this, credentials = *removed] {
+            if (stopped_.load()) return;
             try {
                 SyncHttpClient client;
-                client.Unpair(removed);
-            } catch (const std::exception&) {
-                EmitError("NETWORK_UNAVAILABLE", "已从 Windows 移除设备。Mac 无法访问，可在 Mac 上撤销此 Windows 的配对。");
+                client.Unpair(credentials);
+            } catch (const std::exception& error) {
+                sundeck::log::Log()->warn("offline/remote unpair failed for server_id={}: {}",
+                                          credentials.server_id, error.what());
+                if (!stopped_.load()) {
+                    EmitError("NETWORK_UNAVAILABLE", "已从 Windows 移除设备。Mac 无法访问，可在 Mac 上撤销此 Windows 的配对。");
+                }
+            } catch (...) {
+                sundeck::log::Log()->warn("offline/remote unpair failed with unknown exception");
+                if (!stopped_.load()) {
+                    EmitError("NETWORK_UNAVAILABLE", "已从 Windows 移除设备。Mac 无法访问，可在 Mac 上撤销此 Windows 的配对。");
+                }
             }
-        });
+        }, /*countsAsActiveWork=*/false, /*enforceGeneration=*/false);
     });
 }
 
 void SyncClientService::BindLegacyLicense() {
+    if (stopped_.load()) return;
     asio::post(io_, [this] {
-        if (!legacyLicenseAvailable_ || savedDevices_.activeId.empty()) return;
+        if (stopped_.load() || !legacyLicenseAvailable_ || savedDevices_.activeId.empty()) return;
         try {
             const auto record = licenseStore_.Load();
             if (!record || record->source != "manual") return;
@@ -788,6 +877,8 @@ void SyncClientService::BindLegacyLicense() {
             EmitDeviceList();
         } catch (const std::exception& error) {
             ReportException(error);
+        } catch (...) {
+            EmitError("PROTO_INTERNAL_ERROR", "绑定旧版授权时发生未知异常。");
         }
     });
 }
@@ -866,6 +957,7 @@ void SyncClientService::LoadActiveLicense() {
 
 void SyncClientService::LoadActiveDevice() {
     ++deviceGeneration_;
+    hostTrialExpired_.store(false);
     {
         std::lock_guard lock(activeDownloadsMutex_);
         for (const auto& [id, flag] : activeDownloads_) {
@@ -909,8 +1001,13 @@ void SyncClientService::UpdateNetworkProfile(NetworkProfile profile) {
         } catch (const std::exception& error) {
             sundeck::log::Log()->warn("failed to persist network_profile: {}", error.what());
         }
-        if (session_) {
-            session_->UpdateNetworkProfile(profile);
+        std::shared_ptr<WebSocketSession> activeSession;
+        {
+            std::lock_guard lock(sessionMutex_);
+            activeSession = session_;
+        }
+        if (activeSession) {
+            activeSession->UpdateNetworkProfile(profile);
         }
         Emit("network_profile", {{"network_profile", ToJson(profile)}});
     }
@@ -941,46 +1038,61 @@ void SyncClientService::RevokeLocally() {
 
 void SyncClientService::CreateSession() {
     auto credentials = Credentials();
-    if (!credentials || stopped_ || session_) return;
+    if (!credentials || stopped_) return;
     const auto generation = deviceGeneration_.load();
     WebSocketSession::SessionCallbacks callbacks;
     callbacks.state = [this, generation](const std::string& state, const std::string& code) {
-        if (generation != deviceGeneration_) return;
+        if (stopped_ || generation != deviceGeneration_) return;
         Emit("sync_state", {{"state", state}, {"code", code}});
         if (state == "connected") {
             RefreshServerStatus();
         }
     };
     callbacks.message = [this, generation](const nlohmann::json& message) {
-        if (generation == deviceGeneration_) HandleWsMessage(message);
+        if (!stopped_ && generation == deviceGeneration_) HandleWsMessage(message);
     };
     callbacks.rtt = [this, generation](int rttMs) {
-        if (generation != deviceGeneration_) return;
+        if (stopped_ || generation != deviceGeneration_) return;
         Emit("sync_rtt", {{"rtt_ms", rttMs}});
     };
     callbacks.revoked = [this, generation] {
-        if (generation != deviceGeneration_) return;
+        if (stopped_ || generation != deviceGeneration_) return;
         RevokeLocally();
         EmitError("AUTH_TOKEN_REVOKED", "Mac revoked this device. Pair again to reconnect.");
     };
     callbacks.routeSelected = [this, generation](const std::string& host, const std::string& route) {
-        if (generation != deviceGeneration_) return;
+        if (stopped_ || generation != deviceGeneration_) return;
         UpdateActiveRoute(host, route);
     };
-    session_ = std::make_shared<WebSocketSession>(io_, *credentials, std::move(callbacks));
-    session_->Start();
+    std::shared_ptr<WebSocketSession> created;
+    {
+        std::lock_guard lock(sessionMutex_);
+        if (stopped_ || session_) return;
+        session_ = std::make_shared<WebSocketSession>(io_, *credentials, std::move(callbacks));
+        created = session_;
+    }
+    if (created) created->Start();
 }
 
 void SyncClientService::ResetSession() {
-    if (!session_) return;
-    auto previous = session_;
-    session_.reset();
-    previous->Stop();
+    std::shared_ptr<WebSocketSession> previous;
+    {
+        std::lock_guard lock(sessionMutex_);
+        previous = std::move(session_);
+    }
+    if (previous) previous->Stop();
 }
 
 void SyncClientService::SendJson(nlohmann::json message) {
+    if (stopped_.load()) return;
     asio::post(io_, [this, generation = EventGeneration(), message = std::move(message)]() mutable {
-        if (generation == deviceGeneration_ && session_) session_->Send(std::move(message));
+        if (stopped_.load() || generation != deviceGeneration_) return;
+        std::shared_ptr<WebSocketSession> activeSession;
+        {
+            std::lock_guard lock(sessionMutex_);
+            activeSession = session_;
+        }
+        if (activeSession) activeSession->Send(std::move(message));
     });
 }
 
@@ -1005,7 +1117,7 @@ void SyncClientService::SendLocalImage(std::vector<std::byte> png, std::string s
         if (!credentials || clipboardPaused_) return;
         if (!CurrentEntitlements().clipboard_image) {
             EmitError("LICENSE_PRO_REQUIRED",
-                      "严格授权门控下剪贴板图片同步需要 SunDeck Pro 授权。");
+                      "Mac 端试用已到期，剪贴板图片同步需要激活 SunDeck 永久授权。");
             return;
         }
         EnqueueJob([this, credentials = *credentials, png = std::move(png),
@@ -1020,6 +1132,8 @@ void SyncClientService::SendLocalImage(std::vector<std::byte> png, std::string s
                                    {"size_bytes", blob.size_bytes}, {"timestamp", Now()}});
             } catch (const std::exception& error) {
                 ReportException(error);
+            } catch (...) {
+                EmitError("PROTO_INTERNAL_ERROR", "上传剪贴板图片时发生未知异常。");
             }
         });
     });
@@ -1096,6 +1210,12 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     }
     if (type == "remote_state_sync") {
         const auto sync = RemoteStateSyncFromJson(message);
+        const bool expiredOnHost = !sync.state.capabilities.file_upload &&
+                                   sync.state.strict_gate_enforced &&
+                                   sync.state.license_tier != "pro";
+        if (hostTrialExpired_.exchange(expiredOnHost) != expiredOnHost) {
+            EmitLicenseState();
+        }
         nlohmann::json payload = {
             {"status", sync.status},
             {"reason", sync.reason},
@@ -1159,6 +1279,10 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
             ReportException(error);
             SendAck(sync.id, "rejected", ErrorDetail{"CLIPBOARD_WRITE_FAILED",
                     "Unable to download or write clipboard image.", true, std::nullopt});
+        } catch (...) {
+            EmitError("CLIPBOARD_WRITE_FAILED", "下载剪贴板图片时发生未知异常。");
+            SendAck(sync.id, "rejected", ErrorDetail{"CLIPBOARD_WRITE_FAILED",
+                    "Unable to download or write clipboard image.", true, std::nullopt});
         }
     });
 }
@@ -1172,7 +1296,7 @@ void SyncClientService::HandleFileOffer(const FileOffer& offer) {
     }
     if (!CurrentEntitlements().file_download) {
         const ErrorDetail err{"LICENSE_PRO_REQUIRED",
-                              "严格授权门控下接收来自 Mac 的文件需要 SunDeck Pro 授权。", false, std::nullopt};
+                              "Mac 端试用已到期，接收来自 Mac 的文件需要激活 SunDeck 永久授权。", false, std::nullopt};
         SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt, err);
         Emit("download_error", {{"id", offer.transfer_id}, {"name", offer.file_name},
                                 {"code", err.code}, {"message", err.message}});
@@ -1294,6 +1418,16 @@ void SyncClientService::HandleFileOffer(const FileOffer& offer) {
                     {"message", err.what()}
                 });
                 return;
+            } catch (...) {
+                SendFileTransferAck(offer.transfer_id, "failed", std::nullopt, std::nullopt, std::nullopt,
+                                    ErrorDetail{"FILE_IO_ERROR", "下载文件时发生未知异常。", false, std::nullopt});
+                Emit("download_error", {
+                    {"id", offer.transfer_id},
+                    {"name", offer.file_name},
+                    {"code", "FILE_IO_ERROR"},
+                    {"message", "下载文件时发生未知异常。"}
+                });
+                return;
             }
         }
     });
@@ -1314,7 +1448,7 @@ void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
         const bool uploadAllowed = CurrentEntitlements().file_upload;
         if (!uploadAllowed) {
             EmitError("LICENSE_PRO_REQUIRED",
-                      "严格授权门控下发送文件到 Mac 需要 SunDeck Pro 授权。");
+                      "Mac 端试用已到期，发送文件到 Mac 需要激活 SunDeck 永久授权。");
         }
         for (const auto& file : files) {
             const auto id = CredentialStore::NewUuid();
@@ -1322,7 +1456,7 @@ void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
             if (!uploadAllowed) {
                 Emit("upload_error", {{"id", id}, {"name", name},
                                       {"code", "LICENSE_PRO_REQUIRED"},
-                                      {"message", "严格授权门控下发送文件到 Mac 需要 SunDeck Pro 授权。"}});
+                                      {"message", "Mac 端试用已到期，发送文件到 Mac 需要激活 SunDeck 永久授权。"}});
                 continue;
             }
             std::error_code ec;
@@ -1355,21 +1489,31 @@ void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
                     Emit("upload_error", {{"id", id}, {"name", name}, {"code", error.code}, {"message", error.what()}});
                 } catch (const std::exception& error) {
                     Emit("upload_error", {{"id", id}, {"name", name}, {"message", error.what()}});
+                } catch (...) {
+                    Emit("upload_error", {{"id", id}, {"name", name}, {"message", "上传文件时发生未知异常。"}});
                 }
             });
         }
     });
 }
 
-void SyncClientService::EnqueueJob(std::function<void()> job) {
+void SyncClientService::EnqueueJob(std::function<void()> job, bool countsAsActiveWork, bool enforceGeneration) {
     {
         std::lock_guard lock(jobsMutex_);
         if (jobsStopped_) return;
-        jobs_.push_back([this, generation = deviceGeneration_.load(), job = std::move(job)] {
-            workerDeviceGeneration = generation;
-            if (generation == deviceGeneration_) job();
+        const auto generation = deviceGeneration_.load();
+        jobs_.push_back(QueuedJob{
+            [this, generation, enforceGeneration, job = std::move(job)] {
+                if (enforceGeneration) {
+                    workerDeviceGeneration = generation;
+                    if (generation == deviceGeneration_ && job) job();
+                } else if (job) {
+                    job();
+                }
+            },
+            countsAsActiveWork
         });
-        ++activeWork_;
+        if (countsAsActiveWork) ++activeWork_;
     }
     jobsReady_.notify_one();
 }
@@ -1380,7 +1524,7 @@ void SyncClientService::EnqueueDownloadJob(std::function<void()> job) {
         if (downloadJobsStopped_) return;
         downloadJobs_.push_back([this, generation = deviceGeneration_.load(), job = std::move(job)] {
             workerDeviceGeneration = generation;
-            if (generation == deviceGeneration_) job();
+            if (generation == deviceGeneration_ && job) job();
         });
         ++activeWork_;
     }
@@ -1388,22 +1532,38 @@ void SyncClientService::EnqueueDownloadJob(std::function<void()> job) {
 }
 
 void SyncClientService::DownloadLoop() {
-    while (true) {
-        std::function<void()> job;
-        {
-            std::unique_lock lock(downloadJobsMutex_);
-            downloadJobsReady_.wait(lock, [this] { return downloadJobsStopped_ || !downloadJobs_.empty(); });
-            if (downloadJobsStopped_ && downloadJobs_.empty()) return;
-            job = std::move(downloadJobs_.front());
-            downloadJobs_.pop_front();
+    try {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(downloadJobsMutex_);
+                downloadJobsReady_.wait(lock, [this] { return downloadJobsStopped_ || !downloadJobs_.empty(); });
+                if (downloadJobsStopped_) return;
+                job = std::move(downloadJobs_.front());
+                downloadJobs_.pop_front();
+            }
+            struct LoopGuard {
+                std::atomic<unsigned>& work;
+                ~LoopGuard() {
+                    workerDeviceGeneration.reset();
+                    --work;
+                }
+            } guard{activeWork_};
+
+            try {
+                if (job) job();
+            } catch (const std::exception& error) {
+                sundeck::log::Log()->error("DownloadLoop job exception: {}", error.what());
+                try { ReportException(error); } catch (...) {}
+            } catch (...) {
+                sundeck::log::Log()->error("DownloadLoop job unknown exception");
+                try { EmitError("PROTO_INTERNAL_ERROR", "后台下载任务发生未知异常。"); } catch (...) {}
+            }
         }
-        try {
-            job();
-        } catch (const std::exception& error) {
-            ReportException(error);
-        }
-        workerDeviceGeneration.reset();
-        --activeWork_;
+    } catch (const std::exception& fatal) {
+        sundeck::log::Log()->error("DownloadLoop top-level exception: {}", fatal.what());
+    } catch (...) {
+        sundeck::log::Log()->error("DownloadLoop top-level unknown exception");
     }
 }
 
@@ -1413,27 +1573,44 @@ license::LicenseEntitlements SyncClientService::CurrentEntitlements() {
         std::lock_guard lock(licenseMutex_);
         current = licenseResult_;
     }
-    return license::LicenseEntitlements::Compute(
-        current, strictLicenseEnforced_.load());
+    const bool gateEnforced = strictLicenseEnforced_.load() || hostTrialExpired_.load();
+    return license::LicenseEntitlements::Compute(current, gateEnforced);
 }
 
 void SyncClientService::UploadLoop() {
-    while (true) {
-        std::function<void()> job;
-        {
-            std::unique_lock lock(jobsMutex_);
-            jobsReady_.wait(lock, [this] { return jobsStopped_ || !jobs_.empty(); });
-            if (jobsStopped_ && jobs_.empty()) return;
-            job = std::move(jobs_.front());
-            jobs_.pop_front();
+    try {
+        while (true) {
+            QueuedJob job;
+            {
+                std::unique_lock lock(jobsMutex_);
+                jobsReady_.wait(lock, [this] { return jobsStopped_ || !jobs_.empty(); });
+                if (jobsStopped_) return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            struct LoopGuard {
+                std::atomic<unsigned>& work;
+                bool counted;
+                ~LoopGuard() {
+                    workerDeviceGeneration.reset();
+                    if (counted) --work;
+                }
+            } guard{activeWork_, job.counted};
+
+            try {
+                if (job.fn) job.fn();
+            } catch (const std::exception& error) {
+                sundeck::log::Log()->error("UploadLoop job exception: {}", error.what());
+                try { ReportException(error); } catch (...) {}
+            } catch (...) {
+                sundeck::log::Log()->error("UploadLoop job unknown exception");
+                try { EmitError("PROTO_INTERNAL_ERROR", "后台任务发生未知异常。"); } catch (...) {}
+            }
         }
-        try {
-            job();
-        } catch (const std::exception& error) {
-            ReportException(error);
-        }
-        workerDeviceGeneration.reset();
-        --activeWork_;
+    } catch (const std::exception& fatal) {
+        sundeck::log::Log()->error("UploadLoop top-level exception: {}", fatal.what());
+    } catch (...) {
+        sundeck::log::Log()->error("UploadLoop top-level unknown exception");
     }
 }
 
@@ -1449,7 +1626,9 @@ void SyncClientService::ImportManualLicense(std::string rawKey) {
 }
 
 void SyncClientService::ClearLocalLicense() {
+    if (stopped_.load()) return;
     asio::post(io_, [this] {
+        if (stopped_.load()) return;
         try {
             ActiveLicenseStore().Clear();
             if (savedDevices_.activeId.empty()) {
@@ -1459,6 +1638,9 @@ void SyncClientService::ClearLocalLicense() {
         } catch (const std::exception&) {
             Emit("license_feedback", {{"ok", false}, {"message", "无法清除本地离线授权。"}});
             return;
+        } catch (...) {
+            Emit("license_feedback", {{"ok", false}, {"message", "无法清除本地离线授权。"}});
+            return;
         }
         {
             std::lock_guard lock(licenseMutex_);
@@ -1466,28 +1648,39 @@ void SyncClientService::ClearLocalLicense() {
             licenseSource_ = "none";
         }
         EmitLicenseState();
-        Emit("license_feedback", {{"ok", true}, {"message", "已清除本地离线授权缓存，恢复 Free 状态。"}});
+        Emit("license_feedback", {{"ok", true}, {"message", "已清除本地离线授权缓存，恢复未激活状态。"}});
     });
 }
 
 void SyncClientService::RefreshServerStatus() {
+    if (stopped_.load()) return;
     asio::post(io_, [this, generation = EventGeneration()]() mutable {
-        if (generation != deviceGeneration_) return;
+        if (stopped_.load() || generation != deviceGeneration_) return;
         auto credentials = Credentials();
         if (!credentials) return;
         EnqueueJob([this, credentials = *credentials, generation] {
+            if (stopped_.load() || generation != deviceGeneration_) return;
             try {
                 SyncHttpClient client;
                 const auto status = client.Status(credentials);
+                if (stopped_.load()) return;
                 asio::post(io_, [this, generation, status] {
-                    if (generation != deviceGeneration_) return;
+                    if (stopped_.load() || generation != deviceGeneration_) return;
                     if (status.license_key && !status.license_key->empty()) {
                         ApplyLicenseKey(*status.license_key, "mac_sync", true, false);
+                    } else {
+                        const bool expiredOnHost = !status.capabilities.file_upload &&
+                                                   status.license_tier != "pro";
+                        if (hostTrialExpired_.exchange(expiredOnHost) != expiredOnHost) {
+                            EmitLicenseState();
+                        }
                     }
                     if (status.network_profile) UpdateNetworkProfile(*status.network_profile);
                 });
             } catch (const std::exception& error) {
                 sundeck::log::Log()->warn("status license sync failed: {}", error.what());
+            } catch (...) {
+                sundeck::log::Log()->warn("status license sync failed with unknown exception");
             }
         });
     });
@@ -1516,6 +1709,9 @@ void SyncClientService::ApplyLicenseKey(
             licenseResult_ = result;
             licenseSource_ = source;
         }
+        if (result.IsValidPro()) {
+            hostTrialExpired_.store(false);
+        }
         sundeck::log::Log()->info("offline license verified tier={} source={}",
                                   result.EffectiveTier(), source);
         EmitLicenseState();
@@ -1523,8 +1719,8 @@ void SyncClientService::ApplyLicenseKey(
             Emit("license_feedback", {
                 {"ok", true},
                 {"message", result.IsValidPro()
-                    ? "Ed25519 验签通过，Pro 离线授权已 DPAPI 加密保存（无网重启仍生效）。"
-                    : "Ed25519 验签通过（Free 授权）。"}
+                    ? "Ed25519 验签通过，永久离线授权已 DPAPI 加密保存（无网重启仍生效）。"
+                    : "Ed25519 验签通过。"}
             });
         }
         return;
@@ -1556,8 +1752,8 @@ void SyncClientService::EmitLicenseState() {
         source = licenseSource_;
     }
 
-    const auto entitlements = license::LicenseEntitlements::Compute(
-        current, strictLicenseEnforced_.load());
+    const bool gateEnforced = strictLicenseEnforced_.load() || hostTrialExpired_.load();
+    const auto entitlements = license::LicenseEntitlements::Compute(current, gateEnforced);
 
     nlohmann::json payload = {
         {"status", LicenseStatusString(current.status)},

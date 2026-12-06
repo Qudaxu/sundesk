@@ -83,7 +83,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
       >
         <div className="flex items-center gap-1.5 text-[12px]">
           <UploadCloud size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
-          <span>{uploadBlocked ? '文件互传需要 SunDeck Pro' : '拖文件到此处发往 Mac，或'}</span>
+          <span>{uploadBlocked ? '试用已到期，请激活 SunDeck 永久授权' : '拖文件到此处发往 Mac，或'}</span>
           {!uploadBlocked && (
           <button
             type="button"

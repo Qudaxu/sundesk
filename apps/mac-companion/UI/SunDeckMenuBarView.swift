@@ -19,6 +19,9 @@ struct SunDeckMenuBarView: View {
     }
 
     private var statusHeaderText: String {
+        if model.licenseState.trialState.isExpired {
+            return "\(hostDisplayName) · 试用已到期"
+        }
         if model.syncState.portConflictError != nil {
             return "\(hostDisplayName) · 端口冲突"
         }
@@ -68,10 +71,25 @@ struct SunDeckMenuBarView: View {
             }
         }
 
+        if case .reminder(let daysRemaining, _) = model.licenseState.trialState {
+            Button("试用剩余 \(daysRemaining) 天 · 激活永久授权…") {
+                delegate.openSettingsWindow(tab: .license)
+            }
+        } else if model.licenseState.trialState.isExpired {
+            Button("7 天试用已到期 · 激活永久授权…") {
+                delegate.openSettingsWindow(tab: .license)
+            }
+            if model.diagnostics.configAudit.backupExists {
+                Button("一键还原 Sunshine 原配置") {
+                    try? delegate.restoreSunshineBackup()
+                }
+            }
+        }
+
         Divider()
 
         // 1 级：发送文件到 Windows
-        Button(fileSendLocked ? "发送文件到 Windows… (Pro)" : "发送文件到 Windows…") {
+        Button(fileSendLocked ? "发送文件到 Windows…（需激活）" : "发送文件到 Windows…") {
             if fileSendLocked {
                 delegate.openSettingsWindow(tab: .license)
             } else {
@@ -178,7 +196,7 @@ struct SunDeckMenuBarView: View {
     private func keymapModeButton(_ title: String, mode: MacKeymapMode) -> some View {
         let isSelected = model.inputState.activeMode == mode
         let isLocked = (mode == .uuOffice && !model.licenseState.entitlements.uuOfficeKeymap)
-        Button((isSelected ? "✓ " : "") + title + (isLocked ? " (Pro)" : "")) {
+        Button((isSelected ? "✓ " : "") + title + (isLocked ? "（需激活）" : "")) {
             if isLocked {
                 delegate.openSettingsWindow(tab: .license)
             } else {

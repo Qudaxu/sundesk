@@ -47,7 +47,6 @@ import {
   setDockEnabled,
   setHotkey,
   setNativeTheme,
-  setStrictLicense,
   setQualityPreset,
   type HotkeyState,
   type SundeckState,
@@ -300,9 +299,11 @@ export default function App() {
 
   const licenseShortLabel = isPro
     ? state.license.perpetual
-      ? 'Pro 永久授权'
-      : 'Pro 授权'
-    : '免费基础版';
+      ? '永久授权'
+      : '已激活授权'
+    : uploadBlockedByStrictGate
+      ? '试用已到期 · 需激活'
+      : '7 天全功能试用';
 
   if (view !== 'home') {
     return (
@@ -602,7 +603,11 @@ export default function App() {
                     <div className="text-[13px] font-medium">{licenseShortLabel}</div>
                     <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
                       {state.license.message ||
-                        (isPro ? '已激活全功能离线授权' : '连接 Mac 后自动同步，或粘贴离线激活码')}
+                        (isPro
+                          ? '已激活全功能离线永久授权'
+                          : uploadBlockedByStrictGate
+                            ? 'Mac 端 7 天试用已到期，粘贴永久激活码可立即恢复全部功能'
+                            : '试用期全功能开放；在 Mac 激活永久码后自动同步，也可直接粘贴')}
                     </div>
                   </div>
                 </div>
@@ -616,21 +621,6 @@ export default function App() {
                     同步状态
                   </button>
                 )}
-              </div>
-
-              <div className="flex items-center justify-between gap-3 border-y border-[var(--sd-border-subtle)] py-2.5">
-                <div>
-                  <div className="text-[13px] font-medium">严格授权门控</div>
-                  <div className="mt-0.5 text-[11px] text-[var(--sd-text-secondary)]">
-                    {state.strict_license_forced
-                      ? '已强制启用，无法在此处关闭。'
-                      : state.license.strict_gate_enforced
-                        ? '严格模式。Free 会拦截文件互传和剪贴板图片。'
-                        : '预览模式。Free 仍可传输文件和剪贴板图片。'}
-                  </div>
-                </div>
-                <Switch checked={state.license.strict_gate_enforced} label="严格授权门控"
-                  onChange={setStrictLicense} disabled={state.strict_license_forced} />
               </div>
 
               <div className="flex gap-2">
@@ -1264,9 +1254,15 @@ export default function App() {
           type="button"
           onClick={() => setView('license')}
           className="text-[12px] transition-colors hover:underline"
-          style={{ color: isPro ? 'var(--sd-success)' : 'var(--sd-text-tertiary)' }}
+          style={{
+            color: isPro
+              ? 'var(--sd-success)'
+              : uploadBlockedByStrictGate
+                ? 'var(--sd-warning)'
+                : 'var(--sd-text-tertiary)',
+          }}
         >
-          {licenseShortLabel}{!isPro && (state.license.strict_gate_enforced ? ' · 严格模式' : ' · 预览模式')}
+          {licenseShortLabel}
         </button>
       </footer>
     </main>

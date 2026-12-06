@@ -117,6 +117,40 @@ LicenseEntitlements LicenseEntitlements::Compute(
     return result;
 }
 
+TrialStatus EvaluateTrialState(
+    std::int64_t firstLaunchEpoch,
+    std::int64_t nowEpoch,
+    const LicenseVerificationResult& verification) noexcept {
+    if (verification.IsValidPro()) {
+        return {TrialAccessState::Licensed, 0, firstLaunchEpoch};
+    }
+
+    constexpr std::int64_t kSecondsPerDay = 86400;
+    constexpr int kTrialDays = 7;
+    constexpr int kReminderStartDay = 5;
+
+    const std::int64_t elapsed = nowEpoch > firstLaunchEpoch ? (nowEpoch - firstLaunchEpoch) : 0;
+    if (elapsed >= static_cast<std::int64_t>(kTrialDays) * kSecondsPerDay) {
+        return {TrialAccessState::TrialExpired, 0, firstLaunchEpoch};
+    }
+
+    const int elapsedDays = static_cast<int>(elapsed / kSecondsPerDay);
+    const int remaining = (kTrialDays - elapsedDays) > 1 ? (kTrialDays - elapsedDays) : 1;
+    const auto state = elapsedDays < (kReminderStartDay - 1)
+        ? TrialAccessState::TrialActive
+        : TrialAccessState::TrialReminder;
+    return {state, remaining, firstLaunchEpoch};
+}
+
+LicenseEntitlements LicenseEntitlements::ComputeForTrial(
+    const LicenseVerificationResult& verification,
+    const TrialStatus& trial) {
+    if (verification.IsValidPro() || trial.state == TrialAccessState::Licensed) {
+        return Compute(verification, false);
+    }
+    return Compute(verification, trial.IsExpired());
+}
+
 LicenseVerifier::LicenseVerifier(std::array<unsigned char, 32> publicKey, Clock clock)
     : publicKey_(publicKey), clock_(std::move(clock)) {
     EnsureSodiumInitialized();

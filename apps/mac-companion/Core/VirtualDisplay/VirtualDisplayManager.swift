@@ -295,6 +295,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private let driver: VirtualDisplayDriver
     private let watchdog: SunshineWatchdog
     public let powerManager: PowerAssertionManager
+    private let virtualDisplayCreationAllowed: @Sendable () -> Bool
     private let dynamicHiDPIAllowed: @Sendable () -> Bool
     private let logger: StructuredLogger
     private let startTime: Date
@@ -315,6 +316,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         driver: VirtualDisplayDriver? = nil,
         watchdog: SunshineWatchdog? = nil,
         powerManager: PowerAssertionManager? = nil,
+        virtualDisplayCreationAllowed: @escaping @Sendable () -> Bool = { true },
         dynamicHiDPIAllowed: @escaping @Sendable () -> Bool = { true },
         logger: StructuredLogger? = nil,
         startTime: Date = Date(),
@@ -331,6 +333,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         )
         self.watchdog = watchdog ?? SunshineWatchdog(logger: resolvedLogger, environment: environment)
         self.powerManager = powerManager ?? PowerAssertionManager(logger: resolvedLogger)
+        self.virtualDisplayCreationAllowed = virtualDisplayCreationAllowed
         self.dynamicHiDPIAllowed = dynamicHiDPIAllowed
         self.startTime = startTime
         if let persistentStandby {
@@ -348,6 +351,13 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     public func ensureStandbyDisplay() {
         queue.sync {
+            guard virtualDisplayCreationAllowed() else {
+                logger.info(
+                    "virtual_display.trial_expired_paused",
+                    "Skipped standby virtual display creation because trial has expired."
+                )
+                return
+            }
             guard persistentStandby, activeDisplay == nil else {
                 return
             }
@@ -415,6 +425,17 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     public func sessionStart(_ request: SessionStartRequest, enableWatchdog: Bool = true) -> IPCResponse {
         queue.sync {
+            guard virtualDisplayCreationAllowed() else {
+                logger.warn(
+                    "virtual_display.session_start_blocked_trial_expired",
+                    "Blocked virtual display creation because 7-day trial has expired."
+                )
+                return .error(IPCErrorResponse(
+                    code: .licenseProRequired,
+                    message: "7 天试用已结束，已暂停创建虚拟屏。导入永久授权码可立即恢复，或随时还原 Sunshine 原配置。",
+                    retryable: false
+                ))
+            }
             let effectiveMode: ScaleMode
             let effectiveClientSize: (width: Int, height: Int, fps: Int)
             let plan: VirtualDisplayPlan
