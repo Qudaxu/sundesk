@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertCircle, CheckCircle2, Copy, ExternalLink, Globe, Laptop,
+  CheckCircle2, Copy, ExternalLink, Globe, Laptop,
   LoaderCircle, Monitor, RefreshCw, ShieldCheck, Wifi,
 } from 'lucide-react';
 import type { DiscoveredLanMac, SundeckState } from '../bridge';
@@ -31,7 +31,6 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
   const [selectedMac, setSelectedMac] = useState<DiscoveredLanMac | null>(null);
   const [manualHost, setManualHost] = useState('');
   const [pin, setPin] = useState('');
-  const [showRemoteBranch, setShowRemoteBranch] = useState(false);
   const [showUriInput, setShowUriInput] = useState(false);
   const [pairUri, setPairUri] = useState('');
   const [uriNeedsTailscaleHint, setUriNeedsTailscaleHint] = useState(false);
@@ -56,8 +55,8 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
   }, [step, step1Ready, setup.moonlight_install_status]);
 
   useEffect(() => {
+    if (step !== 1) scanMacs();
     if (step === 2) {
-      scanMacs();
       const timer = window.setInterval(() => scanMacs(), 2500);
       return () => window.clearInterval(timer);
     }
@@ -82,7 +81,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
   };
 
   const handlePairSelected = (host: string, port: number) => {
-    if (pin.length !== 6) return;
+    if (!host || pin.length !== 6 || pairingBusy) return;
     pairManual(host, port, pin);
     setPin('');
   };
@@ -100,6 +99,15 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
     setUriNeedsTailscaleHint(false);
     pairWithUri(trimmed);
     setPairUri('');
+  };
+
+  const tailscaleMac = setup.tailscale_matched_name || 'Mac';
+  const tailscaleMessages = {
+    not_installed: '安装官方 Tailscale 并登录与 Mac 相同的账号，即可扫描跨网设备。',
+    needs_login: '请打开 Tailscale 并登录账号。',
+    found_online: `${tailscaleMac} 上的 SunDeck 可通过 Tailscale 连接。`,
+    mac_offline: `${tailscaleMac} 已安装 Tailscale，但尚未运行 SunDeck 或暂时无法连接。请在 Mac 上打开 SunDeck。`,
+    no_mac: '当前 Tailscale 账号下无 Mac。请确认 Mac 和 Windows 登录同一个 Tailscale 网络。',
   };
 
   return (
@@ -123,7 +131,10 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
 
       {state.last_error && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-          {state.last_error}
+            {state.last_error}
+            {step === 2 && !state.paired && state.last_error_code === 'NETWORK_UNAVAILABLE' && (
+              <p className="mt-1">如果启用了 TUN，可将这台 Mac 的地址设为直连后重试。</p>
+            )}
         </div>
       )}
 
@@ -258,7 +269,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
           {!state.paired && (setup.discovered_lan_macs.length > 0 || setup.tailscale_three_state === 'found_online') && (
             <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
               <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
-                <Wifi size={14} />已发现可用 Mac
+                <Wifi size={14} />已发现 Mac
               </div>
 
               <div className="space-y-1.5">
@@ -278,7 +289,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                       <span className="flex items-center gap-2 font-medium">
                         <Laptop size={14} />{mac.server_name}
                       </span>
-                      <span className="text-[11px] text-emerald-300">就在家里 · 同一 Wi-Fi</span>
+                      <span className="text-[11px] text-emerald-300">局域网发现</span>
                     </button>
                   );
                 })}
@@ -319,10 +330,9 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                 />
                 <button
                   type="button"
-                  disabled={pin.length !== 6 || pairingBusy || (!selectedMac && !manualHost)}
+                  disabled={pin.length !== 6 || pairingBusy || !selectedMac}
                   onClick={() => {
-                    const target = selectedMac ?? { host: manualHost, port: 48100 };
-                    handlePairSelected(target.host, target.port);
+                    if (selectedMac) handlePairSelected(selectedMac.host, selectedMac.port);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
                 >
@@ -349,57 +359,18 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                 </button>
               </div>
 
-              <div className="space-y-2 border-t border-slate-800 pt-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowRemoteBranch((v) => !v);
-                    scanMacs();
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg bg-slate-800/80 px-3 py-2 text-left text-slate-200 hover:bg-slate-700/70"
-                >
-                  <span>我不在同一 Wi-Fi（在公司 / 外出远程连）</span>
-                  <span className="text-[11px] text-blue-300">开启跨网通道</span>
-                </button>
+            </div>
+          )}
 
-                {showRemoteBranch && (
-                  <div className="space-y-2.5 rounded-lg border border-slate-700 bg-slate-900/70 p-3">
-                    {setup.tailscale_three_state === 'not_installed' || setup.tailscale_three_state === 'needs_login' ? (
-                      <>
-                        <p className="text-slate-300">
-                          {setup.tailscale_three_state === 'not_installed'
-                            ? '安装并登录官方 Tailscale（与 Mac 使用同一账号），即可自动发现外出时的 Mac。'
-                            : '请先在弹出的 Tailscale 窗口完成账号登录，登录后将自动探测你的 Mac。'}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={startTailscaleInstall}
-                          className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
-                        >
-                          {setup.tailscale_three_state === 'not_installed' ? '一键安装并登录 Tailscale' : '打开 Tailscale 登录'}
-                        </button>
-                      </>
-                    ) : setup.tailscale_three_state === 'mac_offline' ? (
-                      <div className="flex items-start gap-2 text-amber-200">
-                        <AlertCircle size={14} className="mt-0.5 shrink-0" />
-                        <span>已连上你的 Mac（{setup.tailscale_matched_name || 'Mac'}），但 Mac 尚未运行 SunDeck，请在 Mac 打开后自动继续。</span>
-                      </div>
-                    ) : (
-                      <div className="flex items-start gap-2 text-amber-200">
-                        <AlertCircle size={14} className="mt-0.5 shrink-0" />
-                        <span>当前账号下还没有加入网络的 Mac，请先在 Mac 安装 SunDeck 并选择“外出远程连”。</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-
+          {!state.paired && (
+              <div className="space-y-2 rounded-xl bg-slate-900/55 p-4 text-xs">
                 <button
                   type="button"
                   onClick={() => setShowUriInput((v) => !v)}
                   className="flex w-full items-center justify-between rounded-lg bg-slate-800/80 px-3 py-2 text-left text-slate-200 hover:bg-slate-700/70"
                 >
-                  <span>同一 Wi-Fi 但没扫到？粘贴一键配对口令</span>
-                  <span className="text-[11px] text-slate-400">展开</span>
+                  <span>用 Mac 地址或一键配对口令连接</span>
+                  <span className="text-[11px] text-slate-400">{showUriInput ? '收起' : '展开'}</span>
                 </button>
 
                 {showUriInput && (
@@ -423,7 +394,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                         </button>
                       </div>
                     )}
-                    <div className="flex items-center gap-2">
+                    <div>
                       <button
                         type="button"
                         disabled={!pairUri.trim() || pairingBusy}
@@ -432,17 +403,36 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                       >
                         配对这台 Mac
                       </button>
+                    </div>
+                    <form className="space-y-2 border-t border-slate-700 pt-2"
+                      onSubmit={(e) => { e.preventDefault(); handlePairSelected(manualHost.trim(), 0); }}>
                       <input
                         value={manualHost}
                         onChange={(e) => setManualHost(e.target.value)}
-                        placeholder="或手动输入 Mac 地址"
-                        className="flex-1 rounded-lg border border-slate-600 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-200"
+                        placeholder="Mac IP 地址或主机名"
+                        aria-label="Mac 地址"
+                        className="w-full rounded-lg border border-slate-600 bg-slate-950/70 px-2.5 py-1.5 text-slate-200"
                       />
-                    </div>
+                      <div className="flex gap-2">
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={pin}
+                          onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
+                          placeholder="6 位配对码"
+                          aria-label="手动连接配对码"
+                          className="min-w-0 flex-1 rounded-lg border border-slate-600 bg-slate-950/70 px-2.5 py-1.5 text-slate-200"
+                        />
+                        <button type="submit" disabled={!manualHost.trim() || pin.length !== 6 || pairingBusy}
+                          className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white disabled:opacity-50">
+                          按地址配对
+                        </button>
+                      </div>
+                    </form>
                   </div>
                 )}
               </div>
-            </div>
           )}
 
           <div className="flex items-center justify-between pt-2">
@@ -512,6 +502,39 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               <Monitor size={14} />立即连接我的 Mac
             </button>
           </div>
+        </section>
+      )}
+
+      {step !== 1 && (
+        <section className="space-y-2.5 rounded-2xl border border-slate-700/60 bg-slate-800/50 px-5 py-4 text-xs">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <Globe size={15} />Tailscale 跨网扫描
+            </h2>
+            <button
+              type="button"
+              onClick={scanMacs}
+              disabled={setup.tailscale_scan_in_progress}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-700 px-3 py-1.5 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+            >
+              <RefreshCw size={13} className={setup.tailscale_scan_in_progress ? 'animate-spin' : undefined} />
+              重新扫描
+            </button>
+          </div>
+          <p className="text-slate-300" role="status">
+            {setup.tailscale_three_state === null
+              ? '正在扫描 Tailscale 网络…'
+              : tailscaleMessages[setup.tailscale_three_state]}
+          </p>
+          {(setup.tailscale_three_state === 'not_installed' || setup.tailscale_three_state === 'needs_login') && (
+            <button
+              type="button"
+              onClick={startTailscaleInstall}
+              className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
+            >
+              {setup.tailscale_three_state === 'not_installed' ? '安装 Tailscale' : '打开 Tailscale'}
+            </button>
+          )}
         </section>
       )}
     </div>

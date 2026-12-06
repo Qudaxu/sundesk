@@ -26,6 +26,7 @@ public:
     void Stop();
     [[nodiscard]] std::vector<DiscoveredMacHost> Snapshot() const;
 
+    [[nodiscard]] static bool HasDirectIPv4Route(const std::string& host);
     [[nodiscard]] static bool ProbeHostPort(const std::string& host,
                                             std::uint16_t port,
                                             int timeoutMs = 800);

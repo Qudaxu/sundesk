@@ -2,17 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <regex>
 
-#include <boost/asio/connect.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/version.hpp>
 
 #include "sync/CredentialStore.hpp"
+#include "sync/ConnectionRoutes.hpp"
 #include "sync/MultipartBuilder.hpp"
 #include "sync/Sha256.hpp"
 
@@ -24,6 +27,47 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 using tcp = asio::ip::tcp;
 using sslStream = asio::ssl::stream<tcp::socket>;
+
+std::unique_ptr<sslStream> ConnectTls(asio::io_context& io, TlsContext& tls,
+                                      const std::string& host,
+                                      const tcp::resolver::results_type& endpoints) {
+    boost::system::error_code error = asio::error::host_unreachable;
+    bool tcpConnected = false;
+    for (const auto& route : ConnectionRoutes(endpoints)) {
+        auto stream = std::make_unique<sslStream>(io, tls.nativeContext());
+        tls.Configure(*stream, host);
+        OpenRouteSocket(stream->next_layer(), route, error);
+        if (error) continue;
+        asio::steady_timer deadline(io, std::chrono::seconds(3));
+        deadline.async_wait([&](const boost::system::error_code& timerError) {
+            if (timerError) return;
+            boost::system::error_code ignored;
+            stream->next_layer().close(ignored);
+        });
+        stream->next_layer().async_connect(route.endpoint, [&](const boost::system::error_code& connectError) {
+            if (connectError) {
+                error = connectError;
+                deadline.cancel();
+                return;
+            }
+            tcpConnected = true;
+            stream->async_handshake(asio::ssl::stream_base::client,
+                [&](const boost::system::error_code& handshakeError) {
+                    error = handshakeError;
+                    deadline.cancel();
+                });
+        });
+        io.restart();
+        io.run();
+        if (!error) return stream;
+        if (tls.fingerprintMismatch() || tls.peerFingerprint()) break;
+    }
+    if (tls.fingerprintMismatch()) throw boost::system::system_error(error, "handshake");
+    throw SyncError("NETWORK_UNAVAILABLE",
+                    tcpConnected ? "已建立 TCP 连接，但无法完成与 Mac 的安全握手。"
+                                 : "无法连接 Mac。请检查路由器是否允许两个网段互通。",
+                    0, true);
+}
 
 constexpr std::uint64_t kMaxImageBytes = 10485760;
 constexpr std::uint64_t kMaxFileBytes = 4294967296ULL;
@@ -75,10 +119,8 @@ HttpResponse SyncHttpClient::Perform(
         io_.restart();
         tcp::resolver resolver(io_);
         const auto endpoints = resolver.resolve(target.host, target.PortString());
-        sslStream stream(io_, tls.nativeContext());
-        tls.Configure(stream, target.host);
-        asio::connect(stream.next_layer(), endpoints);
-        stream.handshake(asio::ssl::stream_base::client);
+        auto connection = ConnectTls(io_, tls, target.host, endpoints);
+        auto& stream = *connection;
 
         http::request<http::string_body> request;
         request.version(11);
@@ -231,10 +273,8 @@ FileUploadResponse SyncHttpClient::UploadFile(const SyncCredentials& credentials
         io_.restart();
         tcp::resolver resolver(io_);
         const auto endpoints = resolver.resolve(credentials.host, credentials.Target().PortString());
-        sslStream stream(io_, tls.nativeContext());
-        tls.Configure(stream, credentials.host);
-        asio::connect(stream.next_layer(), endpoints);
-        stream.handshake(asio::ssl::stream_base::client);
+        auto connection = ConnectTls(io_, tls, credentials.host, endpoints);
+        auto& stream = *connection;
 
         http::request<http::buffer_body> request;
         request.version(11);
@@ -321,10 +361,8 @@ FileDownloadCommitResult SyncHttpClient::DownloadFile(
         io_.restart();
         tcp::resolver resolver(io_);
         const auto endpoints = resolver.resolve(credentials.host, credentials.Target().PortString());
-        sslStream stream(io_, tls.nativeContext());
-        tls.Configure(stream, credentials.host);
-        asio::connect(stream.next_layer(), endpoints);
-        stream.handshake(asio::ssl::stream_base::client);
+        auto connection = ConnectTls(io_, tls, credentials.host, endpoints);
+        auto& stream = *connection;
 
         http::request<http::empty_body> request{http::verb::get, offer.download_url, 11};
         request.set(http::field::host, credentials.Target().HostHeader());

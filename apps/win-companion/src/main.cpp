@@ -43,7 +43,8 @@ constexpr wchar_t kHiddenWindowClass[] = L"SunDeckMainWindow";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\SunDeckWinCompanion.SingleInstance";
 constexpr UINT kFocusTimer = 1;
 constexpr UINT kDiscoveryTimer = 2;
-constexpr unsigned short kSunshineStreamPort = 47984;
+constexpr int kLanSunshineProbeMs = 800;
+constexpr int kRemoteSunshineProbeMs = 3000;
 
 struct HotkeySettings {
     bool enabled = false;
@@ -101,6 +102,7 @@ struct AppContext {
     bool onboardingProbeInFlight = false;
     std::thread onboardingProbeWorker;
     bool macScanInFlight = false;
+    std::thread macScanWorker;
     std::string qualityPreset = "office";
     std::string refreshPolicy = "auto_high";
     bool vsyncOverride = false;
@@ -116,7 +118,7 @@ struct AppContext {
     std::string moonlightInstallStatus = "idle";
     std::string moonlightInstallMessage;
     std::string tailscaleInstallStatus = "idle";
-    std::string tailscaleThreeState = "not_installed";
+    std::optional<std::string> tailscaleThreeState;
     std::string tailscaleMatchedHost;
     std::string tailscaleMatchedName;
     std::string tailscaleInstallMessage;
@@ -276,7 +278,9 @@ nlohmann::json AppContext::BuildStateJson() const {
                 {"moonlight_install_status", moonlightInstallStatus},
                 {"moonlight_install_message", moonlightInstallMessage},
                 {"tailscale_install_status", tailscaleInstallStatus},
-                {"tailscale_three_state", tailscaleThreeState},
+                {"tailscale_three_state", tailscaleThreeState
+                    ? nlohmann::json(*tailscaleThreeState) : nlohmann::json(nullptr)},
+                {"tailscale_scan_in_progress", macScanInFlight},
                 {"tailscale_matched_host", tailscaleMatchedHost},
                 {"tailscale_matched_name", tailscaleMatchedName},
                 {"tailscale_install_message", tailscaleInstallMessage},
@@ -561,9 +565,9 @@ void ProbeOnboardingSunshine(AppContext& ctx) {
     }
     ctx.onboardingProbeInFlight = true;
     if (ctx.onboardingProbeWorker.joinable()) ctx.onboardingProbeWorker.join();
-    ctx.onboardingProbeWorker = std::thread([&ctx, host = ctx.host, clientId = ctx.clientId] {
-        const bool reachable = sundeck::setup::LanDiscovery::ProbeHostPort(
-            host, kSunshineStreamPort, 700);
+    const int timeout = ctx.connectionRoute == "lan" ? kLanSunshineProbeMs : kRemoteSunshineProbeMs;
+    ctx.onboardingProbeWorker = std::thread([&ctx, host = ctx.host, clientId = ctx.clientId, timeout] {
+        const bool reachable = sundeck::setup::MoonlightConfigurator::ProbeSunshine(host, timeout);
         PostMainTask(ctx, [&ctx, host, clientId, reachable] {
             ctx.onboardingProbeInFlight = false;
             if (ctx.onboardingCompleted || ctx.syncState != "connected" ||
@@ -583,7 +587,8 @@ void ScanMacsAndTailscale(AppContext& ctx) {
     ctx.macScanInFlight = true;
     ctx.discoveredLanMacs = ctx.lanDiscovery.Snapshot();
     RefreshUi(ctx);
-    SpawnSetupWorker(ctx, [&ctx] {
+    if (ctx.macScanWorker.joinable()) ctx.macScanWorker.join();
+    ctx.macScanWorker = std::thread([&ctx] {
         const auto snap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
         std::optional<std::string> reachableIp;
         std::optional<std::string> reachableName;
@@ -678,52 +683,59 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     const auto opts = CurrentPresetOptions(ctx);
     const auto monitor = ctx.monitorMetrics;
     const auto gpu = ctx.gpuCapability;
-    const auto fallbackHost = ctx.host;
-    const auto fallbackRoute = ctx.connectionRoute;
-
-    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu, fallbackHost, fallbackRoute, isReconnect] {
-        auto endpoint = ctx.sync->ResolveActiveStreamEndpoint();
-        const std::string targetHost = endpoint ? endpoint->host : fallbackHost;
-        const std::string route = endpoint ? endpoint->route : fallbackRoute;
-        const bool isLan = (route == "lan") || sundeck::setup::IsLanIPv4Address(targetHost);
-
-        auto cfg = sundeck::setup::MoonlightConfigurator::Default();
-        const auto applyRes = cfg.ApplyPreset(monitor, opts, gpu, isLan);
-
-        const auto pairRes = sundeck::setup::MoonlightConfigurator::PairMoonlightWithSunshine(
-            exePath,
-            targetHost,
-            [&ctx](const std::string& pin, std::string& errOut) {
-                return ctx.sync->SubmitSunshinePin(pin, errOut);
-            });
-
+    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu, isReconnect] {
+        using sundeck::setup::MoonlightConfigurator;
+        std::optional<sundeck::setup::ApplyPresetResult> applyRes;
+        std::optional<sundeck::setup::EndpointCandidate> endpoint;
         std::string launchErr;
         bool launched = false;
-        if (pairRes.ok) {
-            if (isReconnect) {
-                launched = sundeck::setup::MoonlightConfigurator::ReconnectMoonlight(
-                    exePath, targetHost, "Desktop", applyRes.settings,
-                    [] { (void)sundeck::win::DisconnectMoonlight(); },
-                    [] { return sundeck::win::FindMoonlightWindow().has_value(); },
-                    &launchErr);
-            } else {
-                launched = sundeck::setup::MoonlightConfigurator::LaunchMoonlightStream(
-                    exePath, targetHost, "Desktop", applyRes.settings, &launchErr);
+
+        try {
+            if (const auto credentials = ctx.sync->CurrentCredentialsCopy()) {
+                endpoint = sundeck::setup::SelectStreamEndpoint(*credentials, [](const auto& candidate) {
+                    const int timeout = candidate.route == "lan" ? kLanSunshineProbeMs : kRemoteSunshineProbeMs;
+                    return MoonlightConfigurator::ProbeSunshine(candidate.host, timeout);
+                });
             }
-        } else {
-            launchErr = pairRes.message;
+            if (endpoint) {
+                const bool isLan = endpoint->route == "lan";
+                auto cfg = MoonlightConfigurator::Default();
+                applyRes = cfg.ApplyPreset(monitor, opts, gpu, isLan);
+                const auto pairRes = MoonlightConfigurator::PairMoonlightWithSunshine(
+                    exePath, endpoint->host, isLan,
+                    [&ctx](const std::string& pin, std::string& errOut) {
+                        return ctx.sync->SubmitSunshinePin(pin, errOut);
+                    });
+                if (!pairRes.ok) {
+                    launchErr = pairRes.message;
+                } else if (isReconnect) {
+                    launched = MoonlightConfigurator::ReconnectMoonlight(
+                        exePath, endpoint->host, "Desktop", applyRes->settings,
+                        [] { (void)sundeck::win::DisconnectMoonlight(); },
+                        [] { return sundeck::win::FindMoonlightWindow().has_value(); },
+                        &launchErr);
+                } else {
+                    launched = MoonlightConfigurator::LaunchMoonlightStream(
+                        exePath, endpoint->host, "Desktop", applyRes->settings, &launchErr);
+                }
+            } else {
+                launchErr = "无法连到 Mac 的远程画面服务。请确认 Sunshine 正在运行后重试。";
+            }
+        } catch (const std::exception& error) {
+            launchErr = error.what();
         }
 
-        PostMainTask(ctx, [&ctx, launched, launchErr, route, applyRes] {
+        PostMainTask(ctx, [&ctx, launched, launchErr, applyRes] {
             ctx.streamLaunching = false;
-            ctx.moonlightBackupExists = sundeck::setup::MoonlightConfigurator::Default().HasBackup();
-            ctx.moonlightPresetApplied = true;
-            ctx.moonlightPresetDegraded420 = applyRes.settings.yuv444_degraded_to_420;
-            ctx.moonlightOptimized = true;
-            if (!route.empty()) ctx.connectionRoute = route;
+            if (applyRes) {
+                ctx.moonlightBackupExists = MoonlightConfigurator::Default().HasBackup();
+                ctx.moonlightPresetApplied = true;
+                ctx.moonlightPresetDegraded420 = applyRes->settings.yuv444_degraded_to_420;
+                ctx.moonlightOptimized = true;
+            }
             if (launched) {
                 ctx.reconnectPending = false;
-                ctx.streamStatusMessage = "已拉起无边框全屏远程桌面";
+                ctx.streamStatusMessage = "已启动 Moonlight 远程桌面";
             } else {
                 ctx.streamStatusMessage = launchErr;
                 ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
@@ -1347,6 +1359,7 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
         ctx.setupWorkers.clear();
     }
     if (ctx.onboardingProbeWorker.joinable()) ctx.onboardingProbeWorker.join();
+    if (ctx.macScanWorker.joinable()) ctx.macScanWorker.join();
     ctx.dock.reset();
     ctx.settings.reset();
     ctx.sync.reset();

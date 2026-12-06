@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windns.h>
+#include <iphlpapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -163,6 +164,16 @@ std::vector<DiscoveredMacHost> LanDiscovery::Snapshot() const {
         out.push_back(entry.second);
     }
     return out;
+}
+
+bool LanDiscovery::HasDirectIPv4Route(const std::string& host) {
+    IN_ADDR address{};
+    if (::InetPtonA(AF_INET, host.c_str(), &address) != 1) return false;
+
+    MIB_IPFORWARDROW route{};
+    return ::GetBestRoute(address.S_un.S_addr, 0, &route) == NO_ERROR &&
+           route.dwForwardType == MIB_IPROUTE_TYPE_DIRECT &&
+           route.dwForwardMask != 0;
 }
 
 bool LanDiscovery::ProbeHostPort(const std::string& host, std::uint16_t port, int timeoutMs) {

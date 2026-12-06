@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,5 +20,9 @@ struct EndpointCandidate {
 
 [[nodiscard]] std::vector<EndpointCandidate> OrderEndpointCandidates(
     const sundeck::sync::SyncCredentials& credentials);
+
+[[nodiscard]] std::optional<EndpointCandidate> SelectStreamEndpoint(
+    const sundeck::sync::SyncCredentials& credentials,
+    const std::function<bool(const EndpointCandidate&)>& sunshineResponds);
 
 }  // namespace sundeck::setup

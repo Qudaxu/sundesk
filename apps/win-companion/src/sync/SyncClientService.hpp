@@ -21,7 +21,6 @@
 
 #include "license/LicenseStore.hpp"
 #include "license/LicenseVerifier.hpp"
-#include "setup/EndpointSelector.hpp"
 #include "sync/CredentialStore.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
@@ -65,7 +64,6 @@ public:
     void SendRemoteControlUpdate(RemoteControlChanges changes);
     void CancelFileDownload(const std::string& transferId);
 
-    [[nodiscard]] std::optional<sundeck::setup::EndpointCandidate> ResolveActiveStreamEndpoint();
     bool SubmitSunshinePin(const std::string& pin, std::string& errorOut);
     [[nodiscard]] std::optional<SyncCredentials> CurrentCredentialsCopy();
 

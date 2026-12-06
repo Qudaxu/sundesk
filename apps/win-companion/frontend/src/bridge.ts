@@ -176,7 +176,8 @@ export interface SetupStatusSummary {
   moonlight_install_status: 'idle' | 'installing' | 'waiting_browser' | 'ready' | 'error';
   moonlight_install_message: string;
   tailscale_install_status: 'idle' | 'installing' | 'ready' | 'error';
-  tailscale_three_state: TailscaleThreeState;
+  tailscale_three_state: TailscaleThreeState | null;
+  tailscale_scan_in_progress: boolean;
   tailscale_matched_host: string;
   tailscale_matched_name: string;
   tailscale_install_message: string;
@@ -451,6 +452,7 @@ export const browserPreviewState: SundeckState = {
     moonlight_install_message: 'Moonlight 已就绪并完成低延迟优化',
     tailscale_install_status: 'idle',
     tailscale_three_state: 'not_installed',
+    tailscale_scan_in_progress: false,
     tailscale_matched_host: '',
     tailscale_matched_name: '',
     tailscale_install_message: '',

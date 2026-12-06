@@ -89,6 +89,7 @@ if(WIN32)
         src/hook/MoonlightDetector.cpp
         src/license/LicenseStore.cpp
         src/setup/MoonlightConfigurator.cpp
+        src/sync/ConnectionRoutes.cpp
         src/sync/CredentialStore.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
@@ -96,7 +97,7 @@ if(WIN32)
     target_link_libraries(sundeck_win_tests PRIVATE
         Boost::beast
         OpenSSL::SSL
-        ws2_32 crypt32 bcrypt psapi advapi32 user32
+        ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi
     )
     target_compile_definitions(sundeck_win_tests PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
@@ -132,6 +133,7 @@ if(WIN32)
         src/setup/MoonlightConfigurator.cpp
         src/clipboard/ClipboardService.cpp
         src/clipboard/ImageCodecWic.cpp
+        src/sync/ConnectionRoutes.cpp
         src/sync/CredentialStore.cpp
         src/sync/SyncClientService.cpp
         src/sync/SyncHttpClient.cpp
@@ -153,7 +155,7 @@ if(WIN32)
         nlohmann_json::nlohmann_json
         user32 shell32 ole32 shlwapi advapi32 dwmapi
         ws2_32 crypt32 windowscodecs bcrypt oleaut32 psapi
-        dnsapi d3d11 dxgi winhttp
+        dnsapi d3d11 dxgi winhttp iphlpapi
     )
     if(NOT "${WEBVIEW2_INCLUDE_DIR}" STREQUAL "")
         target_include_directories(SunDeckWinCompanion PRIVATE ${WEBVIEW2_INCLUDE_DIR})

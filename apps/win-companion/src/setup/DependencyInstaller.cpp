@@ -31,6 +31,32 @@ std::wstring Utf8ToWide(std::string_view utf8) {
     return out;
 }
 
+std::optional<std::filesystem::path> TailscaleServiceCliPath() {
+    constexpr wchar_t serviceKey[] = L"SYSTEM\\CurrentControlSet\\Services\\Tailscale";
+    constexpr DWORD valueTypes = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    DWORD bytes = 0;
+    if (::RegGetValueW(HKEY_LOCAL_MACHINE, serviceKey, L"ImagePath",
+                       valueTypes, nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes == 0) {
+        return std::nullopt;
+    }
+    std::wstring command(bytes / sizeof(wchar_t), L'\0');
+    if (::RegGetValueW(HKEY_LOCAL_MACHINE, serviceKey, L"ImagePath",
+                       valueTypes, nullptr, command.data(), &bytes) != ERROR_SUCCESS) {
+        return std::nullopt;
+    }
+
+    int argc = 0;
+    auto** argv = ::CommandLineToArgvW(command.c_str(), &argc);
+    if (argv == nullptr) return std::nullopt;
+    std::filesystem::path daemon = argc > 0 ? argv[0] : L"";
+    ::LocalFree(argv);
+    if (!daemon.is_absolute() || ::CompareStringOrdinal(
+            daemon.filename().c_str(), -1, L"tailscaled.exe", -1, TRUE) != CSTR_EQUAL) {
+        return std::nullopt;
+    }
+    return daemon.parent_path() / L"tailscale.exe";
+}
+
 struct ProcessRunResult {
     bool launched = false;
     DWORD exit_code = 1;
@@ -244,6 +270,9 @@ std::optional<std::filesystem::path> DependencyInstaller::DetectTailscaleExecuta
     }
     candidates.emplace_back(L"C:\\Program Files\\Tailscale\\tailscale.exe");
     candidates.emplace_back(L"C:\\Program Files (x86)\\Tailscale\\tailscale.exe");
+    if (const auto serviceCli = TailscaleServiceCliPath()) {
+        candidates.push_back(*serviceCli);
+    }
 
     for (const auto& c : candidates) {
         std::error_code ec;

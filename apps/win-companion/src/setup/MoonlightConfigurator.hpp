@@ -62,6 +62,7 @@ public:
                                   bool isLanConnection);
     bool RestoreBackup();
 
+    [[nodiscard]] static bool ProbeSunshine(const std::string& host, int timeoutMs);
     [[nodiscard]] static bool LaunchMoonlightStream(
         const std::filesystem::path& moonlightExe,
         const std::string& host,
@@ -72,6 +73,7 @@ public:
     [[nodiscard]] static MoonlightPairOutcome PairMoonlightWithSunshine(
         const std::filesystem::path& moonlightExe,
         const std::string& host,
+        bool isLanConnection,
         const std::function<bool(const std::string& pin, std::string& errOut)>& submitPin);
 
     [[nodiscard]] static bool ReconnectMoonlight(

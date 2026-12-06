@@ -41,3 +41,36 @@ TEST_CASE("IsTailscaleAddress and IsLanIPv4Address classify CGNAT, ULA, and RFC1
     CHECK_FALSE(IsLanIPv4Address("172.32.0.5"));
     CHECK_FALSE(IsLanIPv4Address("100.100.1.2"));
 }
+
+TEST_CASE("Stream selection requires a Sunshine response and prefers a restored LAN") {
+    SyncCredentials creds;
+    creds.host = "100.100.1.2";  // The synchronized route is already remote.
+    NetworkProfile profile;
+    profile.lan_hosts = {"192.168.3.72"};
+    profile.tailscale_host = creds.host;
+    creds.network_profile = profile;
+    std::vector<std::string> checked;
+    bool lanResponds = false;
+    bool tailscaleResponds = true;
+    const auto probe = [&](const EndpointCandidate& candidate) {
+        checked.push_back(candidate.host);
+        return candidate.route == "lan" ? lanResponds : tailscaleResponds;
+    };
+
+    const auto remote = SelectStreamEndpoint(creds, probe);
+    REQUIRE(remote);
+    CHECK(remote->host == "100.100.1.2");
+    CHECK(remote->route == "remote");
+    CHECK(checked == std::vector<std::string>{"192.168.3.72", "100.100.1.2"});
+
+    checked.clear();
+    lanResponds = true;
+    const auto lan = SelectStreamEndpoint(creds, probe);
+    REQUIRE(lan);
+    CHECK(lan->host == "192.168.3.72");
+    CHECK(checked == std::vector<std::string>{"192.168.3.72"});
+
+    lanResponds = false;
+    tailscaleResponds = false;
+    CHECK_FALSE(SelectStreamEndpoint(creds, probe));
+}

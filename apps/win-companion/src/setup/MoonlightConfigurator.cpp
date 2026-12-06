@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <array>
@@ -134,7 +135,10 @@ std::string GenerateFourDigitPin() {
     return pin;
 }
 
-bool MoonlightListSucceeds(const std::filesystem::path& moonlightExe, const std::string& host) {
+enum class MoonlightListResult { Success, Rejected, TimedOut, FailedToRun };
+
+MoonlightListResult RunMoonlightList(const std::filesystem::path& moonlightExe,
+                                     const std::string& host, DWORD timeoutMs) {
     const auto args = BuildMoonlightListArgs(host);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -142,7 +146,7 @@ bool MoonlightListSucceeds(const std::filesystem::path& moonlightExe, const std:
     HANDLE nullHandle = ::CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (nullHandle == INVALID_HANDLE_VALUE) return false;
+    if (nullHandle == INVALID_HANDLE_VALUE) return MoonlightListResult::FailedToRun;
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -158,19 +162,21 @@ bool MoonlightListSucceeds(const std::filesystem::path& moonlightExe, const std:
         moonlightExe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW, nullptr, moonlightExe.parent_path().c_str(), &si, &pi);
     ::CloseHandle(nullHandle);
-    if (!started) return false;
+    if (!started) return MoonlightListResult::FailedToRun;
 
-    const DWORD waitResult = ::WaitForSingleObject(pi.hProcess, 5000);
+    const DWORD waitResult = ::WaitForSingleObject(pi.hProcess, timeoutMs);
     DWORD exitCode = 1;
+    MoonlightListResult result = MoonlightListResult::FailedToRun;
     if (waitResult == WAIT_TIMEOUT) {
         ::TerminateProcess(pi.hProcess, 1);
         ::WaitForSingleObject(pi.hProcess, 1000);
-    } else if (waitResult == WAIT_OBJECT_0) {
-        ::GetExitCodeProcess(pi.hProcess, &exitCode);
+        result = MoonlightListResult::TimedOut;
+    } else if (waitResult == WAIT_OBJECT_0 && ::GetExitCodeProcess(pi.hProcess, &exitCode)) {
+        result = exitCode == 0 ? MoonlightListResult::Success : MoonlightListResult::Rejected;
     }
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
-    return waitResult == WAIT_OBJECT_0 && exitCode == 0;
+    return result;
 }
 
 }  // namespace
@@ -328,6 +334,63 @@ bool MoonlightConfigurator::RestoreBackup() {
     return true;
 }
 
+bool MoonlightConfigurator::ProbeSunshine(const std::string& host, int timeoutMs) {
+    if (!IsSafeCliHost(host)) return false;
+
+    // A VPN or proxy can accept TCP while the actual Sunshine host is unreachable.
+    using HttpHandle = std::unique_ptr<void, decltype(&::WinHttpCloseHandle)>;
+    HttpHandle session(::WinHttpOpen(L"SunDeck-Windows", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0),
+                       ::WinHttpCloseHandle);
+    if (!session ||
+        !::WinHttpSetTimeouts(session.get(), timeoutMs, timeoutMs, timeoutMs, timeoutMs)) {
+        return false;
+    }
+
+    const auto server = Utf8ToWide(host);
+    HttpHandle connection(::WinHttpConnect(session.get(), server.c_str(), 47989, 0),
+                          ::WinHttpCloseHandle);
+    if (!connection) return false;
+
+    HttpHandle request(::WinHttpOpenRequest(connection.get(), L"GET", L"/serverinfo",
+                                           nullptr, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, 0),
+                       ::WinHttpCloseHandle);
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!request ||
+        !::WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy,
+                            sizeof(redirectPolicy)) ||
+        !::WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                              WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !::WinHttpReceiveResponse(request.get(), nullptr)) {
+        return false;
+    }
+    DWORD status = 0;
+    DWORD statusSize = sizeof(status);
+    if (!::WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                               WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                               WINHTTP_NO_HEADER_INDEX) || status != 200) {
+        return false;
+    }
+
+    std::string response;
+    std::array<char, 1024> buffer{};
+    while (response.size() < 8192) {
+        DWORD read = 0;
+        if (!::WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
+                               &read) || read == 0) {
+            break;
+        }
+        response.append(buffer.data(), read);
+        if (response.find("<root status_code=\"200\"") != std::string::npos &&
+            response.find("</uniqueid>") != std::string::npos &&
+            response.find("</appversion>") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MoonlightConfigurator::LaunchMoonlightStream(
     const std::filesystem::path& moonlightExe,
     const std::string& host,
@@ -364,6 +427,7 @@ bool MoonlightConfigurator::LaunchMoonlightStream(
 MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
     const std::filesystem::path& moonlightExe,
     const std::string& host,
+    bool isLanConnection,
     const std::function<bool(const std::string& pin, std::string& errOut)>& submitPin) {
     MoonlightPairOutcome outcome;
     std::error_code ec;
@@ -374,12 +438,19 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
 
     std::vector<std::string> args;
     std::string pin;
+    const DWORD listTimeoutMs = isLanConnection ? 5000 : 30000;
     try {
-        if (MoonlightListSucceeds(moonlightExe, host)) {
-            outcome.ok = true;
-            outcome.already_paired = true;
-            outcome.message = "Moonlight 已配对就绪";
-            return outcome;
+        switch (RunMoonlightList(moonlightExe, host, listTimeoutMs)) {
+            case MoonlightListResult::Success:
+                return {true, true, "Moonlight 已配对就绪"};
+            case MoonlightListResult::TimedOut:
+                outcome.message = "等待 Mac 上的 Moonlight 应用列表超时，请稍后重试。";
+                return outcome;
+            case MoonlightListResult::FailedToRun:
+                outcome.message = "未能运行 Moonlight 应用列表检查。";
+                return outcome;
+            case MoonlightListResult::Rejected:
+                break;
         }
         pin = GenerateFourDigitPin();
         args = BuildMoonlightPairArgs(host, pin);
@@ -432,7 +503,7 @@ MoonlightPairOutcome MoonlightConfigurator::PairMoonlightWithSunshine(
         if (!closeRequested && pairSubmissionSucceeded && now >= nextPairVerification &&
             collected.find("phrase=pairchallenge") != std::string::npos) {
             nextPairVerification = now + std::chrono::milliseconds(500);
-            if (MoonlightListSucceeds(moonlightExe, host)) {
+            if (RunMoonlightList(moonlightExe, host, listTimeoutMs) == MoonlightListResult::Success) {
                 RequestMoonlightPairClose(pi.dwProcessId);
                 closeRequested = true;
             }

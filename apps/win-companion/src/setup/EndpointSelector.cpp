@@ -104,4 +104,13 @@ std::vector<EndpointCandidate> OrderEndpointCandidates(
     return out;
 }
 
+std::optional<EndpointCandidate> SelectStreamEndpoint(
+    const sundeck::sync::SyncCredentials& credentials,
+    const std::function<bool(const EndpointCandidate&)>& sunshineResponds) {
+    for (const auto& candidate : OrderEndpointCandidates(credentials)) {
+        if (sunshineResponds(candidate)) return candidate;
+    }
+    return std::nullopt;
+}
+
 }  // namespace sundeck::setup

@@ -1,4 +1,5 @@
 #include "sync/SyncClientService.hpp"
+#include "sync/ConnectionRoutes.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -92,7 +93,7 @@ public:
     };
 
     WebSocketSession(asio::io_context& io, SyncCredentials credentials, SessionCallbacks callbacks)
-        : io_(io), resolver_(io), connectTimer_(io), retryTimer_(io), heartbeatTimer_(io),
+        : io_(io), resolver_(io), connectTimer_(io), retryTimer_(io), heartbeatTimer_(io), lanTimer_(io),
           credentials_(std::move(credentials)), callbacks_(std::move(callbacks)) {}
 
     void Start() {
@@ -121,7 +122,7 @@ public:
 
     void Send(nlohmann::json message) {
         auto self = shared_from_this();
-        asio::post(io_, [self, text = message.dump()]() mutable {
+        asio::post(io_, [self, text = std::make_shared<const std::string>(message.dump())]() mutable {
             if (self->stopped_ || self->writes_.size() >= 128) return;
             self->writes_.push_back(std::move(text));
             self->WriteNext();
@@ -129,6 +130,18 @@ public:
     }
 
 private:
+    struct Transport {
+        Transport(asio::io_context& io, const SyncCredentials& credentials)
+            : tls(CertPinning::Pinned(credentials.cert_sha256)), ws(io, tls.nativeContext()) {
+            tls.Configure(ws.next_layer(), credentials.host);
+        }
+
+        TlsContext tls;
+        websocket::stream<sslStream> ws;
+        http::response<http::string_body> handshakeResponse;
+        beast::flat_buffer readBuffer;
+    };
+
     void State(const std::string& state, const std::string& code = "") {
         if (callbacks_.state) callbacks_.state(state, code);
     }
@@ -151,20 +164,16 @@ private:
             return;
         }
         CloseTransport();
-        ws_.reset();
         const auto& current = candidates_[candidateIndex_];
         credentials_.host = current.host;
-        tls_ = std::make_unique<TlsContext>(CertPinning::Pinned(credentials_.cert_sha256));
 
-        const auto attemptId = ++attemptSerial_;
+        const auto attemptId = attemptSerial_;
         const auto timeoutMs = (current.route == "lan" && candidates_.size() > 1) ? 800 : 5000;
         connectTimer_.expires_after(std::chrono::milliseconds(timeoutMs));
         connectTimer_.async_wait([self = shared_from_this(), attemptId](const boost::system::error_code& ec) {
             if (ec || self->stopped_ || self->connected_ || self->attemptSerial_ != attemptId) return;
             self->resolver_.cancel();
-            self->CloseTransport();
-            ++self->candidateIndex_;
-            self->ConnectCurrentCandidate();
+            self->AdvanceOrRetry();
         });
 
         resolver_.async_resolve(
@@ -195,14 +204,49 @@ private:
             return;
         }
         try {
-            ws_ = std::make_unique<websocket::stream<sslStream>>(io_, tls_->nativeContext());
-            tls_->Configure(ws_->next_layer(), credentials_.host);
-            asio::async_connect(ws_->next_layer().next_layer(), endpoints,
-                [self = shared_from_this(), attemptId](const boost::system::error_code& connectError,
-                                                       const tcp::endpoint&) {
-                    if (self->attemptSerial_ != attemptId) return;
-                    self->OnConnected(connectError, attemptId);
+            routes_ = ConnectionRoutes(endpoints);
+            routeIndex_ = 0;
+            ConnectCurrentRoute();
+        } catch (const std::exception&) {
+            AdvanceOrRetry();
+        }
+    }
+
+    void ConnectCurrentRoute() {
+        CloseTransport();
+        boost::system::error_code error;
+        while (routeIndex_ < routes_.size()) {
+            transport_ = std::make_shared<Transport>(io_, credentials_);
+            const auto& route = routes_[routeIndex_];
+            auto& socket = transport_->ws.next_layer().next_layer();
+            OpenRouteSocket(socket, route, error);
+            if (!error) {
+                const auto attemptId = attemptSerial_;
+                const auto timeout = (candidates_[candidateIndex_].route == "lan" && candidates_.size() > 1)
+                    ? std::chrono::milliseconds(800) : std::chrono::milliseconds(3000);
+                connectTimer_.expires_after(timeout);
+                connectTimer_.async_wait([self = shared_from_this(), attemptId](const boost::system::error_code& ec) {
+                    if (!ec && !self->stopped_ && !self->connected_ && self->attemptSerial_ == attemptId) {
+                        self->AdvanceRoute();
+                    }
                 });
+                socket.async_connect(route.endpoint,
+                    [self = shared_from_this(), transport = transport_, attemptId](
+                        const boost::system::error_code& connectError) {
+                        if (self->attemptSerial_ != attemptId) return;
+                        self->OnConnected(connectError, attemptId);
+                    });
+                return;
+            }
+            ++routeIndex_;
+        }
+        AdvanceOrRetry();
+    }
+
+    void AdvanceRoute() {
+        ++routeIndex_;
+        try {
+            ConnectCurrentRoute();
         } catch (const std::exception&) {
             AdvanceOrRetry();
         }
@@ -211,11 +255,12 @@ private:
     void OnConnected(const boost::system::error_code& error, std::uint64_t attemptId) {
         if (stopped_ || attemptSerial_ != attemptId) return;
         if (error) {
-            AdvanceOrRetry();
+            AdvanceRoute();
             return;
         }
-        ws_->next_layer().async_handshake(asio::ssl::stream_base::client,
-            [self = shared_from_this(), attemptId](const boost::system::error_code& tlsError) {
+        transport_->ws.next_layer().async_handshake(asio::ssl::stream_base::client,
+            [self = shared_from_this(), transport = transport_, attemptId](
+                const boost::system::error_code& tlsError) {
                 if (self->attemptSerial_ != attemptId) return;
                 self->OnTlsHandshake(tlsError, attemptId);
             });
@@ -224,13 +269,20 @@ private:
     void OnTlsHandshake(const boost::system::error_code& error, std::uint64_t attemptId) {
         if (stopped_ || attemptSerial_ != attemptId) return;
         if (error) {
-            if (tls_->fingerprintMismatch()) State("error", std::string(kFingerprintMismatchError));
-            AdvanceOrRetry();
+            if (transport_->tls.fingerprintMismatch()) {
+                State("error", std::string(kFingerprintMismatchError));
+                AdvanceOrRetry();
+            } else {
+                AdvanceRoute();
+            }
             return;
         }
-        ws_->read_message_max(2 * 1024 * 1024);
-        ws_->auto_fragment(true);
-        ws_->control_callback([self = shared_from_this()](websocket::frame_type kind, beast::string_view) {
+        auto& ws = transport_->ws;
+        ws.read_message_max(2 * 1024 * 1024);
+        ws.auto_fragment(true);
+        ws.control_callback([weak = weak_from_this(), attemptId](websocket::frame_type kind, beast::string_view) {
+            const auto self = weak.lock();
+            if (!self || self->attemptSerial_ != attemptId || self->stopped_) return;
             const auto now = steadyClock::now();
             self->lastActivity_ = now;
             if (kind == websocket::frame_type::pong && self->pingPending_) {
@@ -242,15 +294,15 @@ private:
                 }
             }
         });
-        handshakeResponse_ = {};
-        ws_->set_option(websocket::stream_base::decorator(
+        ws.set_option(websocket::stream_base::decorator(
             [credentials = credentials_](websocket::request_type& request) {
                 request.set(http::field::authorization, "Bearer " + credentials.token);
                 request.set("X-Client-Id", credentials.client_id);
                 request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
             }));
-        ws_->async_handshake(handshakeResponse_, credentials_.Target().HostHeader(), "/api/v1/ws",
-            [self = shared_from_this(), attemptId](const boost::system::error_code& wsError) {
+        ws.async_handshake(transport_->handshakeResponse, credentials_.Target().HostHeader(), "/api/v1/ws",
+            [self = shared_from_this(), transport = transport_, attemptId](
+                const boost::system::error_code& wsError) {
                 if (self->attemptSerial_ != attemptId) return;
                 self->OnWsHandshake(wsError);
             });
@@ -260,7 +312,7 @@ private:
         connectTimer_.cancel();
         if (stopped_) return;
         if (error) {
-            if (handshakeResponse_.result_int() == 401) {
+            if (transport_->handshakeResponse.result_int() == 401) {
                 authFailed_ = true;
                 if (callbacks_.revoked) callbacks_.revoked();
                 return;
@@ -280,21 +332,26 @@ private:
         Read();
         Heartbeat();
         WriteNext();
+        if (candidateIndex_ < candidates_.size() && candidates_[candidateIndex_].route != "lan") {
+            WatchForLan();
+        }
     }
 
     void Read() {
         if (!connected_ || stopped_) return;
-        ws_->async_read(buffer_, [self = shared_from_this()](const boost::system::error_code& error,
-                                                            std::size_t bytes) {
-            self->OnRead(error, bytes);
-        });
+        transport_->ws.async_read(transport_->readBuffer,
+            [self = shared_from_this(), transport = transport_, attemptId = attemptSerial_](
+                const boost::system::error_code& error, std::size_t bytes) {
+                if (self->attemptSerial_ != attemptId) return;
+                self->OnRead(error, bytes);
+            });
     }
 
     void OnRead(const boost::system::error_code& error, std::size_t /*bytes*/) {
         if (stopped_) return;
         if (error) {
             if (error == websocket::error::closed &&
-                ws_->reason().code == websocket::close_code::policy_error) {
+                transport_->ws.reason().code == websocket::close_code::policy_error) {
                 authFailed_ = true;
                 if (callbacks_.revoked) callbacks_.revoked();
                 return;
@@ -303,8 +360,9 @@ private:
             return;
         }
         lastActivity_ = steadyClock::now();
-        const auto text = beast::buffers_to_string(buffer_.data());
-        buffer_.consume(buffer_.size());
+        auto& buffer = transport_->readBuffer;
+        const auto text = beast::buffers_to_string(buffer.data());
+        buffer.consume(buffer.size());
         try {
             if (callbacks_.message) callbacks_.message(nlohmann::json::parse(text));
         } catch (const std::exception& parseError) {
@@ -316,9 +374,12 @@ private:
     void WriteNext() {
         if (!connected_ || writing_ || writes_.empty() || stopped_) return;
         writing_ = true;
-        ws_->text(true);
-        ws_->async_write(asio::buffer(writes_.front()),
-            [self = shared_from_this()](const boost::system::error_code& error, std::size_t) {
+        transport_->ws.text(true);
+        const auto message = writes_.front();
+        transport_->ws.async_write(asio::buffer(*message),
+            [self = shared_from_this(), transport = transport_, message, attemptId = attemptSerial_](
+                const boost::system::error_code& error, std::size_t) {
+                if (self->attemptSerial_ != attemptId) return;
                 self->writing_ = false;
                 if (error) {
                     self->Retry();
@@ -333,8 +394,9 @@ private:
     void Heartbeat() {
         if (!connected_ || stopped_) return;
         heartbeatTimer_.expires_after(std::chrono::seconds(25));
-        heartbeatTimer_.async_wait([self = shared_from_this()](const boost::system::error_code& error) {
-            if (error || !self->connected_ || self->stopped_) return;
+        heartbeatTimer_.async_wait([self = shared_from_this(), attemptId = attemptSerial_](
+                                      const boost::system::error_code& error) {
+            if (error || self->attemptSerial_ != attemptId || !self->connected_ || self->stopped_) return;
             const auto idle = steadyClock::now() - self->lastActivity_;
             if (idle > std::chrono::seconds(60)) {
                 self->Retry();
@@ -345,12 +407,37 @@ private:
         });
     }
 
+    void WatchForLan() {
+        lanTimer_.expires_after(std::chrono::seconds(5));
+        lanTimer_.async_wait([self = shared_from_this(), attemptId = attemptSerial_](
+                                  const boost::system::error_code& error) {
+            if (error || self->attemptSerial_ != attemptId || !self->connected_ || self->stopped_) return;
+
+            const auto now = steadyClock::now();
+            if (now >= self->nextLanRetry_) {
+                for (const auto& candidate : sundeck::setup::OrderEndpointCandidates(self->credentials_)) {
+                    if (candidate.route == "lan" &&
+                        sundeck::setup::LanDiscovery::HasDirectIPv4Route(candidate.host) &&
+                        sundeck::setup::LanDiscovery::ProbeHostPort(candidate.host, self->credentials_.port, 150)) {
+                        // Reconnect using the existing LAN-first, certificate-pinned handshake.
+                        self->nextLanRetry_ = now + std::chrono::seconds(30);
+                        self->Retry();
+                        return;
+                    }
+                }
+            }
+            self->WatchForLan();
+        });
+    }
+
     void SendPingNow() {
-        if (!connected_ || stopped_ || !ws_) return;
+        if (!connected_ || stopped_ || !transport_) return;
         pingSentAt_ = steadyClock::now();
         pingPending_ = true;
-        ws_->async_ping(websocket::ping_data{},
-            [self = shared_from_this()](const boost::system::error_code& pingError) {
+        transport_->ws.async_ping(websocket::ping_data{},
+            [self = shared_from_this(), transport = transport_, attemptId = attemptSerial_](
+                const boost::system::error_code& pingError) {
+                if (self->attemptSerial_ != attemptId) return;
                 if (pingError && !self->stopped_) self->Retry();
             });
     }
@@ -371,10 +458,14 @@ private:
 
     void CloseTransport() {
         connected_ = false;
-        if (ws_) {
+        pingPending_ = false;
+        lanTimer_.cancel();
+        ++attemptSerial_;
+        // In-flight handlers keep this transport alive until socket cancellation completes.
+        if (auto previous = std::exchange(transport_, nullptr)) {
             boost::system::error_code ignored;
-            ws_->next_layer().next_layer().cancel(ignored);
-            ws_->next_layer().next_layer().close(ignored);
+            previous->ws.next_layer().next_layer().cancel(ignored);
+            previous->ws.next_layer().next_layer().close(ignored);
         }
     }
 
@@ -383,19 +474,20 @@ private:
     asio::steady_timer connectTimer_;
     asio::steady_timer retryTimer_;
     asio::steady_timer heartbeatTimer_;
+    asio::steady_timer lanTimer_;
     SyncCredentials credentials_;
     SessionCallbacks callbacks_;
     std::vector<sundeck::setup::EndpointCandidate> candidates_;
     std::size_t candidateIndex_ = 0;
+    std::vector<ConnectionRoute> routes_;
+    std::size_t routeIndex_ = 0;
     std::uint64_t attemptSerial_ = 0;
-    std::unique_ptr<TlsContext> tls_;
-    std::unique_ptr<websocket::stream<sslStream>> ws_;
-    http::response<http::string_body> handshakeResponse_;
-    beast::flat_buffer buffer_;
-    std::deque<std::string> writes_;
+    std::shared_ptr<Transport> transport_;
+    std::deque<std::shared_ptr<const std::string>> writes_;
     ReconnectBackoff backoff_;
     steadyClock::time_point lastActivity_ = steadyClock::now();
     steadyClock::time_point pingSentAt_ = steadyClock::now();
+    steadyClock::time_point nextLanRetry_{};
     bool pingPending_ = false;
     bool connected_ = false;
     bool writing_ = false;
@@ -583,30 +675,11 @@ std::optional<SyncCredentials> SyncClientService::CurrentCredentialsCopy() {
     return Credentials();
 }
 
-std::optional<sundeck::setup::EndpointCandidate> SyncClientService::ResolveActiveStreamEndpoint() {
-    auto creds = Credentials();
-    if (!creds) return std::nullopt;
-    const auto candidates = sundeck::setup::OrderEndpointCandidates(*creds);
-    for (const auto& cand : candidates) {
-        if (sundeck::setup::LanDiscovery::ProbeHostPort(cand.host, creds->port, 600)) {
-            return cand;
-        }
-    }
-    if (!candidates.empty()) return candidates.front();
-    return sundeck::setup::EndpointCandidate{
-        creds->host,
-        sundeck::setup::IsLanIPv4Address(creds->host) ? "lan" : "remote"
-    };
-}
-
 bool SyncClientService::SubmitSunshinePin(const std::string& pin, std::string& errorOut) {
     auto creds = Credentials();
     if (!creds) {
         errorOut = "尚未配对 Mac。";
         return false;
-    }
-    if (const auto endpoint = ResolveActiveStreamEndpoint()) {
-        creds->host = endpoint->host;
     }
     try {
         SyncHttpClient client;
