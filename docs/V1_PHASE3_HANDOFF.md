@@ -3,7 +3,7 @@
 > **阶段**：Phase 3 — 零配置“傻瓜式”引导与官方依赖自动装配 + 低延迟配置调优 + 画质预设接入  
 > **日期**：2026-12-05  
 > **前置基线**：`a454c0b`（Phase 2 闭环收尾，Mac `70/70 + 3/3`、Win `51/51`）  
-> **当前状态**：✅ 当前实机已通过 Sunshine 新版 `pairing_id` 兼容、Moonlight 6.2 自动配对、Desktop 串流、控制坞画质切换与重连、Mac/Windows 回滚、Windows 离线兜底及 Tailscale 三态。Windows 回归测试已增至 **63/63**。❌ **热点 + Tailscale 串流仍不稳定，降低画质后依然严重卡顿，列为后续专项**。⏳ 干净 Mac/Windows 首次安装闭环及兼容硬件的 120 FPS/4:4:4 验收尚未完成；不得将当前结果记为全部 §4.3 通过。
+> **验收状态（截至 2026-12-06）**：Windows 在可恢复重置后的干净应用状态下通过官方 Moonlight 装配、预设写入、首次 6 位码配对和同子网 Desktop 启动；现有 Mac 通过官方 Sunshine ARM64 DMG 重装引导。Windows Release CTest **63/63**、前端回归 **4/4**。4 位 PIN 自动代配对沿用开发阶段验证。干净 macOS 的首次凭据初始化和权限授权、可互通的不同子网闭环、兼容硬件的 120 FPS/4:4:4 尚未验证。热点 + Tailscale 串流仍不稳定，列为后续专项。
 > **实施依据**：[V1_PHASE3_PLAN.md](./V1_PHASE3_PLAN.md)、[V1_PHASE2_HANDOFF.md](./V1_PHASE2_HANDOFF.md)、[V1_COMMERCIAL_ROADMAP.md](./V1_COMMERCIAL_ROADMAP.md)（§3 Phase 3）、[V1_UX_AND_DESIGN_SPEC.md](./V1_UX_AND_DESIGN_SPEC.md)（§3.4, §4）、[PROTOCOL.md](./PROTOCOL.md)（§3.3, §3.4）、[AGENTS.md](../AGENTS.md)。
 
 ---
@@ -114,7 +114,7 @@ Mac 实装 Sunshine **2026.914.233613** 的新版 `/api/pin` 需要 `pairing_id`
 - [x] **先装 Windows 兜底**：Mac 离线时重新运行引导可回到延后配对界面，不卡死；用户已确认通过。
 - [x] **Tailscale 3 态**：Mac 在线 / Mac 装了 Tailscale 但未开 SunDeck / 账号下无 Mac 均已通过真机验收。
 - [ ] **Tailscale 漫游与热点串流**：热点下经常无法连入，降低画质后也严重卡顿；列为后续专项，不作为已通过项。
-- [ ] **安全回滚验证**：验证 Mac `sunshine.conf.bak` 还原与 Win 高级设置“还原 Moonlight 原配置”均可无损恢复原配置，且双端日志中无任何明文密码/Basic Auth/PIN/Bearer Token。
+- [x] **安全回滚验证**：Mac `sunshine.conf.bak` 还原和 Windows Moonlight 原配置恢复均已验证，双端日志脱敏复核无命中。用户已确认 Mac 回滚后的重新自动准备通过。
 
 **可恢复重置验收（2026-12-06，进行中）**：本轮环境是“当前 Windows 上经可恢复重置的干净应用状态”，不是全新 Windows OS。原备份 `D:\SunDeckCleanRoomBackup\20261206-112802` 保留，重置前确认 DPAPI 凭据文件与备份哈希一致；全部既有未提交改动及 `.vscode/` 保留。
 
@@ -125,7 +125,7 @@ Mac 实装 Sunshine **2026.914.233613** 的新版 `/api/pin` 需要 `pairing_id`
 | 官方 Moonlight 装配 | 首次自动装配因旧 MSI 登记进入 Modify Setup；通过官方安装器完成旧登记卸载，再在 SunDeck 点“重试自动安装”。官方安装器显示 Installation Successfully Completed；新程序为 `C:\Program Files\Moonlight Game Streaming\Moonlight.exe`，6.2.0.0，Authenticode Valid。安装器在仓库外，无第三方源码或二进制加入仓库。 |
 | 首次配置 | SunDeck 自动轮询到组件并显示“本机远程环境已优化就绪（60Hz）”；生成新的 `moonlight_reg_backup.json`。注册表实测：`windowmode=1`、`capturesyskeys=1`、`mouseacceleration/vsync/framepacing/yuv444="false"`、3120×2080@60、40000 kbps。未打开 Moonlight 设置页。 |
 | 首次配对与 Desktop | Mac 启动后 Windows 自动发现 Mac，选中“就在家里 · 同一 Wi-Fi”；用户在本地输入 6 位码后失败，UI 报 `handshake: stream truncated [asio.ssl.stream:1]`，失败位于 TLS 握手阶段，尚无 PIN 校验错误证据。独立探测记录中的 Mac 地址时，TCP 可连接，但 TLS 1.2/1.3 握手均超时。检查发现 Windows WLAN 已为 `192.168.2.36/24`，访问旧 Mac 地址 `192.168.3.72` 的实际路由走 `nekotun`（sing-tun）；Wi-Fi 单独 mDNS 探测未获响应。Mac 当前 IP 与实际发现端点仍待核实，不得据此判定证书损坏。6 位码、4 位 PIN 自动配对与 Desktop 本轮均未通过；未清理证书或再次解除配对。 |
-| 干净 Mac | 尚未执行。需要备用 Mac 或可恢复快照；当前 UU 远程连接的是既有主力 Mac，不可作为干净环境证明，也不得清除其 Sunshine/Keychain 状态。 |
+| Mac Sunshine 重装引导 | 用户报告现有 Mac 重装引导通过。SunDeck 自动下载并打开官方 ARM64 DMG，安装阶段唯一的人工操作是将 `Sunshine.app` 拖入「应用程序」。首次凭据初始化、首次权限授权与干净 macOS 全流程仍未验证。 |
 
 继续顺序：核实 Mac 当前局域网 IP、Windows Wi-Fi 与代理路由 → 验证实际发现端点的 TLS 握手 → 在本地界面输入新 6 位码（不要发送到聊天或文档）→ 自动代配对并连入 Desktop → 确认备用 Mac/快照后执行 Mac 首次引导。保持新状态，未自动恢复旧备份。此轮未修改产品代码或重建；独立重跑现有 Release 产物的 CTest：**63/63 通过，0 失败（1.83 秒）**。现有测试通过不能抵消上述解除配对异常退出，后者仍需独立复现和定位。
 
@@ -158,23 +158,22 @@ Windows Release 标准构建成功，CTest **63/63**、前端回归 **4/4**。�
 - 向导自动识别新安装并继续准备。日志于 15:27:30 JST 记录预设应用，15:27:34 JST 确认自动重启成功。用户未报告再次点击“重新自动准备”、手动重启、打开 Sunshine Web 或重输管理凭据。用户在本机确认向导经过权限页并进入 6 位码配对页，复用既有权限，验收停在配对页。
 - Sunshine 当前从 `/Applications/Sunshine.app` 运行，本机 `/serverinfo` 返回 HTTP 200。Sunshine 配对状态文件和现有证书材料与备份逐字节一致。旧应用与配置备份保留，当前无需回退。首次凭据初始化、首次权限授权和干净 macOS 验收继续维持原状态。同子网 Windows 首次配对和 Desktop 沿用本节既有记录，4 位 PIN 沿用开发阶段验证。当前跨子网不互通不影响本项结论。
 
-**实测进度回填（2026-12-05，Windows + 当前 Mac 环境）**：
+**实测进度回填（截至 2026-12-06，Windows + 当前 Mac 环境）**
 
 | 验收项 | 当前实测结果 |
 | :--- | :--- |
-| Mac 零接触 Sunshine Web 引导 | ⚠️ 既有 Mac 已完成新版 App 自动准备、既有凭据预检/重新授权、Keychain 保存和动态 Prep Command；从 `dist/SunDeck.app` 运行已验证。未在干净 Mac 重跑安装与首次凭据初始化。 |
-| Win 零接触 Moonlight 设置引导 | ⚠️ 实装 Moonlight 6.2.0 已验证路径检测、注册表备份、最佳配置写入及现有 6 位码安全连接；干净 Windows 自动装配与首次 6 位码配对未重跑。 |
-| 一键连入 + 4 位 PIN 自动代配对 | ✅ Sunshine 新版 `pairing_id` 审批与 Moonlight 6.2 持久化判定均通过；清理上游旧证书冲突后，自动完成配对、正常关闭 pair 进程并进入 Desktop 真机画面，悬浮控制坞出现。 |
+| Mac 零接触 Sunshine Web 引导 | ✅ **现有 Mac 重装通过**。SunDeck 自动下载并打开官方 ARM64 DMG，安装阶段仅需把 `Sunshine.app` 拖入「应用程序」。向导自动识别新安装、应用预设并重启，复用既有权限后进入 6 位码页面。⏳ 干净 macOS 的首次凭据初始化与首次权限授权待验。 |
+| Win 零接触 Moonlight 设置引导 | ✅ **可恢复重置后的干净应用状态通过**。卸载旧 MSI 登记后，SunDeck 重试并启动官方 Moonlight 6.2.0 安装器；完成安装后自动检测、备份注册表并写入预设，未打开 Moonlight 设置页。同子网自动发现 Mac 并完成首次 6 位码配对。 |
+| 一键连入 + 4 位 PIN 自动代配对 | ✅ 同子网从 SunDeck 一键启动 Desktop，Moonlight 日志确认收到首个视频包。4 位 PIN 自动代配对与持久化判定沿用开发阶段实测，本次收尾未单独重测新握手。 |
+| 局域网与 TUN 共存 | ✅ 同子网可达时，TUN 网卡保持启用，Windows 经 WLAN 直连并完成 6 位码配对与 Desktop 启动。⏳ 可互通的不同子网尚未实测；本次路由不可达的跨子网环境不阻塞收尾。 |
 | 低延迟与 4:4:4 自检 | ⚠️ 新真机日志确认 D3D11VA 硬解、HEVC Main10、3120×2080@60；办公档约 59.4–60.1 FPS、解码 **1.26–1.35ms**、网络 **1ms**，影音档约 59.9 FPS、解码 **0.56ms**、网络 **2ms**。本机 GPU 仅 4:2:0，120 FPS/4:4:4 目标场景仍未验证。 |
 | 画质切换 + 立即重连 | ✅ 用户真机确认控制坞子面板通过；办公/影音切换与立即重连链路通过，办公 **40000 kbps**、影音 **20000 kbps** 均有新会话日志佐证。 |
 | Windows 离线兜底 | ✅ 用户确认通过。Mac 离线时重新运行引导可回到扫描/延后配对入口，本机准备不卡死，服务恢复后可继续连接。 |
 | Tailscale 三态 | ✅ 用户确认 A（Mac 在线）、B（Mac 装了 Tailscale 但未开 SunDeck）、C（账号下无 Mac）全部通过。 |
 | Tailscale 漫游与热点串流 | ❌ **后续专项**：Windows 使用手机热点时，Tailscale 组网下经常无法连入；降低画质后即使连上也严重卡顿。详细时间线、IDR、DERP 与丢帧证据见下方记录，当前不得记为漫游通过。 |
-| 安全回滚 | ✅ Win 原注册表已恢复，Mac `diff -u sunshine.conf.bak sunshine.conf` 无输出，双端日志脱敏复核无命中。Mac 回滚后能重连，但自动准备清单曾停在“待准备”；修复后待在 Mac 重新打包复验。 |
+| 安全回滚 | ✅ Windows 原注册表恢复与 Mac 配置备份还原均已验证，双端日志脱敏复核无命中。用户后续确认 Mac 回滚、重新自动准备与重连通过。本次 Mac 重装保留原应用和配置备份，无需回退。 |
 
-**复测版本**：Windows 标准 Release 构建和 CTest **62/62** 通过。Mac 仍需执行 `./scripts/build-mac.sh` 并用新包验证：回滚后点击“重新自动准备”，确认配置通过检查，再开启全新 Desktop 会话并至少保持 90 秒，覆盖 watchdog 原先的超时区间。若 Moonlight 捕获了本地鼠标，可用其官方快捷键 `Ctrl+Alt+Shift+Z` 释放，再操作控制坞。
-
-**后续真机复测**：用户确认控制坞、Mac 回滚与自动准备、Windows 离线兜底三项已解决。Tailscale A（Mac 在线）通过，B（Mac 上未运行 SunDeck）和 C（账号下无 Mac）曾显示既有配对的 Sunshine 状态。Windows 已修正引导显示并支持从服务配置查找自定义目录中的 Tailscale CLI。当前账号通过原生 WebView2 真机验证 A 和手动重新扫描。B、C 通过前端回归测试，双端真机复测待执行。
+**构建与回归**：Windows 标准 Release 构建通过，CTest **63/63**、前端回归 **4/4**。Mac 重装使用现有 `dist/SunDeck.app`，本轮未重建；先前的 Mac 构建与测试记录见 §3。Tailscale 三态已由用户确认真机通过，热点串流的失败证据见下方。
 
 **Tailscale 漫游复测（2026-12-06）**：用户确认第 4 项三态通过。热点下同步能切到 Tailscale 并复用配对。串流曾因旧局域网地址的 TCP 探测误报而选错地址，现改为根据 Sunshine 的状态响应选路，并将跨网 Moonlight 应用列表超时与需要配对分开处理。Windows CTest **63/63** 通过。新版两次均经 Tailscale 地址到达 Sunshine 并收到 Desktop 启动响应，随后分别在 RTSP 和 Moonlight UDP 47999 控制握手失败，尚未收到首帧。该网络实测走 DERP 中继，热点串流与切回局域网待继续复验。
 
