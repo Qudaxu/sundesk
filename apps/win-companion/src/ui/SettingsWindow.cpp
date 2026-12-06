@@ -2,6 +2,7 @@
 // main STA thread; handlers are minimal ref-counted implementations.
 
 #include "ui/SettingsWindow.hpp"
+#include "ui/WebViewFileDrop.hpp"
 
 #include <dwmapi.h>
 
@@ -37,13 +38,15 @@ bool SystemPrefersDarkTheme() {
     return status == ERROR_SUCCESS && value == 0;
 }
 
-void ApplyNativeTitleBarTheme(HWND hwnd) {
+void ApplyNativeTitleBarTheme(HWND hwnd, std::string_view preference) {
     if (hwnd == nullptr) return;
-    const BOOL darkMode = SystemPrefersDarkTheme() ? TRUE : FALSE;
+    const BOOL darkMode = preference == "dark" ||
+        (preference == "system" && SystemPrefersDarkTheme());
     // DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win10 20H1+/Win11, fallback 19).
     if (FAILED(::DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode)))) {
         (void)::DwmSetWindowAttribute(hwnd, 19, &darkMode, sizeof(darkMode));
     }
+    (void)::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
 }
 
 int ScaleForDpi(int logicalPx, UINT dpi) {
@@ -205,7 +208,7 @@ std::string SettingsWindow::WideToUtf8(const wchar_t* wide) {
     return out;
 }
 
-bool SettingsWindow::Create(HINSTANCE instance) {
+bool SettingsWindow::Create(HINSTANCE instance, const std::filesystem::path& userDataDir) {
     static bool classRegistered = false;
     if (!classRegistered) {
         // Theme-colored backdrop (#0b1220) so the pre-WebView2 flash matches
@@ -242,7 +245,7 @@ bool SettingsWindow::Create(HINSTANCE instance) {
     if (hwnd_ == nullptr) {
         return false;
     }
-    ApplyNativeTitleBarTheme(hwnd_);
+    ApplyNativeTitleBarTheme(hwnd_, themePreference_);
 
     uiDir_ = ModuleDirectory() / L"ui";
 
@@ -253,7 +256,7 @@ bool SettingsWindow::Create(HINSTANCE instance) {
         return false;
     }
     const HRESULT hr = create(
-        nullptr, nullptr, nullptr,
+        nullptr, userDataDir.c_str(), nullptr,
         new EnvironmentHandler([this](HRESULT result,
                                        ICoreWebView2Environment* environment) {
             OnEnvironmentReady(result, environment);
@@ -309,6 +312,7 @@ void SettingsWindow::OnControllerReady(HRESULT result,
         &messageToken_);
     messageHooked_ = SUCCEEDED(hook);
 
+    PreventWebViewFileNavigation(webview_.get());
     NavigateToBuiltFrontend();
     ResizeWebView();
     ::ShowWindow(hwnd_, SW_SHOW);
@@ -396,6 +400,16 @@ void SettingsWindow::OnWebMessage(
         PushState(callbacks_.buildState());
         return;
     }
+    if (type == "set_native_theme") {
+        const auto preference = msg.find("theme");
+        if (preference != msg.end() && preference->is_string() &&
+            (*preference == "system" || *preference == "light" || *preference == "dark")) {
+            themePreference_ = preference->get<std::string>();
+            ApplyNativeTitleBarTheme(hwnd_, themePreference_);
+            if (callbacks_.onCommand) callbacks_.onCommand(msg, {});
+        }
+        return;
+    }
     std::vector<std::wstring> files;
     if (type == "upload_files") {
         wil::com_ptr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
@@ -471,7 +485,7 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
             }
             return 0;
         case WM_SETTINGCHANGE:
-            ApplyNativeTitleBarTheme(hwnd);
+            ApplyNativeTitleBarTheme(hwnd, themePreference_);
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);

@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace sundeck::license {
 
@@ -16,6 +17,7 @@ public:
     explicit LicenseStore(std::filesystem::path filePath);
 
     [[nodiscard]] static LicenseStore Default();
+    [[nodiscard]] LicenseStore ForDevice(std::string_view serverId) const;
     [[nodiscard]] std::optional<StoredLicenseRecord> Load() const;
     void Save(const StoredLicenseRecord& record) const;
     void Clear() const;

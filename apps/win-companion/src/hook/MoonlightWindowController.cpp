@@ -8,6 +8,12 @@
 namespace sundeck::win {
 namespace {
 
+bool IsStreamWindow(HWND hwnd) {
+    wchar_t windowClass[32]{};
+    return ::GetClassNameW(hwnd, windowClass, ARRAYSIZE(windowClass)) > 0 &&
+           ::lstrcmpW(windowClass, L"SDL_app") == 0;
+}
+
 struct EnumContext {
     std::optional<MoonlightWindowInfo> best;
     HWND foreground = nullptr;
@@ -65,6 +71,7 @@ BOOL CALLBACK EnumMoonlightProc(HWND hwnd, LPARAM lParam) {
     info.visible = visible;
     info.minimized = minimized;
     info.foreground = (hwnd == ctx->foreground);
+    info.streaming = IsStreamWindow(hwnd);
     info.monitor = MonitorMetricsForWindow(hwnd);
 
     if (!ctx->best.has_value() || info.foreground || (ctx->best->minimized && !info.minimized)) {
@@ -77,6 +84,19 @@ BOOL CALLBACK EnumMoonlightProc(HWND hwnd, LPARAM lParam) {
 }
 
 }  // namespace
+
+bool HasMoonlightStream() {
+    BOOL found = FALSE;
+    ::EnumWindows([](HWND hwnd, LPARAM target) -> BOOL {
+        if ((::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) && IsStreamWindow(hwnd) &&
+            IsMoonlightWindow(hwnd)) {
+            *reinterpret_cast<BOOL*>(target) = TRUE;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    return found != FALSE;
+}
 
 std::optional<MoonlightWindowInfo> FindMoonlightWindow() {
     EnumContext ctx;

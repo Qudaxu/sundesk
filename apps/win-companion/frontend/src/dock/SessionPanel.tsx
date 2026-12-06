@@ -10,6 +10,7 @@ import {
 
 interface SessionPanelProps {
   state: SundeckState;
+  showSessionActions?: boolean;
 }
 
 function SessionSwitch({
@@ -40,7 +41,7 @@ function SessionSwitch({
   );
 }
 
-export function SessionPanel({ state }: SessionPanelProps) {
+export function SessionPanel({ state, showSessionActions = true }: SessionPanelProps) {
   const connected = state.sync_state === 'connected';
   const remote = state.remote_state;
   const preventSleep = remote?.prevent_sleep_enabled ?? false;
@@ -54,7 +55,7 @@ export function SessionPanel({ state }: SessionPanelProps) {
   };
 
   return (
-    <div className="sd-dock-surface w-[268px] rounded-[12px] p-3.5 text-[12px]">
+    <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
       <div className="pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
         <div className="font-medium">{state.server_name || 'Mac 主机'}</div>
         <div className="tabular-nums mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
@@ -91,15 +92,15 @@ export function SessionPanel({ state }: SessionPanelProps) {
       </div>
 
       <div className="space-y-1.5 pt-2.5" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-        <button
+        {showSessionActions && <button
           type="button"
           onClick={switchToWindows}
           className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2.5 font-medium transition-colors hover:bg-[var(--sd-bg-hover)]"
           style={{ background: 'var(--sd-bg-subtle)' }}
         >
           <AppWindow size={14} strokeWidth={1.75} />
-          <span>切回 Windows 桌面</span>
-        </button>
+          <span>返回控制端</span>
+        </button>}
 
         <button
           type="button"
@@ -111,7 +112,7 @@ export function SessionPanel({ state }: SessionPanelProps) {
           <span>打开 SunDeck 主控台</span>
         </button>
 
-        <button
+        {showSessionActions && <button
           type="button"
           onClick={disconnectRemote}
           className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2.5 font-medium transition-colors hover:bg-[var(--sd-bg-hover)]"
@@ -119,7 +120,7 @@ export function SessionPanel({ state }: SessionPanelProps) {
         >
           <Power size={14} strokeWidth={1.75} />
           <span>断开远程连接</span>
-        </button>
+        </button>}
       </div>
     </div>
   );

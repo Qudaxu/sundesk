@@ -3,6 +3,15 @@ import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
 import FloatingDockApp from './dock/FloatingDockApp';
+import { containsDraggedFiles } from './dock/dockHelpers';
+
+// Keep native file drops inside SunDeck's own transfer flow, including drops
+// on page margins or history rows that have no upload handler.
+const preventBrowserFileDrop = (event: DragEvent) => {
+  if (containsDraggedFiles(event.dataTransfer)) event.preventDefault();
+};
+document.addEventListener('dragover', preventBrowserFileDrop, true);
+document.addEventListener('drop', preventBrowserFileDrop, true);
 
 const isDockView = new URLSearchParams(window.location.search).get('view') === 'dock';
 if (isDockView) {

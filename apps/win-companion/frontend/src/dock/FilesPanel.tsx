@@ -14,19 +14,21 @@ import { formatBytes, friendlyTransferError, hasDroppedDirectory } from './dockH
 interface FilesPanelProps {
   state: SundeckState;
   externalFolderNotice?: boolean;
+  externalProNotice?: boolean;
 }
 
 type MergedTransfer =
   | { kind: 'download'; sortOrder: number; item: DownloadItem }
   | { kind: 'upload'; sortOrder: number; item: UploadItem };
 
-export function FilesPanel({ state, externalFolderNotice = false }: FilesPanelProps) {
+export function FilesPanel({ state, externalFolderNotice = false, externalProNotice = false }: FilesPanelProps) {
   const [dragOver, setDragOver] = useState(false);
   const [folderWarning, setFolderWarning] = useState(externalFolderNotice);
+  const [proDropBlocked, setProDropBlocked] = useState(false);
   useEffect(() => {
     if (externalFolderNotice) setFolderWarning(true);
   }, [externalFolderNotice]);
-  const uploadAllowed = state.license.capabilities.file_upload;
+  const uploadBlocked = state.license.strict_gate_enforced && !state.license.capabilities.file_upload;
 
   const recentTransfers: MergedTransfer[] = [
     ...state.downloads.map((item, idx) => ({
@@ -44,7 +46,10 @@ export function FilesPanel({ state, externalFolderNotice = false }: FilesPanelPr
     .slice(0, 5);
 
   return (
-    <div className="sd-dock-surface w-[328px] rounded-[12px] p-3.5 text-[12px]">
+    <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
+      {state.last_error && (
+        <p role="status" className="mb-2 text-[var(--sd-warning)]">{state.last_error}</p>
+      )}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -55,6 +60,11 @@ export function FilesPanel({ state, externalFolderNotice = false }: FilesPanelPr
         onDrop={(e) => {
           e.preventDefault();
           setDragOver(false);
+          if (uploadBlocked) {
+            setFolderWarning(false);
+            setProDropBlocked(true);
+            return;
+          }
           if (hasDroppedDirectory(e.dataTransfer)) {
             setFolderWarning(true);
             return;
@@ -73,20 +83,22 @@ export function FilesPanel({ state, externalFolderNotice = false }: FilesPanelPr
       >
         <div className="flex items-center gap-1.5 text-[12px]">
           <UploadCloud size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
-          <span>拖文件到此处发往 Mac，或</span>
+          <span>{uploadBlocked ? '文件互传需要 SunDeck Pro' : '拖文件到此处发往 Mac，或'}</span>
+          {!uploadBlocked && (
           <button
             type="button"
             onClick={chooseFiles}
             className="font-medium underline-offset-2 hover:underline"
             style={{ color: 'var(--sd-accent)' }}
           >
-            选择文件
+            选择并发送
           </button>
+          )}
         </div>
-        {!uploadAllowed && state.license.strict_gate_enforced ? (
+        {uploadBlocked ? (
           <div className="mt-1 flex items-center gap-1 text-[11px]" style={{ color: 'var(--sd-warning)' }}>
             <Lock size={11} strokeWidth={1.75} />
-            <span>文件发送需 Pro 授权</span>
+            {(externalProNotice || proDropBlocked) && <span role="status">文件未发送</span>}
             <button type="button" onClick={openSettingsWindow} className="underline">
               去激活
             </button>

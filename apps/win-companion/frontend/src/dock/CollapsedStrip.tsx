@@ -1,127 +1,101 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, type DragEvent } from 'react';
+import { SlidersHorizontal } from 'lucide-react';
 import { dockSetTopOffset } from '../bridge';
-import { hasDroppedDirectory } from './dockHelpers';
 
-interface CollapsedStripProps {
-  connected: boolean;
-  hasUnreadFiles: boolean;
-  onExpand: () => void;
-  onExpandFilesWithDrop: (files: File[], hasFolder: boolean) => void;
+interface Props {
+  visible: boolean;
+  expanded: boolean;
+  unread: boolean;
+  onReveal: () => void;
+  onToggle: () => void;
+  onDragState: (dragging: boolean) => void;
+  onFileDrag: (event: DragEvent, dropped: boolean) => void;
 }
 
-export function CollapsedStrip({
-  connected,
-  hasUnreadFiles,
-  onExpand,
-  onExpandFilesWithDrop,
-}: CollapsedStripProps) {
-  const [hovered, setHovered] = useState(false);
-  const [draggingVertically, setDraggingVertically] = useState(false);
-  const hoverTimerRef = useRef<number | null>(null);
-  const pointerRef = useRef<{ startScreenY: number; lastScreenY: number; moved: boolean } | null>(null);
+export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, onDragState, onFileDrag }: Props) {
+  const press = useRef<{
+    element: HTMLButtonElement;
+    start: number;
+    applied: number;
+    moved: boolean;
+    pointer: number;
+  } | null>(null);
 
   useEffect(() => {
-    return () => {
-      if (hoverTimerRef.current !== null) {
-        window.clearTimeout(hoverTimerRef.current);
+    const move = (event: PointerEvent) => {
+      const current = press.current;
+      if (!current || current.pointer !== event.pointerId) return;
+      const delta = Math.round(event.screenY - current.start);
+      if (!current.moved && Math.abs(delta) <= 4) return;
+      // WebView reports screenY in logical pixels. The native host scales the
+      // resulting offset against the monitor displaying the stream.
+      current.moved = true;
+      if (delta !== current.applied) {
+        dockSetTopOffset({ delta_y: delta - current.applied, persist: false });
+        current.applied = delta;
       }
     };
-  }, []);
 
-  const clearHoverTimer = () => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-  };
+    const finish = (event: PointerEvent) => {
+      const current = press.current;
+      if (!current || current.pointer !== event.pointerId) return;
+      press.current = null;
+      if (current.element.hasPointerCapture(event.pointerId)) {
+        current.element.releasePointerCapture(event.pointerId);
+      }
+      if (current.moved) dockSetTopOffset({ delta_y: 0, persist: true });
+      else if (event.type === 'pointerup') onToggle();
+      onDragState(false);
+    };
+
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('lostpointercapture', finish, true);
+    return () => {
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('lostpointercapture', finish, true);
+    };
+  }, [onToggle, onDragState]);
 
   return (
-    <div
-      className="flex h-[56px] w-[14px] items-center justify-end"
-      style={{ cursor: draggingVertically ? 'ns-resize' : 'pointer' }}
-      title="悬停或点击展开 SunDeck 控制坞；按住可上下拖动位置；拖入文件直接发往 Mac"
-      onMouseEnter={() => {
-        setHovered(true);
-        clearHoverTimer();
-        hoverTimerRef.current = window.setTimeout(() => {
-          onExpand();
-        }, 150);
+    <button
+      type="button"
+      aria-label="SunDeck 控制坞，可上下拖动"
+      aria-expanded={expanded}
+      data-dock-hit
+      className={visible
+        ? 'sd-dock-surface relative flex h-10 w-10 shrink-0 touch-none items-center justify-center rounded-[9px]'
+        : 'relative flex h-[52px] w-[8px] shrink-0 touch-none items-center justify-center'}
+      onPointerEnter={onReveal}
+      onFocus={onReveal}
+      onClick={(event) => { if (event.detail === 0) onToggle(); }}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || press.current) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        press.current = {
+          element: event.currentTarget, start: event.screenY, applied: 0,
+          moved: false, pointer: event.pointerId,
+        };
+        onDragState(true);
       }}
-      onMouseLeave={() => {
-        setHovered(false);
-        clearHoverTimer();
-      }}
-      onPointerDown={(e) => {
-        clearHoverTimer();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        pointerRef.current = { startScreenY: e.screenY, lastScreenY: e.screenY, moved: false };
-      }}
-      onPointerMove={(e) => {
-        if (!pointerRef.current) return;
-        const totalDelta = Math.abs(e.screenY - pointerRef.current.startScreenY);
-        if (totalDelta > 4) {
-          pointerRef.current.moved = true;
-          setDraggingVertically(true);
-          const stepDelta = Math.round(e.screenY - pointerRef.current.lastScreenY);
-          if (stepDelta !== 0) {
-            pointerRef.current.lastScreenY = e.screenY;
-            dockSetTopOffset({ delta_y: stepDelta });
-          }
-        }
-      }}
-      onPointerUp={(e) => {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-        const wasMoved = pointerRef.current?.moved ?? false;
-        pointerRef.current = null;
-        setDraggingVertically(false);
-        if (!wasMoved) {
-          onExpand();
-        }
-      }}
-      onDragEnter={(e) => {
-        e.preventDefault();
-        clearHoverTimer();
-        onExpandFilesWithDrop([], false);
-      }}
-      onDragOver={(e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'copy';
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        onExpandFilesWithDrop(Array.from(e.dataTransfer.files), hasDroppedDirectory(e.dataTransfer));
-      }}
+      onDragOver={(event) => onFileDrag(event, false)}
+      onDrop={(event) => onFileDrag(event, true)}
     >
-      <div
-        className="flex flex-col items-center justify-center gap-1 rounded-l-[6px] transition-all duration-150"
-        style={{
-          height: 48,
-          width: hovered || draggingVertically ? 10 : 7,
-          opacity: hovered || draggingVertically ? 0.96 : 0.42,
-          background: 'var(--sd-bg-dock)',
-          borderTop: '1px solid var(--sd-border-default)',
-          borderBottom: '1px solid var(--sd-border-default)',
-          borderLeft: '1px solid var(--sd-border-default)',
-          boxShadow: '0 2px 8px rgba(0, 0, 0, 0.28)',
-        }}
-      >
+      {visible ? <SlidersHorizontal size={17} /> : (
         <span
-          className="size-[4px] rounded-full"
-          style={{
-            background: hasUnreadFiles
-              ? 'var(--sd-accent)'
-              : connected
-                ? 'var(--sd-success)'
-                : 'var(--sd-warning)',
-          }}
+          aria-hidden="true"
+          data-dock-grip
+          className="h-9 w-1.5 rounded-full border border-[var(--sd-bg-surface)] bg-[var(--sd-text-secondary)]"
         />
-        <span
-          className="h-[12px] w-[2px] rounded-full"
-          style={{ background: 'var(--sd-text-tertiary)' }}
-        />
-      </div>
-    </div>
+      )}
+      {unread && (
+        <span className={`absolute top-1 rounded-full bg-[var(--sd-accent)] ${
+          visible ? 'right-1 size-1.5' : 'right-0.5 size-1'
+        }`} />
+      )}
+    </button>
   );
 }

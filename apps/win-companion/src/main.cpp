@@ -80,12 +80,16 @@ struct AppContext {
     HotkeySettings hotkey;
     bool moonlightFocused = false;
     bool moonlightRunning = false;
+    bool moonlightStreaming = false;
     bool moonlightMinimized = false;
     bool moonlightOptimized = false;
     bool clipboardPaused = false;
+    bool strictLicenseEnabled = false;
+    bool strictLicenseForced = false;
     bool dockEnabled = true;
     int dockTopOffset = sundeck::win::kDockDefaultTopOffset;
     bool dockPinnedForDialog = false;
+    sundeck::win::DockMonitorMetrics dockMonitor;
     bool paired = false;
     std::string syncState = "disconnected";
     std::optional<int> rttMs;
@@ -94,9 +98,16 @@ struct AppContext {
     std::uint16_t port = 48100;
     std::string certSha256;
     std::string clientId;
+    std::string activeDeviceId;
+    nlohmann::json pairedDevices = nlohmann::json::array();
+    std::string pairingResult;
+    bool deviceChanging = false;
+    bool legacyLicenseAvailable = false;
     std::string inboxPath;
     std::string lastError;
     std::string lastErrorCode;
+    unsigned openLicenseRequest = 0;
+    std::string themePreference;
     bool onboardingCompleted = false;
     std::optional<bool> onboardingSunshineReachable;
     bool onboardingProbeInFlight = false;
@@ -164,6 +175,15 @@ std::filesystem::path LocalAppDataSunDeck() {
         return std::filesystem::path(L"C:\\SunDeck");
     }
     return std::filesystem::path(base) / L"SunDeck";
+}
+
+bool HasStrictLicenseInstallMarker() {
+    wchar_t executable[MAX_PATH]{};
+    const DWORD length = ::GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+    if (length == 0 || length >= ARRAYSIZE(executable)) return false;
+    const auto marker = std::filesystem::path(executable).parent_path() / L"strict-license.enforced";
+    std::error_code error;
+    return std::filesystem::is_regular_file(marker, error);
 }
 
 std::wstring Utf8ToWide(std::string_view utf8) {
@@ -238,8 +258,17 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
             {"rtt_ms", rttMs ? nlohmann::json(*rttMs) : nlohmann::json(nullptr)},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
+            {"open_license_request", openLicenseRequest},
+            {"theme_preference", themePreference.empty() ? nlohmann::json(nullptr)
+                                                          : nlohmann::json(themePreference)},
+            {"strict_license_forced", strictLicenseForced},
+            {"paired_devices", pairedDevices}, {"active_device_id", activeDeviceId},
+            {"pairing_result", pairingResult}, {"legacy_license_available", legacyLicenseAvailable},
             {"moonlight_focused", moonlightFocused},
             {"moonlight_running", moonlightRunning},
+            {"moonlight_streaming", moonlightStreaming},
+            {"dock_monitor_width", ::MulDiv(dockMonitor.right - dockMonitor.left, 96, dockMonitor.dpi)},
+            {"dock_monitor_height", ::MulDiv(dockMonitor.bottom - dockMonitor.top, 96, dockMonitor.dpi)},
             {"moonlight_minimized", moonlightMinimized},
             {"moonlight_installed", !moonlightPath.empty()},
             {"moonlight_path", PathToUtf8(moonlightPath)},
@@ -299,8 +328,9 @@ nlohmann::json AppContext::BuildStateJson() const {
             }}};
 }
 
-void SaveSettings(const AppContext& ctx) {
+bool SaveSettings(const AppContext& ctx) {
     const nlohmann::json value = {{"clipboard_paused", ctx.clipboardPaused},
+                                  {"strict_license_enabled", ctx.strictLicenseEnabled},
                                   {"dock_enabled", ctx.dockEnabled},
                                   {"dock_top_offset", ctx.dockTopOffset},
                                   {"moonlight_path", PathToUtf8(ctx.moonlightPath)},
@@ -319,10 +349,10 @@ void SaveSettings(const AppContext& ctx) {
         std::ofstream output(temporary, std::ios::trunc);
         output << value.dump(2);
         output.flush();
-        if (!output) return;
+        if (!output) return false;
     }
-    ::MoveFileExW(temporary.c_str(), ctx.settingsPath.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    return ::MoveFileExW(temporary.c_str(), ctx.settingsPath.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
 void LoadSettings(AppContext& ctx) {
@@ -331,6 +361,10 @@ void LoadSettings(AppContext& ctx) {
     try {
         const auto value = nlohmann::json::parse(input);
         ctx.clipboardPaused = value.value("clipboard_paused", false);
+        if (const auto strict = value.find("strict_license_enabled");
+            strict != value.end() && strict->is_boolean()) {
+            ctx.strictLicenseEnabled = strict->get<bool>();
+        }
         ctx.dockEnabled = value.value("dock_enabled", true);
         ctx.dockTopOffset = std::max(sundeck::win::kDockDefaultTopOffset,
                                      value.value("dock_top_offset", sundeck::win::kDockDefaultTopOffset));
@@ -376,7 +410,7 @@ void RefreshUi(AppContext& ctx) {
 
 void SyncDockVisibility(AppContext& ctx) {
     if (!ctx.dock) return;
-    const bool shouldShow = ctx.dockEnabled && ctx.moonlightRunning &&
+    const bool shouldShow = ctx.dockEnabled && ctx.moonlightStreaming &&
                             !ctx.moonlightMinimized &&
                             (ctx.moonlightFocused || ctx.dockPinnedForDialog);
     if (!shouldShow) {
@@ -423,18 +457,65 @@ void ChooseMoonlightPath(AppContext& ctx) {
     RefreshUi(ctx);
 }
 
-void EnqueueFiles(AppContext& ctx, const std::vector<std::wstring>& files) {
+void OpenSettingsNow(AppContext& ctx);
+
+bool CheckFileSend(AppContext& ctx, bool showDialog) {
+    if (ctx.deviceChanging) {
+        ctx.lastErrorCode = "DEVICE_BUSY";
+        ctx.lastError = "正在更新配对设备。请稍后再发送文件。";
+    } else if (!ctx.paired) {
+        ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
+        ctx.lastError = "请先配对一台 Mac，再发送文件。";
+    } else if (!ctx.sync->CanUploadFiles()) {
+        ctx.lastErrorCode = "LICENSE_PRO_REQUIRED";
+        ctx.lastError = "文件互传需要 SunDeck Pro。";
+    } else if (ctx.syncState != "connected") {
+        ctx.lastErrorCode = "NETWORK_UNAVAILABLE";
+        ctx.lastError = "当前 Mac 离线。重新连接后再发送文件。";
+    } else {
+        return true;
+    }
+    RefreshUi(ctx);
+    if (showDialog) {
+        if (ctx.lastErrorCode == "LICENSE_PRO_REQUIRED") {
+            if (::MessageBoxW(ctx.window, L"文件互传需要 SunDeck Pro。要打开授权页吗？",
+                              L"SunDeck", MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES) {
+                ++ctx.openLicenseRequest;
+                OpenSettingsNow(ctx);
+                RefreshUi(ctx);
+            }
+        } else {
+            ::MessageBoxW(ctx.window, Utf8ToWide(ctx.lastError).c_str(), L"SunDeck",
+                          MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        }
+    }
+    return false;
+}
+
+void EnqueueFiles(AppContext& ctx, const std::vector<std::wstring>& files, bool showDialog = false) {
+    if (files.empty() || !CheckFileSend(ctx, showDialog)) return;
     std::vector<std::filesystem::path> paths;
     for (const auto& file : files) paths.emplace_back(file);
     if (ctx.sync && !paths.empty()) ctx.sync->EnqueueFiles(std::move(paths));
 }
 
 void SendFilesWithDialog(AppContext& ctx) {
+    if (!CheckFileSend(ctx, true)) return;
+    const auto generation = ctx.sync->DeviceGeneration();
     ctx.dockPinnedForDialog = true;
     const auto chosen = sundeck::win::ChooseFilesWithDialog(ctx.window);
     ctx.dockPinnedForDialog = false;
-    EnqueueFiles(ctx, chosen);
+    if (generation == ctx.sync->DeviceGeneration()) EnqueueFiles(ctx, chosen, true);
     SyncDockVisibility(ctx);
+}
+
+bool CheckDeviceChange(AppContext& ctx) {
+    if (!ctx.deviceChanging && !ctx.streamLaunching && !sundeck::win::HasMoonlightStream()) return true;
+    ctx.lastErrorCode = "DEVICE_BUSY";
+    ctx.lastError = ctx.deviceChanging ? "正在更新设备，请稍后再试。"
+                                     : "请先结束当前 Moonlight 串流，再添加、切换或移除当前设备。";
+    RefreshUi(ctx);
+    return false;
 }
 
 bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
@@ -472,7 +553,6 @@ bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
     return true;
 }
 
-void OpenSettingsNow(AppContext& ctx);
 
 void PostMainTask(AppContext& ctx, std::function<void()> task) {
     if (ctx.shuttingDown.load() || !::IsWindow(ctx.window)) return;
@@ -655,6 +735,12 @@ void RunTailscaleInstallOrLaunch(AppContext& ctx) {
 
 void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     if (ctx.streamLaunching) return;
+    if (ctx.deviceChanging) {
+        ctx.lastErrorCode = "DEVICE_BUSY";
+        ctx.lastError = "正在更新设备，请稍后再连接远程画面。";
+        RefreshUi(ctx);
+        return;
+    }
     if (ctx.moonlightPath.empty()) {
         if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
             ctx.moonlightPath = *detected;
@@ -751,15 +837,36 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
     try {
         const auto type = message.at("type").get<std::string>();
         if (type == "pair_uri") {
-            ctx.sync->PairWithUri(message.at("uri").get<std::string>());
+            if (!CheckDeviceChange(ctx)) return;
+            const auto uri = message.at("uri").get<std::string>();
+            ctx.deviceChanging = true;
+            ctx.sync->PairWithUri(uri);
         } else if (type == "pair_manual") {
-            ctx.sync->PairManual(message.at("host").get<std::string>(),
-                                 message.value("port", static_cast<std::uint16_t>(48100)),
-                                 message.at("pin").get<std::string>());
-        } else if (type == "unpair") {
-            ctx.sync->Unpair();
+            if (!CheckDeviceChange(ctx)) return;
+            const auto host = message.at("host").get<std::string>();
+            const auto port = message.value("port", static_cast<std::uint16_t>(48100));
+            const auto pin = message.at("pin").get<std::string>();
+            ctx.deviceChanging = true;
+            ctx.sync->PairManual(host, port, pin);
+        } else if (type == "select_device") {
+            const auto id = message.at("id").get<std::string>();
+            if (CheckDeviceChange(ctx)) {
+                ctx.deviceChanging = true;
+                ctx.sync->SelectDevice(id);
+            }
+        } else if (type == "remove_device") {
+            const auto id = message.at("id").get<std::string>();
+            if (!ctx.deviceChanging && (id != ctx.activeDeviceId || CheckDeviceChange(ctx))) {
+                ctx.deviceChanging = true;
+                ctx.sync->RemoveDevice(id);
+            }
+        } else if (type == "bind_legacy_license") {
+            ctx.sync->BindLegacyLicense();
         } else if (type == "set_clipboard_paused") {
             SetClipboardPaused(ctx, message.at("paused").get<bool>());
+        } else if (type == "set_native_theme") {
+            ctx.themePreference = message.at("theme").get<std::string>();
+            RefreshUi(ctx);
         } else if (type == "upload_files") {
             EnqueueFiles(ctx, files);
         } else if (type == "choose_files") {
@@ -833,6 +940,20 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             ctx.sync->ImportManualLicense(message.at("key").get<std::string>());
         } else if (type == "clear_license") {
             ctx.sync->ClearLocalLicense();
+        } else if (type == "set_strict_license") {
+            if (ctx.strictLicenseForced) return;
+            const bool enabled = message.at("enabled").get<bool>();
+            const bool previous = ctx.strictLicenseEnabled;
+            ctx.strictLicenseEnabled = enabled;
+            if (SaveSettings(ctx)) {
+                ctx.licenseFeedback = nullptr;
+                ctx.sync->SetStrictLicenseEnforcement(enabled);
+                sundeck::log::Log()->info("Windows license enforcement strict={}", enabled);
+            } else {
+                ctx.strictLicenseEnabled = previous;
+                ctx.licenseFeedback = {{"ok", false}, {"message", "无法保存严格授权门控设置。"}};
+            }
+            RefreshUi(ctx);
         } else if (type == "refresh_status") {
             ctx.sync->RefreshServerStatus();
         } else if (type == "start_moonlight_install") {
@@ -914,7 +1035,7 @@ void OpenSettingsNow(AppContext& ctx) {
         HandleUiCommand(ctx, message, files);
     };
     ctx.settings = std::make_unique<sundeck::win::SettingsWindow>(std::move(callbacks));
-    if (!ctx.settings->Create(ctx.instance)) {
+    if (!ctx.settings->Create(ctx.instance, LocalAppDataSunDeck() / L"WebView2")) {
         ctx.settings.reset();
         ctx.tray.ShowBalloon(L"设置页打开失败", L"WebView2 Runtime 或 ui 资源缺失，详见日志");
     }
@@ -936,7 +1057,28 @@ nlohmann::json* FindDownload(AppContext& ctx, const std::string& id) {
 
 void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     const auto type = event.value("type", "");
-    if (type == "credentials") {
+    if (type == "devices") {
+        ctx.pairedDevices = event.at("devices");
+        ctx.legacyLicenseAvailable = event.value("legacy_license_available", false);
+    } else if (type == "pairing_result") {
+        ctx.pairingResult = event.value("status", "");
+        if (ctx.pairingResult != "pairing") ctx.deviceChanging = false;
+    } else if (type == "device_action_done") {
+        ctx.deviceChanging = false;
+    } else if (type == "credentials") {
+        ctx.activeDeviceId = event.value("server_id", "");
+        ctx.syncState = "disconnected";
+        ctx.rttMs.reset();
+        ctx.networkProfile = nullptr;
+        ctx.remoteState = nullptr;
+        ctx.remoteControlFeedback = nullptr;
+        ctx.licenseFeedback = nullptr;
+        ctx.lastClipboard = nullptr;
+        ctx.uploads = nlohmann::json::array();
+        ctx.downloads = nlohmann::json::array();
+        ctx.onboardingSunshineReachable.reset();
+        ctx.lastError.clear();
+        ctx.lastErrorCode.clear();
         ctx.paired = event.value("paired", false);
         if (ctx.paired) {
             ctx.serverName = event.value("server_name", "");
@@ -1119,11 +1261,14 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         case sundeck::win::WM_SUNDECK_SYNC_EVENT: {
             std::unique_ptr<nlohmann::json> event(reinterpret_cast<nlohmann::json*>(lParam));
-            HandleSyncEvent(*ctx, *event);
+            if (event->value("device_generation", std::uint64_t{0}) == ctx->sync->DeviceGeneration()) {
+                HandleSyncEvent(*ctx, *event);
+            }
             return 0;
         }
         case sundeck::win::WM_SUNDECK_REMOTE_TEXT: {
             std::unique_ptr<RemoteTextPayload> payload(reinterpret_cast<RemoteTextPayload*>(lParam));
+            if (wParam != ctx->sync->DeviceGeneration()) return 1;
             try {
                 ctx->clipboard.ApplyRemoteText(payload->text, payload->sha256);
                 return 0;
@@ -1133,6 +1278,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         case sundeck::win::WM_SUNDECK_REMOTE_IMAGE: {
             std::unique_ptr<RemoteImagePayload> payload(reinterpret_cast<RemoteImagePayload*>(lParam));
+            if (wParam != ctx->sync->DeviceGeneration()) return 1;
             try {
                 ctx->clipboard.ApplyRemoteImage(payload->bytes, payload->mime, payload->sha256);
                 return 0;
@@ -1150,13 +1296,18 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         case WM_HOTKEY:
             if (wParam == sundeck::win::kFileHotkeyId) {
-                EnqueueFiles(*ctx, sundeck::win::ExplorerSelectionOrDialog(hwnd));
+                if (CheckFileSend(*ctx, true)) {
+                    const auto generation = ctx->sync->DeviceGeneration();
+                    const auto files = sundeck::win::ExplorerSelectionOrDialog(hwnd);
+                    if (generation == ctx->sync->DeviceGeneration()) EnqueueFiles(*ctx, files, true);
+                }
             }
             return 0;
         case WM_TIMER:
             if (wParam == kFocusTimer) {
                 const auto moonlightInfo = sundeck::win::FindMoonlightWindow();
                 const bool running = moonlightInfo.has_value();
+                const bool streaming = moonlightInfo && moonlightInfo->streaming;
                 const bool minimized = moonlightInfo.has_value() ? moonlightInfo->minimized : false;
                 const bool focused = moonlightInfo.has_value() ? moonlightInfo->foreground : false;
 
@@ -1166,16 +1317,20 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         SaveSettings(*ctx);
                     }
                 }
-                if (moonlightInfo.has_value() && ctx->dock) {
+                const bool monitorChanged = moonlightInfo && ctx->dockMonitor != moonlightInfo->monitor;
+                if (monitorChanged && ctx->dock) {
+                    ctx->dockMonitor = moonlightInfo->monitor;
                     ctx->dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx->dockTopOffset);
                 }
 
-                const bool changed = (running != ctx->moonlightRunning) ||
+                const bool changed = monitorChanged || (running != ctx->moonlightRunning) ||
+                                     (streaming != ctx->moonlightStreaming) ||
                                      (minimized != ctx->moonlightMinimized) ||
                                      (focused != ctx->moonlightFocused);
                 ctx->moonlightRunning = running;
                 ctx->moonlightMinimized = minimized;
                 ctx->moonlightFocused = focused;
+                ctx->moonlightStreaming = streaming;
                 SyncDockVisibility(*ctx);
                 if (changed) {
                     RefreshUi(*ctx);
@@ -1235,6 +1390,8 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     sundeck::log::Log()->info("SunDeck Win Companion starting (Phase 3)");
     LoadSettings(ctx);
+    ctx.strictLicenseForced = HasStrictLicenseInstallMarker() ||
+                              sundeck::license::IsStrictLicenseEnforcementEnabled();
     ctx.monitorMetrics = sundeck::setup::MoonlightConfigurator::ReadPrimaryMonitorMetrics();
     ctx.gpuCapability = sundeck::setup::DetectGpuDecodeCapability();
     ctx.moonlightBackupExists = sundeck::setup::MoonlightConfigurator::Default().HasBackup();
@@ -1277,31 +1434,34 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
             delete copy;
         }
     };
-    callbacks.onRemoteText = [&ctx](const std::string& text, const std::string& sha256) {
+    callbacks.onRemoteText = [&ctx](const std::string& text, const std::string& sha256, std::uint64_t generation) {
         auto* payload = new RemoteTextPayload{text, sha256};
         if (!::IsWindow(ctx.window)) {
             delete payload;
             throw std::runtime_error("main window is unavailable");
         }
-        if (::SendMessageW(ctx.window, sundeck::win::WM_SUNDECK_REMOTE_TEXT, 0,
+        if (::SendMessageW(ctx.window, sundeck::win::WM_SUNDECK_REMOTE_TEXT, static_cast<WPARAM>(generation),
                            reinterpret_cast<LPARAM>(payload)) != 0) {
             throw std::runtime_error("Windows rejected remote text clipboard");
         }
     };
     callbacks.onRemoteImage = [&ctx](const std::vector<std::byte>& bytes,
-                                     const std::string& mime, const std::string& sha256) {
+                                     const std::string& mime, const std::string& sha256, std::uint64_t generation) {
         auto* payload = new RemoteImagePayload{bytes, mime, sha256};
         if (!::IsWindow(ctx.window)) {
             delete payload;
             throw std::runtime_error("main window is unavailable");
         }
-        if (::SendMessageW(ctx.window, sundeck::win::WM_SUNDECK_REMOTE_IMAGE, 0,
+        if (::SendMessageW(ctx.window, sundeck::win::WM_SUNDECK_REMOTE_IMAGE, static_cast<WPARAM>(generation),
                            reinterpret_cast<LPARAM>(payload)) != 0) {
             throw std::runtime_error("Windows rejected remote image clipboard");
         }
     };
     ctx.sync = std::make_unique<sundeck::sync::SyncClientService>(
         sundeck::sync::CredentialStore::Default(), std::move(callbacks));
+    ctx.sync->SetStrictLicenseEnforcement(ctx.strictLicenseForced || ctx.strictLicenseEnabled);
+    sundeck::log::Log()->info("Windows license enforcement strict={}",
+                              ctx.strictLicenseForced || ctx.strictLicenseEnabled);
     ctx.clipboard.SetPaused(ctx.clipboardPaused);
     ctx.sync->SetClipboardPaused(ctx.clipboardPaused);
     if (!ctx.clipboard.Start(ctx.window,
@@ -1315,13 +1475,15 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
                                      const std::vector<std::wstring>& files) {
         HandleUiCommand(ctx, message, files);
     };
-    dockCallbacks.onTopOffsetChanged = [&ctx](int newTopOffset) {
+    dockCallbacks.onTopOffsetChanged = [&ctx](int newTopOffset, bool persist) {
         ctx.dockTopOffset = newTopOffset;
-        SaveSettings(ctx);
-        RefreshUi(ctx);
+        if (persist) {
+            SaveSettings(ctx);
+            RefreshUi(ctx);
+        }
     };
     ctx.dock = std::make_unique<sundeck::win::FloatingDockWindow>(std::move(dockCallbacks));
-    if (!ctx.dock->Create(instance)) {
+    if (!ctx.dock->Create(instance, LocalAppDataSunDeck() / L"WebView2")) {
         sundeck::log::Log()->error("floating dock creation failed");
     }
     (void)ApplyHotkey(ctx, ctx.hotkey);
@@ -1329,9 +1491,11 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     ctx.sync->Start();
     if (const auto moonlightInfo = sundeck::win::FindMoonlightWindow()) {
         ctx.moonlightRunning = true;
+        ctx.moonlightStreaming = moonlightInfo->streaming;
         ctx.moonlightMinimized = moonlightInfo->minimized;
         ctx.moonlightFocused = moonlightInfo->foreground;
-        if (ctx.dock) ctx.dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx.dockTopOffset);
+        ctx.dockMonitor = moonlightInfo->monitor;
+        if (ctx.dock) ctx.dock->SetMonitorAndTopOffset(ctx.dockMonitor, ctx.dockTopOffset);
     }
     SyncDockVisibility(ctx);
     ::SetTimer(ctx.window, kFocusTimer, 200, nullptr);

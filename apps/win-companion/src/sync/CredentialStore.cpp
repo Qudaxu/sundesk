@@ -28,6 +28,34 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+SyncCredentials DecodeDevice(const nlohmann::json& value) {
+    SyncCredentials result;
+    result.token = value.at("token").get<std::string>();
+    result.server_id = value.at("server_id").get<std::string>();
+    result.server_name = value.at("server_name").get<std::string>();
+    result.host = value.at("host").get<std::string>();
+    result.port = value.at("port").get<std::uint16_t>();
+    result.cert_sha256 = value.at("cert_sha256").get<std::string>();
+    result.client_id = value.at("client_id").get<std::string>();
+    if (const auto profile = value.find("network_profile"); profile != value.end() && !profile->is_null()) {
+        result.network_profile = NetworkProfileFromJson(*profile);
+    }
+    Require(result.token.size() >= 43 && result.token.size() <= 128, "invalid stored token");
+    Require(Sha256::IsLowerHexDigest(result.cert_sha256), "invalid stored certificate fingerprint");
+    Require(!result.server_id.empty() && !result.client_id.empty(), "invalid stored device identifiers");
+    (void)ParsePairingTarget(result.host);
+    return result;
+}
+
+nlohmann::json EncodeDevice(const SyncCredentials& credentials) {
+    nlohmann::json value = {{"token", credentials.token}, {"server_id", credentials.server_id},
+                            {"server_name", credentials.server_name}, {"host", credentials.host},
+                            {"port", credentials.port}, {"cert_sha256", credentials.cert_sha256},
+                            {"client_id", credentials.client_id}};
+    if (credentials.network_profile) value["network_profile"] = ToJson(*credentials.network_profile);
+    return value;
+}
+
 }  // namespace
 
 PairingTarget SyncCredentials::Target() const { return {host, port}; }
@@ -38,11 +66,14 @@ CredentialStore CredentialStore::Default() {
     return CredentialStore(LocalAppData() / L"sync_credentials.dat");
 }
 
-std::optional<SyncCredentials> CredentialStore::Load() const {
+SavedDevices CredentialStore::Load() const {
     std::ifstream input(filePath_, std::ios::binary | std::ios::ate);
-    if (!input) return std::nullopt;
+    if (!input) {
+        if (std::filesystem::exists(filePath_)) throw std::runtime_error("failed to open sync credentials");
+        return {};
+    }
     const auto end = input.tellg();
-    if (end <= 0) return std::nullopt;
+    Require(end > 0 && end <= 4 * 1024 * 1024, "invalid credential store size");
     std::vector<char> encrypted(static_cast<std::size_t>(end));
     input.seekg(0);
     input.read(encrypted.data(), end);
@@ -59,40 +90,39 @@ std::optional<SyncCredentials> CredentialStore::Load() const {
     ::SecureZeroMemory(plainBlob.pbData, plainBlob.cbData);
     ::LocalFree(plainBlob.pbData);
 
-    const auto value = nlohmann::json::parse(plain);
+    const auto value = nlohmann::json::parse(plain, nullptr, false);
     ::SecureZeroMemory(plain.data(), plain.size());
-    SyncCredentials result;
-    result.token = value.at("token").get<std::string>();
-    result.server_id = value.at("server_id").get<std::string>();
-    result.server_name = value.at("server_name").get<std::string>();
-    result.host = value.at("host").get<std::string>();
-    result.port = value.at("port").get<std::uint16_t>();
-    result.cert_sha256 = value.at("cert_sha256").get<std::string>();
-    result.client_id = value.at("client_id").get<std::string>();
-    if (value.contains("network_profile") && !value.at("network_profile").is_null()) {
-        result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
+    Require(value.is_object(), "invalid credential store");
+    SavedDevices result;
+    if (!value.contains("version")) {
+        auto device = DecodeDevice(value);
+        result.activeId = device.server_id;
+        result.devices.emplace(result.activeId, std::move(device));
+        result.legacy = true;
+        return result;
     }
-    Require(result.token.size() >= 43 && result.token.size() <= 128, "invalid stored token");
-    Require(Sha256::IsLowerHexDigest(result.cert_sha256), "invalid stored certificate fingerprint");
-    Require(!result.server_id.empty() && !result.client_id.empty(), "invalid stored device identifiers");
-    (void)ParsePairingTarget(result.host);
+    Require(value.at("version") == 2 && value.at("devices").is_array(), "unsupported credential store");
+    result.activeId = value.at("active_id").get<std::string>();
+    result.legacyLicenseTarget = value.value("legacy_license_target", "");
+    for (const auto& entry : value.at("devices")) {
+        auto device = DecodeDevice(entry);
+        const auto serverId = device.server_id;
+        Require(result.devices.emplace(serverId, std::move(device)).second, "duplicate stored device");
+    }
+    Require(result.activeId.empty() || result.devices.contains(result.activeId), "unknown active device");
     return result;
 }
 
-void CredentialStore::Save(const SyncCredentials& credentials) const {
-    Require(credentials.token.size() >= 43, "invalid pairing token");
-    Require(Sha256::IsLowerHexDigest(credentials.cert_sha256), "invalid certificate fingerprint");
-    nlohmann::json value = {{"token", credentials.token},
-                            {"server_id", credentials.server_id},
-                            {"server_name", credentials.server_name},
-                            {"host", credentials.host},
-                            {"port", credentials.port},
-                            {"cert_sha256", credentials.cert_sha256},
-                            {"client_id", credentials.client_id}};
-    if (credentials.network_profile) {
-        value["network_profile"] = ToJson(*credentials.network_profile);
+void CredentialStore::Save(const SavedDevices& devices) const {
+    Require(devices.activeId.empty() || devices.devices.contains(devices.activeId), "unknown active device");
+    auto entries = nlohmann::json::array();
+    for (const auto& [id, device] : devices.devices) {
+        Require(id == device.server_id, "invalid device identifier");
+        entries.push_back(EncodeDevice(device));
     }
-    auto plain = value.dump();
+    auto plain = nlohmann::json{{"version", 2}, {"active_id", devices.activeId},
+                                {"legacy_license_target", devices.legacyLicenseTarget},
+                                {"devices", std::move(entries)}}.dump();
     DATA_BLOB plainBlob{static_cast<DWORD>(plain.size()),
                         reinterpret_cast<BYTE*>(plain.data())};
     DATA_BLOB encryptedBlob{};
@@ -124,12 +154,6 @@ void CredentialStore::Save(const SyncCredentials& credentials) const {
         std::filesystem::remove(temporary, ec);
         throw std::runtime_error("failed to atomically replace encrypted credentials");
     }
-}
-
-void CredentialStore::Clear() const {
-    std::error_code ec;
-    std::filesystem::remove(filePath_, ec);
-    if (ec) throw std::runtime_error("failed to remove sync credentials");
 }
 
 std::string CredentialStore::NewUuid() {

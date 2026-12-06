@@ -74,7 +74,8 @@ std::vector<std::wstring> SelectedExplorerFiles() {
 namespace {
 
 std::vector<std::wstring> ChooseFilesWithDialogImpl(
-    HWND owner, const wchar_t* title, bool allowMultiple, const COMDLG_FILTERSPEC* filter) {
+    HWND owner, const wchar_t* title, const wchar_t* confirmLabel,
+    bool allowMultiple, const COMDLG_FILTERSPEC* filter) {
     std::vector<std::wstring> files;
     wil::com_ptr<IFileOpenDialog> dialog;
     if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -87,6 +88,7 @@ std::vector<std::wstring> ChooseFilesWithDialogImpl(
     if (allowMultiple) options |= FOS_ALLOWMULTISELECT;
     if (FAILED(dialog->SetOptions(options)) ||
         FAILED(dialog->SetTitle(title)) ||
+        (confirmLabel != nullptr && FAILED(dialog->SetOkButtonLabel(confirmLabel))) ||
         (filter != nullptr && FAILED(dialog->SetFileTypes(1, filter))) ||
         FAILED(dialog->Show(owner))) {
         return files;
@@ -110,12 +112,12 @@ std::vector<std::wstring> ChooseFilesWithDialogImpl(
 }  // namespace
 
 std::vector<std::wstring> ChooseFilesWithDialog(HWND owner) {
-    return ChooseFilesWithDialogImpl(owner, L"发送文件到 Mac", true, nullptr);
+    return ChooseFilesWithDialogImpl(owner, L"发送文件到 Mac", L"发送", true, nullptr);
 }
 
 std::wstring ChooseMoonlightExecutableWithDialog(HWND owner) {
     const COMDLG_FILTERSPEC filter{L"Moonlight 客户端", L"Moonlight.exe"};
-    auto files = ChooseFilesWithDialogImpl(owner, L"选择 Moonlight.exe", false, &filter);
+    auto files = ChooseFilesWithDialogImpl(owner, L"选择 Moonlight.exe", nullptr, false, &filter);
     if (files.empty() || !IsMoonlightExecutablePath(files.front())) return {};
     return files.front();
 }

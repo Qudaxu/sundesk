@@ -461,7 +461,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             <div>
               <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">一切准备就绪！</h2>
               <p className="mt-1 text-xs leading-relaxed text-[var(--sd-text-secondary)]">
-                进入全屏远程桌面后，把鼠标移至屏幕<strong className="text-[var(--sd-text-primary)]">右上角微弱竖条</strong>，即可呼出悬浮控制坞调节清晰度、切换键位、收发文件或一键切回 Windows。
+                进入全屏远程桌面后，将鼠标移到<strong className="text-[var(--sd-text-primary)]">屏幕右侧的把手</strong>，点击出现的按钮打开控制坞。你可以调整清晰度、切换键位、收发文件或返回控制端。
               </p>
               <p className="mt-1 text-xs text-[var(--sd-text-secondary)]">
                 若 Moonlight 捕获了鼠标，按 Ctrl+Alt+Shift+Z 释放，再操作控制坞。

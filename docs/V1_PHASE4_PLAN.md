@@ -88,10 +88,11 @@
 
 ---
 
-## 4. 验收清单（DoD）
+## 4. 验收结果（DoD）
 
-- [ ] Mac：`./scripts/build-mac.sh --dmg` 通过，`SunDeckCoreTests` ≥ 91/91、`SunDeckCLITests` ≥ 3/3，DMG 可挂载并含 `/Applications` 入口。
-- [ ] Win 前端：`npx tsc --noEmit && npm run build` 零错误，单测 ≥ 4/4。
-- [ ] Win C++（Windows 机验收）：`scripts\build-win.ps1` `/W4 /utf-8 /permissive-` 零错误，CTest ≥ 63/63，`scripts\package-win.ps1` 产出安装包并完成安装/卸载实测。
-- [ ] 协议与合规：11/11 Schema 通过；跨端公钥一致性校验通过；零新增非白名单依赖；零 GPL 源码/二进制；Win 零 Hook。
-- [ ] 双端实机视觉与严格门控验收通过。
+- [x] Mac：`./scripts/build-mac.sh --dmg` 通过，核心测试 97/97、CLI 3/3，DMG 校验通过。
+- [x] Windows 前端：TypeScript、Vite 构建通过，单测 4/4。
+- [x] Windows 原生：MSVC Release 使用 `/W4 /utf-8 /permissive-` 构建通过，Catch2 65/65。Inno Setup 生成验收包，本机安装和卸载通过。
+- [x] 协议与合规：11/11 Schema 校验通过，跨端默认公钥一致。未新增第三方依赖，Windows 保持只读进程观察和零键盘钩子。
+- [x] 用户确认 Mac 与 Windows 端实机体验验收完成，严格 Free 拦截已复验。
+- [ ] 正式包 Pro 双端文件和图片实传、双 Mac 真实主机切换，以及正式签名分发，见 [Phase 4 验收记录](./V1_PHASE4_HANDOFF.md)。

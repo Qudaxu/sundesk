@@ -1,8 +1,10 @@
-# SunDeck V1.0 Phase 4 交付报告与 Windows 机验收交接清单
+# SunDeck V1.0 Phase 4 交付与验收记录
 
 > **阶段**：Phase 4 — “小而美”全端 UI 视觉重做与商业化内测发版准备  
 > **版本号**：`1.0.0-beta.1`  
 > **日期**：2026-12-06  
+> **状态**：用户已确认 Mac 和 Windows 端实机体验验收完成。正式授权与发布检查见 §3.3。
+>
 > **前置基线**：`e64a752`（Phase 3 闭环 `7630f5a` + Mac TCC/光标守护/签名修复）  
 > **实施依据**：[V1_PHASE4_PLAN.md](./V1_PHASE4_PLAN.md)、[V1_UX_AND_DESIGN_SPEC.md](./V1_UX_AND_DESIGN_SPEC.md)、[V1_COMMERCIAL_ROADMAP.md](./V1_COMMERCIAL_ROADMAP.md)（§3 Phase 4）、[AGENTS.md](../AGENTS.md)
 
@@ -57,25 +59,23 @@
 
 ---
 
-## 3. Windows 机验收与双端实机检查清单
+## 3. Windows 验收结果
 
-### 3.1 Windows 编译、全量 CTest 与 Inno Setup 安装包验证
-```powershell
-# 1. 编译 Release 并运行全量 Catch2 CTest（保持 /W4 /utf-8 /permissive-）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1 -VcpkgRoot D:\software\vcpkg
-ctest --test-dir apps\win-companion\build --output-on-failure -C Release
+### 3.1 构建与安装
 
-# 2. 构建 Inno Setup 正式安装包（需已安装 Inno Setup 6）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-win.ps1 -VcpkgRoot D:\software\vcpkg
-```
-**通过标准**：
-- [ ] CTest 全量通过（**≥63/63**，0 failures）。
-- [ ] `dist\SunDeck-Setup-1.0.0-beta.1-x64.exe` 成功生成，并在干净目录完成 Per-User 安装、启动、系统托盘运行与干净卸载；安装目录仅含 `SunDeckWinCompanion.exe`、`WebView2Loader.dll` 与 `ui\`（零上游 GPL 二进制）。
+- MSVC Release 构建通过，Catch2 **65/65**、前端 **4/4**、Draft 2020-12 Schema **11/11**，跨端默认 Ed25519 公钥一致。
+- 已完成临时目录下的当前用户安装、启动及卸载。安装包包含程序、WebView2 Loader、vcpkg 运行时 DLL 和许可声明、前端静态资源。卸载移除程序目录和相应注册项，WebView2 用户数据保存在 `%LOCALAPPDATA%\SunDeck\WebView2`。
+- 本轮最终验收包为 `dist\phase4-file-drop\SunDeck-Strict-Free-Setup-1.0.0-beta.1-x64.exe`，使用默认公钥，Authenticode 状态为 `NotSigned`。从托盘退出 SunDeck 后可覆盖安装到原目录。严格验收包在安装目录写入强制启用标记，普通安装包覆盖安装时会清除该标记。
 
-### 3.2 双端真机视觉、DPI 与严格门控验收
-- [ ] **Mac 视觉**：重启加载最新 `dist/SunDeck.app`，验证原生极简 `.menu` 菜单栏 1/2 级项（`发送文件到 Windows…`、`最近互传`、`键位习惯`、防休眠/剪贴板）与 6 栏设置窗（浅/深色切换、高级与诊断默认折叠）体验正常。
-- [ ] **Windows 视觉与 DPI**：打开 `SunDeck` 主控台，确认 `540×640px` 极简留白布局与 Win11 原生浅/深色标题栏同步；在全屏远程 Mac 时验证 UU 风格悬浮控制坞在 100% / 125% / 150% / 200% 缩放下清晰锐利，边缘把手、一键 `回Win` 与主动收起顺手。
-- [ ] **严格门控复测**：以 `SUNDECK_ENFORCE_LICENSE=1` 启动验证 Free 态下主控台/托盘/剪贴板图片友好预拦，导入有效 Pro Key 后全能力解锁。
-- [ ] **生产发布前最后两步**：
-  1. 按 [RELEASE_SIGNING_AND_LICENSING.md](./RELEASE_SIGNING_AND_LICENSING.md) 在离线机生成生产 Ed25519 密钥对并替换双端公钥；
-  2. 导入 Apple Developer ID 证书并配置 `APPLE_NOTARY_PROFILE`，执行 `./scripts/build-mac.sh --dmg` 产出已公证装订的正式 DMG。
+### 3.2 实机确认与回归证据
+
+- **用户确认**：2026-12-06 完成 Windows 实机体验验收。Mac 端体验此前已由用户确认。
+- **主控台与设备**：修复共用开关圆钮定位，实现原生标题栏浅深色同步、授权入口定位。新增多 Mac 已配对设备列表，按设备隔离 DPAPI 凭据与授权缓存；一次只连接一台当前 Mac。双设备持久化和授权隔离通过自动化回归。
+- **全屏控制坞**：局域网 Moonlight 全屏串流已在实机验证。控制坞收起时保留细把手，悬停露出按钮，点击打开一级菜单，悬停显示二级菜单。浏览器模拟 100%、125%、150%、200% 验证把手、拖动与会话/文件菜单切换时的定位。「返回控制端」用于控制坞，「返回远程桌面」用于主控台和托盘。
+- **严格 Free**：通过隔离 Windows 实例确认强制验收包首次启动即为严格模式。触发与托盘共用的发送检查时弹出 Pro 提示，跳过文件选择器；原生同步服务返回 `LICENSE_PRO_REQUIRED`，未创建上传任务。原生 WebView2 中验证将 TXT、ZIP 拖到文件互传栏时，显示 Pro 拦截提示，未打开或下载文件。接收文件夹入口和发送文件入口已分别命名。
+- **离线 Pro**：隔离构建使用公开 V1 测试向量验证 Pro 激活、DPAPI 保存和离线重启恢复。
+
+### 3.3 正式授权与发版检查
+
+- 正式包双端 Pro 文件、图片实传缺少匹配的 Pro Key，实传结果待记录。双 Mac 真实主机切换未取得单项实测记录。
+- 生产公钥替换、Windows 正式签名、macOS Developer ID 签名与公证按 [发版签名和授权手册](./RELEASE_SIGNING_AND_LICENSING.md) 执行。

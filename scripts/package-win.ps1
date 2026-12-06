@@ -13,7 +13,8 @@ param(
     [string]$VcpkgRoot = $env:VCPKG_ROOT,
     [string]$Version = '1.0.0-beta.1',
     [switch]$SkipBuild,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$StrictLicense
 )
 
 Set-StrictMode -Version Latest
@@ -21,19 +22,29 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $RepoRoot 'apps\win-companion\build'
-$DistDir = Join-Path $RepoRoot 'dist'
+$UiDir = Join-Path $RepoRoot 'apps\win-companion\frontend\dist'
+$DistDir = Join-Path $RepoRoot $(if ($StrictLicense) { 'dist\phase4-strict-free' } else { 'dist' })
 $IssPath = Join-Path $PSScriptRoot 'installer\SunDeck.iss'
 
+& python (Join-Path $PSScriptRoot 'verify-license-pubkey-sync.py')
+if ($LASTEXITCODE -ne 0) {
+    throw 'Cross-platform Ed25519 public key verification failed.'
+}
+
 if (-not $SkipBuild) {
-    $buildArgs = @('-VcpkgRoot', $VcpkgRoot, '-Configuration', 'Release')
-    if ($SkipTests) { $buildArgs += '-SkipTests' }
+    $buildArgs = @{ VcpkgRoot = $VcpkgRoot; Configuration = 'Release'; SkipTests = $SkipTests }
     & (Join-Path $PSScriptRoot 'build-win.ps1') @buildArgs
 }
 
 $required = @(
     (Join-Path $BuildDir 'SunDeckWinCompanion.exe'),
     (Join-Path $BuildDir 'WebView2Loader.dll'),
-    (Join-Path $BuildDir 'ui\index.html')
+    (Join-Path $BuildDir 'fmt.dll'),
+    (Join-Path $BuildDir 'libcrypto-3-x64.dll'),
+    (Join-Path $BuildDir 'libsodium.dll'),
+    (Join-Path $BuildDir 'libssl-3-x64.dll'),
+    (Join-Path $BuildDir 'spdlog.dll'),
+    (Join-Path $UiDir 'index.html')
 )
 foreach ($item in $required) {
     if (-not (Test-Path $item)) {
@@ -63,14 +74,20 @@ if (-not $iscc) {
     Write-Error 'Inno Setup 6 (ISCC.exe) not found. Install Inno Setup 6 and re-run scripts\package-win.ps1.'
     exit 1
 }
+if (-not (Test-Path (Join-Path (Split-Path -Parent $iscc) 'Languages\ChineseSimplified.isl'))) {
+    throw 'Missing ChineseSimplified.isl. Download Simplified Chinese from https://jrsoftware.org/inno-setup/translations and place it in the Inno Setup Languages folder.'
+}
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 Write-Host "`n==> Packaging SunDeck Windows Installer v$Version via $iscc" -ForegroundColor Cyan
-& $iscc "/DMyAppVersion=$Version" "/DBuildDir=$BuildDir" "/DOutputDir=$DistDir" $IssPath
+$defines = @("/DMyAppVersion=$Version", "/DBuildDir=$BuildDir", "/DUiDir=$UiDir", "/DOutputDir=$DistDir")
+if ($StrictLicense) { $defines += '/DStrictLicense=1' }
+& $iscc @defines $IssPath
 if ($LASTEXITCODE -ne 0) {
     Write-Error "ISCC failed with exit code $LASTEXITCODE"
     exit 1
 }
 
-$outExe = Join-Path $DistDir "SunDeck-Setup-$Version-x64.exe"
+$setupName = if ($StrictLicense) { "SunDeck-Strict-Free-Setup-$Version-x64.exe" } else { "SunDeck-Setup-$Version-x64.exe" }
+$outExe = Join-Path $DistDir $setupName
 Write-Host "`n==> Windows installer ready: $outExe" -ForegroundColor Green

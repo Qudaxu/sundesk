@@ -189,6 +189,16 @@ export interface SetupStatusSummary {
 export type DockModeName = 'hidden' | 'collapsed' | 'toast' | 'expanded' | 'panel';
 
 export interface SundeckState {
+  paired_devices: { id: string; name: string }[];
+  active_device_id: string;
+  pairing_result?: 'pairing' | 'saved' | 'failed' | '';
+  legacy_license_available?: boolean;
+  moonlight_streaming?: boolean;
+  dock_monitor_width?: number;
+  dock_monitor_height?: number;
+  open_license_request?: number;
+  strict_license_forced?: boolean;
+  theme_preference?: 'system' | 'light' | 'dark' | null;
   paired: boolean;
   server_name: string;
   host: string;
@@ -246,10 +256,14 @@ function post(message: unknown): void {
 
 export const isInsideWebView = (): boolean => host() !== undefined;
 export const requestState = (): void => post({ type: 'get_state' });
+export const setNativeTheme = (theme: 'system' | 'light' | 'dark'): void =>
+  post({ type: 'set_native_theme', theme });
 export const pairWithUri = (uri: string): void => post({ type: 'pair_uri', uri });
 export const pairManual = (hostName: string, port: number, pin: string): void =>
   post({ type: 'pair_manual', host: hostName, port, pin });
-export const unpair = (): void => post({ type: 'unpair' });
+export const selectDevice = (id: string): void => post({ type: 'select_device', id });
+export const removeDevice = (id: string): void => post({ type: 'remove_device', id });
+export const bindLegacyLicense = (): void => post({ type: 'bind_legacy_license' });
 export const setClipboardPaused = (paused: boolean): void =>
   post({ type: 'set_clipboard_paused', paused });
 export const chooseFiles = (): void => post({ type: 'choose_files' });
@@ -268,9 +282,10 @@ export const cancelDownload = (id: string): void =>
 export const openReceivedFile = (path: string): void =>
   post({ type: 'open_received_file', path });
 export const openInboxFolder = (): void => post({ type: 'open_inbox_folder' });
-export const dockResize = (mode: DockModeName, width: number, height: number): void =>
-  post({ type: 'dock_resize', mode, width: Math.round(width), height: Math.round(height) });
-export const dockSetTopOffset = (offset: { top_offset?: number; delta_y?: number }): void =>
+export const dockResize = (mode: DockModeName, width: number, height: number,
+  areas: { right: number; top: number; width: number; height: number }[]): void =>
+  post({ type: 'dock_resize', mode, width: Math.ceil(width), height: Math.ceil(height), areas });
+export const dockSetTopOffset = (offset: { top_offset?: number; delta_y?: number; persist?: boolean }): void =>
   post({ type: 'dock_set_top_offset', ...offset });
 export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
   post({ type: 'set_hotkey', ...hotkey });
@@ -279,6 +294,7 @@ export const setMoonlightOptimized = (confirmed: boolean): void =>
   post({ type: 'set_moonlight_optimized', confirmed });
 export const importLicense = (key: string): void => post({ type: 'import_license', key });
 export const clearLicense = (): void => post({ type: 'clear_license' });
+export const setStrictLicense = (enabled: boolean): void => post({ type: 'set_strict_license', enabled });
 export const refreshStatus = (): void => post({ type: 'refresh_status' });
 export const startMoonlightInstall = (): void => post({ type: 'start_moonlight_install' });
 export const applyMoonlightPreset = (): void => post({ type: 'apply_moonlight_preset' });
@@ -330,6 +346,8 @@ export function onDockFileToast(callback: (item: DownloadItem) => void): () => v
 
 export const browserPreviewState: SundeckState = {
   paired: true,
+  paired_devices: [{ id: 'preview-mac', name: 'Mac mini' }],
+  active_device_id: 'preview-mac',
   server_name: 'Mac mini',
   host: '100.100.1.2',
   port: 48100,

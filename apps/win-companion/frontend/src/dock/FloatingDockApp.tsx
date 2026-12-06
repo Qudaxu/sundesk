@@ -1,293 +1,243 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react';
+import { AppWindow, ChevronLeft, Clipboard, Keyboard, Monitor, Power, Settings, SlidersHorizontal } from 'lucide-react';
 import {
-  browserPreviewState,
-  dockResize,
-  isInsideWebView,
-  onDockFileToast,
-  onState,
-  refreshRemoteControlState,
-  requestState,
-  sendDroppedFiles,
-  type DockModeName,
+  browserPreviewState, disconnectRemote, dockResize, isInsideWebView, onDockFileToast,
+  onState, refreshRemoteControlState, requestState, sendDroppedFiles, switchToWindows,
   type DownloadItem,
-  type SundeckState,
 } from '../bridge';
 import { CollapsedStrip } from './CollapsedStrip';
 import { DisplayPanel } from './DisplayPanel';
-import { ExpandedBar, type DockPanelTab } from './ExpandedBar';
 import { FilesPanel } from './FilesPanel';
 import { KeymapPanel } from './KeymapPanel';
 import { SessionPanel } from './SessionPanel';
 import { ToastNotify } from './ToastNotify';
+import { hasDroppedDirectory } from './dockHelpers';
 
-type DockViewMode = 'collapsed' | 'toast' | 'expanded' | 'panel';
-
-const LARGE_DOWNLOAD_TOAST_DELAY_MS = 800;
-const COMPLETE_TOAST_DISMISS_MS = 5000;
-const AUTO_COLLAPSE_DELAY_MS = 800;
+const items = [
+  { id: 'display', label: '显示屏幕', icon: Monitor },
+  { id: 'quality', label: '画质', icon: SlidersHorizontal },
+  { id: 'keymap', label: '键位', icon: Keyboard },
+  { id: 'files', label: '文件与剪贴板', icon: Clipboard },
+  { id: 'session', label: '会话', icon: Settings },
+] as const;
+type Panel = (typeof items)[number]['id'];
 
 export default function FloatingDockApp() {
-  const inWebView = useMemo(isInsideWebView, []);
-  const [state, setState] = useState<SundeckState>(browserPreviewState);
-  const [viewMode, setViewMode] = useState<DockViewMode>('collapsed');
-  const [activePanel, setActivePanel] = useState<DockPanelTab | null>(null);
-  const [toastItem, setToastItem] = useState<DownloadItem | null>(null);
+  const [state, setState] = useState(browserPreviewState);
+  const [revealed, setRevealed] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [toast, setToast] = useState<DownloadItem | null>(null);
   const [toastHovered, setToastHovered] = useState(false);
-  const [unreadDownloadIds, setUnreadDownloadIds] = useState<string[]>([]);
-  const [seenDownloadIds, setSeenDownloadIds] = useState<string[]>([]);
-  const [externalFolderNotice, setExternalFolderNotice] = useState(false);
+  const [unread, setUnread] = useState(false);
+  const [folderNotice, setFolderNotice] = useState(false);
+  const [proDropNotice, setProDropNotice] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
+  const hideTimer = useRef<number | undefined>(undefined);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const visibleSession = !isInsideWebView() ||
+    (state.dock_enabled && state.moonlight_streaming && state.moonlight_focused && !state.moonlight_minimized);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const collapseTimerRef = useRef<number | null>(null);
-  const toastDismissTimerRef = useRef<number | null>(null);
-  const activeDownloadToastTimersRef = useRef<Map<string, number>>(new Map());
-  const viewModeRef = useRef<DockViewMode>('collapsed');
-  viewModeRef.current = viewMode;
-
-  const clearCollapseTimer = () => {
-    if (collapseTimerRef.current !== null) {
-      window.clearTimeout(collapseTimerRef.current);
-      collapseTimerRef.current = null;
-    }
-  };
-
-  const clearToastDismissTimer = () => {
-    if (toastDismissTimerRef.current !== null) {
-      window.clearTimeout(toastDismissTimerRef.current);
-      toastDismissTimerRef.current = null;
-    }
+  const close = () => {
+    window.clearTimeout(hideTimer.current);
+    window.clearTimeout(hoverTimer.current);
+    setPanel(null);
+    setOpen(false);
+    setRevealed(false);
   };
 
   useEffect(() => {
-    const offState = onState((nextState) => {
-      setState(nextState);
+    const unsubscribe = onState(setState);
+    const unsubscribeToast = onDockFileToast((item) => {
+      if (item.state === 'complete') setUnread(true);
+      setToast(item);
     });
-    const offToast = onDockFileToast((item) => {
-      if (item.state === 'complete') {
-        setUnreadDownloadIds((prev) =>
-          prev.includes(item.id) || seenDownloadIds.includes(item.id) ? prev : [...prev, item.id],
-        );
-      }
-      if (viewModeRef.current === 'collapsed' || viewModeRef.current === 'toast') {
-        setToastItem(item);
-        setViewMode('toast');
-      }
-    });
-    if (inWebView) {
-      requestState();
-    }
+    requestState();
     return () => {
-      offState();
-      offToast();
-      clearCollapseTimer();
-      clearToastDismissTimer();
-      activeDownloadToastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
-      activeDownloadToastTimersRef.current.clear();
+      unsubscribe();
+      unsubscribeToast();
+      window.clearTimeout(hideTimer.current);
+      window.clearTimeout(hoverTimer.current);
     };
-  }, [inWebView, seenDownloadIds]);
-
-  // Show toast for long (>800ms) active downloads when collapsed, and update live toast item.
-  useEffect(() => {
-    const activeIds = new Set<string>();
-    for (const dl of state.downloads) {
-      if (dl.state === 'downloading') {
-        activeIds.add(dl.id);
-        if (!activeDownloadToastTimersRef.current.has(dl.id)) {
-          const timerId = window.setTimeout(() => {
-            if (viewModeRef.current === 'collapsed' || viewModeRef.current === 'toast') {
-              setToastItem(dl);
-              setViewMode('toast');
-            }
-          }, LARGE_DOWNLOAD_TOAST_DELAY_MS);
-          activeDownloadToastTimersRef.current.set(dl.id, timerId);
-        }
-      }
-      if (toastItem && toastItem.id === dl.id) {
-        setToastItem(dl);
-      }
-    }
-
-    activeDownloadToastTimersRef.current.forEach((timerId, id) => {
-      if (!activeIds.has(id)) {
-        window.clearTimeout(timerId);
-        activeDownloadToastTimersRef.current.delete(id);
-      }
-    });
-
-    if (!state.moonlight_running || !state.moonlight_focused || state.moonlight_minimized || !state.dock_enabled) {
-      if (viewModeRef.current !== 'collapsed') {
-        clearCollapseTimer();
-        setActivePanel(null);
-        setViewMode('collapsed');
-      }
-    }
-  }, [state, toastItem]);
-
-  // Auto-dismiss completed/error/cancelled toast after 5s unless hovered.
-  useEffect(() => {
-    clearToastDismissTimer();
-    if (viewMode !== 'toast' || !toastItem) return;
-    if (toastItem.state === 'downloading' || toastHovered) return;
-    toastDismissTimerRef.current = window.setTimeout(() => {
-      setToastItem(null);
-      setViewMode('collapsed');
-    }, COMPLETE_TOAST_DISMISS_MS);
-    return clearToastDismissTimer;
-  }, [viewMode, toastItem, toastHovered]);
-
-  // Escape collapses active panel/bar back to edge strip.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && viewModeRef.current !== 'collapsed') {
-        clearCollapseTimer();
-        setActivePanel(null);
-        setToastItem(null);
-        setViewMode('collapsed');
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Measure active DOM size and resize the native transparent Win32 dock window tightly around it.
+  useEffect(() => {
+    let preference = state.theme_preference;
+    try {
+      const stored = localStorage.getItem('sundeck_theme_preference');
+      if (stored === 'light' || stored === 'dark' || stored === 'system') preference ??= stored;
+    } catch {
+      // Follow system if WebView storage is unavailable.
+    }
+    document.documentElement.dataset.theme = preference ?? 'system';
+  }, [state.theme_preference]);
+
+  useEffect(() => {
+    if (visibleSession) return;
+    close();
+    setToast(null);
+  }, [visibleSession]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const latest = state.downloads.find((item) => item.id === toast.id);
+    if (latest && latest !== toast) setToast(latest);
+  }, [state.downloads, toast]);
+
+  useEffect(() => {
+    if (!toast || toast.state === 'downloading' || toastHovered) return;
+    const timer = window.setTimeout(() => setToast(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [toast, toastHovered]);
+
+  // Long-running downloads may arrive before a terminal toast.
+  useEffect(() => {
+    if (open || revealed || toast || !visibleSession) return;
+    const pending = state.downloads.find((item) => item.state === 'downloading');
+    if (!pending) return;
+    const timer = window.setTimeout(() => setToast(pending), 800);
+    return () => window.clearTimeout(timer);
+  }, [open, revealed, state.downloads, toast, visibleSession]);
+
+  const showToast = visibleSession && !open && !revealed && toast !== null;
+  // Different submenus share a single window footprint so resizing their
+  // visible content cannot move the primary menu on shorter monitors.
+  const submenuWidth = Math.max(120, Math.min(328, (state.dock_monitor_width ?? window.screen.width) - 232));
+  const submenuHeight = Math.max(100, Math.min(320, (state.dock_monitor_height ?? window.screen.height) - 56));
+
   useLayoutEffect(() => {
-    const sendSize = () => {
-      const modeMap: Record<DockViewMode, DockModeName> = {
-        collapsed: 'collapsed',
-        toast: 'toast',
-        expanded: 'expanded',
-        panel: 'panel',
-      };
-      if (viewMode === 'collapsed') {
-        dockResize('collapsed', 14, 56);
-        return;
-      }
-      const el = containerRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const width = Math.max(268, Math.ceil(rect.width) + 8);
-      const height = Math.max(40, Math.ceil(rect.height) + 8);
-      dockResize(modeMap[viewMode], width, Math.min(460, height));
+    const element = root.current;
+    if (!element) return;
+    const hitElements = element.querySelectorAll('[data-dock-hit]');
+    const measure = () => {
+      const outer = element.getBoundingClientRect();
+      const areas = Array.from(hitElements, (child) => {
+        const rect = child.getBoundingClientRect();
+        return { right: outer.right - rect.right, top: rect.top - outer.top,
+          width: rect.width, height: rect.height };
+      });
+      dockResize(open ? (panel ? 'panel' : 'expanded') : showToast ? 'toast' : 'collapsed',
+        outer.width, outer.height, areas);
     };
-
-    sendSize();
-    if (viewMode === 'collapsed' || !containerRef.current || typeof ResizeObserver === 'undefined') {
-      return;
-    }
-    const observer = new ResizeObserver(sendSize);
-    observer.observe(containerRef.current);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    hitElements.forEach((child) => observer.observe(child));
     return () => observer.disconnect();
-  }, [viewMode, activePanel, toastItem, state]);
+  }, [open, panel, revealed, showToast, visibleSession, submenuWidth, submenuHeight]);
 
-  const openPanel = (panel: DockPanelTab) => {
-    clearCollapseTimer();
-    clearToastDismissTimer();
-    setToastItem(null);
-    if (panel === 'files') {
-      const completed = state.downloads.filter((d) => d.state === 'complete').map((d) => d.id);
-      setSeenDownloadIds((prev) => Array.from(new Set([...prev, ...completed])));
-      setUnreadDownloadIds([]);
-    }
-    if ((panel === 'display' || panel === 'keymap' || panel === 'session') && state.paired && !state.remote_state) {
-      refreshRemoteControlState();
-    }
-    setActivePanel(panel);
-    setViewMode('panel');
+  const openPanel = (next: Panel) => {
+    window.clearTimeout(hoverTimer.current);
+    setPanel(next);
+    if (next === 'files') setUnread(false);
+    if (state.paired && !state.remote_state) refreshRemoteControlState();
   };
 
-  const handleTogglePanel = (panel: DockPanelTab) => {
-    if (viewMode === 'panel' && activePanel === panel) {
-      setActivePanel(null);
-      setViewMode('expanded');
+  const handleFileDrag = (event: DragEvent, dropped: boolean) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    window.clearTimeout(hideTimer.current);
+    setRevealed(true);
+    setOpen(true);
+    openPanel('files');
+    if (!dropped) return;
+    const blocked = state.license.strict_gate_enforced && !state.license.capabilities.file_upload;
+    setProDropNotice(blocked);
+    if (blocked) {
+      setFolderNotice(false);
       return;
     }
-    openPanel(panel);
+    const folder = hasDroppedDirectory(event.dataTransfer);
+    setFolderNotice(folder);
+    if (!folder) sendDroppedFiles(Array.from(event.dataTransfer.files));
   };
 
-  const handleExpandFilesWithDrop = (files: File[], hasFolder: boolean) => {
-    setExternalFolderNotice(hasFolder);
-    openPanel('files');
-    if (files.length > 0 && !hasFolder) {
-      sendDroppedFiles(files);
-    }
-  };
-
-  if (viewMode === 'collapsed') {
-    return (
-      <div className="flex h-full w-full items-start justify-end">
-        <CollapsedStrip
-          connected={state.sync_state === 'connected'}
-          hasUnreadFiles={unreadDownloadIds.length > 0}
-          onExpand={() => {
-            clearCollapseTimer();
-            setActivePanel(null);
-            setViewMode('expanded');
-          }}
-          onExpandFilesWithDrop={handleExpandFilesWithDrop}
-        />
-      </div>
-    );
-  }
+  const display = state.remote_state?.virtual_display;
+  const resolution = display?.active && display.logical_width && display.logical_height
+    ? `${display.logical_width}×${display.logical_height}`
+    : null;
 
   return (
     <div
-      className="flex h-full w-full items-start justify-end p-1 pr-4"
-      onMouseEnter={() => {
-        clearCollapseTimer();
-      }}
-      onMouseLeave={() => {
-        if (viewMode === 'expanded') {
-          clearCollapseTimer();
-          collapseTimerRef.current = window.setTimeout(() => {
-            setActivePanel(null);
-            setViewMode('collapsed');
-          }, AUTO_COLLAPSE_DELAY_MS);
+      ref={root}
+      className="absolute right-0 top-0 flex w-max items-start"
+      onPointerEnter={() => window.clearTimeout(hideTimer.current)}
+      onPointerLeave={() => {
+        if (!dragging.current) {
+          window.clearTimeout(hoverTimer.current);
+          hideTimer.current = window.setTimeout(close, 650);
         }
       }}
+      onKeyDown={(event) => { if (event.key === 'Escape') close(); }}
     >
-      <div ref={containerRef} className="flex flex-col items-end gap-1.5">
-        {viewMode === 'toast' && toastItem ? (
-          <ToastNotify
-            item={toastItem}
-            onMouseEnter={() => setToastHovered(true)}
-            onMouseLeave={() => setToastHovered(false)}
-            onOpenFilesPanel={() => openPanel('files')}
-            onDismiss={() => {
-              setToastItem(null);
-              setViewMode('collapsed');
-            }}
-          />
-        ) : (
-          <>
-            <ExpandedBar
-              state={state}
-              activePanel={activePanel}
-              hasUnreadFiles={unreadDownloadIds.length > 0}
-              onTogglePanel={handleTogglePanel}
-              onCollapse={() => {
-                clearCollapseTimer();
-                setActivePanel(null);
-                setViewMode('collapsed');
+      {open && (
+        <div className="shrink-0" style={{ width: submenuWidth, height: submenuHeight }}>
+          {panel && (
+            <div
+              data-dock-hit
+              className="max-h-full overflow-auto rounded-[10px]"
+              onPointerEnter={() => window.clearTimeout(hoverTimer.current)}
+            >
+              {(panel === 'display' || panel === 'quality') && <DisplayPanel state={state} section={panel} />}
+              {panel === 'keymap' && <KeymapPanel state={state} />}
+              {panel === 'files' && <FilesPanel state={state} externalFolderNotice={folderNotice}
+                externalProNotice={proDropNotice} />}
+              {panel === 'session' && <SessionPanel state={state} showSessionActions={false} />}
+            </div>
+          )}
+        </div>
+      )}
+      {open && (
+        <div data-dock-hit aria-label="SunDeck 控制坞菜单" className="sd-dock-surface w-[180px] shrink-0 space-y-0.5 rounded-[10px] p-1.5 text-[12px]">
+          {items.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              aria-expanded={panel === id}
+              onPointerEnter={() => {
+                window.clearTimeout(hoverTimer.current);
+                hoverTimer.current = window.setTimeout(() => openPanel(id), 130);
               }}
-              onExpandFilesWithDrop={handleExpandFilesWithDrop}
-            />
-            {viewMode === 'panel' && activePanel === 'display' && (
-              <div className="sd-animate-panel"><DisplayPanel state={state} /></div>
-            )}
-            {viewMode === 'panel' && activePanel === 'keymap' && (
-              <div className="sd-animate-panel"><KeymapPanel state={state} /></div>
-            )}
-            {viewMode === 'panel' && activePanel === 'files' && (
-              <div className="sd-animate-panel">
-                <FilesPanel state={state} externalFolderNotice={externalFolderNotice} />
-              </div>
-            )}
-            {viewMode === 'panel' && activePanel === 'session' && (
-              <div className="sd-animate-panel"><SessionPanel state={state} /></div>
-            )}
-          </>
-        )}
-      </div>
+              onClick={() => openPanel(id)}
+              className="sd-dock-menu-item"
+            >
+              <ChevronLeft size={12} className="shrink-0 text-[var(--sd-text-secondary)]" />
+              <Icon size={15} className="shrink-0" />
+              <span className="flex-1 truncate text-left">{label}</span>
+              {id === 'display' && resolution && <span className="text-[10px] tabular-nums">{resolution}</span>}
+            </button>
+          ))}
+          <div className="my-1 border-t border-[var(--sd-border-subtle)]" />
+          <button type="button" className="sd-dock-menu-item" onPointerEnter={() => window.clearTimeout(hoverTimer.current)} onClick={() => { close(); switchToWindows(); }}>
+            <AppWindow size={15} /> 返回控制端
+          </button>
+          <button type="button" className="sd-dock-menu-item text-[var(--sd-danger)]" onPointerEnter={() => window.clearTimeout(hoverTimer.current)} onClick={() => { close(); disconnectRemote(); }}>
+            <Power size={15} /> 结束串流
+          </button>
+        </div>
+      )}
+      {showToast && toast && (
+        <div data-dock-hit>
+          <ToastNotify item={toast} onMouseEnter={() => setToastHovered(true)}
+            onMouseLeave={() => setToastHovered(false)}
+            onOpenFilesPanel={() => { setToast(null); setRevealed(true); setOpen(true); openPanel('files'); }}
+            onDismiss={() => setToast(null)} />
+        </div>
+      )}
+      <CollapsedStrip
+        visible={revealed || open}
+        expanded={open}
+        unread={unread}
+        onReveal={() => setRevealed(true)}
+        onToggle={() => { if (open) close(); else { setToast(null); setRevealed(true); setOpen(true); } }}
+        onDragState={(active) => {
+          dragging.current = active;
+          window.clearTimeout(hideTimer.current);
+          if (!active && !root.current?.matches(':hover')) hideTimer.current = window.setTimeout(close, 650);
+        }}
+        onFileDrag={handleFileDrag}
+      />
     </div>
   );
 }

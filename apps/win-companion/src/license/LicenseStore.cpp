@@ -8,6 +8,7 @@
 #include <wincrypt.h>
 
 #include <nlohmann/json.hpp>
+#include "sync/Sha256.hpp"
 
 namespace sundeck::license {
 namespace {
@@ -26,6 +27,11 @@ LicenseStore::LicenseStore(std::filesystem::path filePath) : filePath_(std::move
 
 LicenseStore LicenseStore::Default() {
     return LicenseStore(LocalAppData() / L"license.dat");
+}
+
+LicenseStore LicenseStore::ForDevice(std::string_view serverId) const {
+    return LicenseStore(filePath_.parent_path() / "device-licenses" /
+                        (sync::Sha256::Hex(serverId) + ".dat"));
 }
 
 std::optional<StoredLicenseRecord> LicenseStore::Load() const {

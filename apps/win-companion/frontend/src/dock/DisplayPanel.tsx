@@ -8,11 +8,12 @@ import { friendlyTransferError, scaleModeLabel } from './dockHelpers';
 
 interface DisplayPanelProps {
   state: SundeckState;
+  section: 'display' | 'quality';
 }
 
 const DEFAULT_SCALE_MODES: DisplayScaleMode[] = ['auto', 'hidpi_2x', 'hidpi_1_5x', 'native_1x'];
 
-export function DisplayPanel({ state }: DisplayPanelProps) {
+export function DisplayPanel({ state, section }: DisplayPanelProps) {
   const [localProHint, setLocalProHint] = useState(false);
   const remote = state.remote_state;
   const vd = remote?.virtual_display;
@@ -43,7 +44,7 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
     } else {
       setLocalProHint(false);
     }
-    sendRemoteControlUpdate({ display_scale_mode: mode });
+    if (!locked && vd?.active) sendRemoteControlUpdate({ display_scale_mode: mode });
   };
 
   const handleQualityPreset = (preset: QualityPreset) => {
@@ -52,8 +53,8 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
   };
 
   return (
-    <div className="sd-dock-surface w-[328px] rounded-[12px] p-3.5 text-[12px]">
-      <div className="flex items-center gap-2 pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
+    <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
+      {section === 'display' && <><div className="flex items-center gap-2 pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
         <Monitor size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
         <span className="truncate font-medium">{summaryText}</span>
       </div>
@@ -72,6 +73,7 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
               <button
                 key={mode}
                 type="button"
+                disabled={!vd?.active}
                 onClick={() => handleSelectMode(mode)}
                 className="flex h-8 items-center justify-between rounded-[6px] px-2.5 text-[12px] font-medium transition-colors duration-100"
                 style={{
@@ -86,12 +88,18 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
             );
           })}
         </div>
-      </div>
+      </div></>}
 
-      <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
+      {section === 'quality' && <div>
         <div className="mb-2 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
           <span>画质场景预设</span>
           <span>{state.quality_preset === 'office' ? '办公清晰' : '影音流畅'}</span>
+        </div>
+        <div className="mt-2 flex gap-1.5">
+          <button type="button" className="sd-dock-menu-item" aria-pressed={state.refresh_policy === 'auto_high'}
+            onClick={() => setQualityPreset(state.quality_preset, 'auto_high')}>自动高刷</button>
+          <button type="button" className="sd-dock-menu-item" aria-pressed={state.refresh_policy === 'lock_60'}
+            onClick={() => setQualityPreset(state.quality_preset, 'lock_60')}>锁定 60 Hz</button>
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">
@@ -141,9 +149,9 @@ export function DisplayPanel({ state }: DisplayPanelProps) {
             </button>
           </div>
         )}
-      </div>
+      </div>}
 
-      {(localProHint || displayFeedback) && (
+      {section === 'display' && (localProHint || displayFeedback) && (
         <div
           className="mt-3 flex items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
           style={{ background: 'rgba(217, 119, 6, 0.12)', color: 'var(--sd-warning)' }}

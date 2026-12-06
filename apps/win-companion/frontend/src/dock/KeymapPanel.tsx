@@ -63,7 +63,7 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
   };
 
   return (
-    <div className="sd-dock-surface w-[328px] rounded-[12px] p-3.5 text-[12px]">
+    <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
       {remote && !remote.accessibility_granted && (
         <div
           className="mb-2.5 flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"

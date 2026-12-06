@@ -30,9 +30,11 @@ namespace sundeck::sync {
 class SyncClientService {
 public:
     using Event = std::function<void(const nlohmann::json& event)>;
-    using RemoteText = std::function<void(const std::string& text, const std::string& sha256)>;
+    using RemoteText = std::function<void(const std::string& text, const std::string& sha256,
+                                         std::uint64_t generation)>;
     using RemoteImage = std::function<void(const std::vector<std::byte>& bytes,
-                                           const std::string& mime, const std::string& sha256)>;
+                                           const std::string& mime, const std::string& sha256,
+                                           std::uint64_t generation)>;
 
     struct Callbacks {
         Event onEvent;
@@ -51,8 +53,11 @@ public:
     void Start();
     void PairWithUri(std::string uri);
     void PairManual(std::string host, std::uint16_t port, std::string pin);
-    void Unpair();
+    void SelectDevice(std::string serverId);
+    void RemoveDevice(std::string serverId);
+    void BindLegacyLicense();
     void SetClipboardPaused(bool paused) noexcept;
+    void SetStrictLicenseEnforcement(bool enabled);
     void ImportManualLicense(std::string rawKey);
     void ClearLocalLicense();
     void RefreshServerStatus();
@@ -60,12 +65,14 @@ public:
     void SendLocalText(std::string text, std::string sha256);
     void SendLocalImage(std::vector<std::byte> png, std::string sha256);
     void EnqueueFiles(std::vector<std::filesystem::path> files);
+    [[nodiscard]] bool CanUploadFiles();
     void RequestRemoteState();
     void SendRemoteControlUpdate(RemoteControlChanges changes);
     void CancelFileDownload(const std::string& transferId);
 
     bool SubmitSunshinePin(const std::string& pin, std::string& errorOut);
     [[nodiscard]] std::optional<SyncCredentials> CurrentCredentialsCopy();
+    [[nodiscard]] std::uint64_t DeviceGeneration() const noexcept { return deviceGeneration_; }
 
 private:
     class WebSocketSession;
@@ -79,7 +86,13 @@ private:
     void ResetSession();
     void RevokeLocally();
     [[nodiscard]] std::optional<SyncCredentials> Credentials();
-    void SetCredentials(SyncCredentials credentials);
+    void LoadActiveDevice();
+    void EmitDeviceList();
+    void LoadActiveLicense();
+    [[nodiscard]] license::LicenseStore ActiveLicenseStore() const;
+    [[nodiscard]] bool CanChangeDevice();
+    void CommitDevices(SavedDevices devices);
+    [[nodiscard]] std::uint64_t EventGeneration() const noexcept;
     void UpdateNetworkProfile(NetworkProfile profile);
     void UpdateActiveRoute(const std::string& host, const std::string& route);
     void SendJson(nlohmann::json message);
@@ -110,6 +123,11 @@ private:
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> workGuard_;
     std::thread ioThread_;
     std::shared_ptr<WebSocketSession> session_;
+    SavedDevices savedDevices_;
+    std::atomic<std::uint64_t> deviceGeneration_ = 0;
+    std::atomic<unsigned> activeWork_ = 0;
+    bool legacyLicenseAvailable_ = false;
+    bool storeReadable_ = true;
     std::mutex credentialsMutex_;
     std::optional<SyncCredentials> credentials_;
     std::mutex licenseMutex_;
@@ -117,6 +135,7 @@ private:
     std::string licenseSource_ = "none";
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
+    std::atomic<bool> strictLicenseEnforced_ = license::IsStrictLicenseEnforcementEnabled();
 
     std::mutex jobsMutex_;
     std::condition_variable jobsReady_;

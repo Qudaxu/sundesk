@@ -76,7 +76,7 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
                   data.connected ? L"已连接 Mac 同步服务" : L"Mac 同步服务未连接");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
-                  kTrayCmdReturnToRemote, L"切回 Mac 远程(&R)");
+                  kTrayCmdReturnToRemote, L"返回远程桌面(&R)");
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"打开主控台(&S)...");
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, L"发送文件到 Mac(&F)...");
     ::AppendMenuW(menu, MF_STRING | (data.dockEnabled ? MF_CHECKED : MF_UNCHECKED),

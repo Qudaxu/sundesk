@@ -108,12 +108,27 @@ body {
 }
 
 .sd-dock-surface {
-  background: var(--sd-bg-dock);
-  backdrop-filter: blur(22px) saturate(165%);
-  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  background: var(--sd-bg-surface);
   border: 1px solid var(--sd-border-default);
-  box-shadow: var(--sd-dock-shadow);
   color: var(--sd-text-primary);
+}
+
+.sd-dock-menu-item {
+  display: flex;
+  min-height: 32px;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.sd-dock-menu-item:hover,
+.sd-dock-menu-item:focus-visible,
+.sd-dock-menu-item[aria-expanded="true"],
+.sd-dock-menu-item[aria-pressed="true"] {
+  background: var(--sd-bg-hover);
 }
 
 .sd-surface {

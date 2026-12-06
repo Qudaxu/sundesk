@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -23,14 +24,20 @@ struct SyncCredentials {
     [[nodiscard]] PairingTarget Target() const;
 };
 
+struct SavedDevices {
+    std::map<std::string, SyncCredentials> devices;
+    std::string activeId;
+    std::string legacyLicenseTarget;
+    bool legacy = false;
+};
+
 class CredentialStore {
 public:
     explicit CredentialStore(std::filesystem::path filePath);
 
     [[nodiscard]] static CredentialStore Default();
-    [[nodiscard]] std::optional<SyncCredentials> Load() const;
-    void Save(const SyncCredentials& credentials) const;
-    void Clear() const;
+    [[nodiscard]] SavedDevices Load() const;
+    void Save(const SavedDevices& devices) const;
 
     [[nodiscard]] static std::string NewUuid();
 

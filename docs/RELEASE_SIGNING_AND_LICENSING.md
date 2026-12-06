@@ -32,7 +32,7 @@ python3 scripts/verify-license-pubkey-sync.py
 ```
 
 ### 方式 B：Windows 构建期临时覆盖（CI / 灰度发版）
-Windows 端 CMake 支持传入 `-DSUNDECK_LICENSE_PUBKEY_HEX="\"<64-hex>\""` 在编译期覆盖默认公钥，无需修改源码树。
+Windows 端支持通过 CMake 参数 `-DSUNDECK_LICENSE_PUBKEY_HEX=<64-hex>` 或同名环境变量覆盖默认公钥。两者都设置时，CMake 参数优先。
 
 ---
 
@@ -83,9 +83,10 @@ Windows 端 CMake 支持传入 `-DSUNDECK_LICENSE_PUBKEY_HEX="\"<64-hex>\""` 在
 
 ## 5. Windows 安装包构建（Inno Setup）
 
-1. 在 Windows 构建机安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（确保 `ISCC.exe` 位于默认目录或 PATH）。
+1. 在 Windows 构建机安装 Python 3 和 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，确保 `python` 与 `ISCC.exe` 可用。如果 Inno Setup 的 `Languages` 子目录缺少 `ChineseSimplified.isl`，从 [Inno Setup 官方语言页](https://jrsoftware.org/inno-setup/translations) 下载简体中文文件并放入该目录。
 2. 一键完成前端编译、MSVC Release 编译、Catch2 全量 CTest 与 Inno Setup 打包：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-win.ps1 -VcpkgRoot D:\software\vcpkg
    ```
-3. 产物位于 `dist\SunDeck-Setup-1.0.0-beta.1-x64.exe`（仅包含 `SunDeckWinCompanion.exe`、`WebView2Loader.dll` 与 `ui\` 静态资源，**不含任何 Sunshine / Moonlight / Tailscale 上游 GPL 二进制**）。
+3. 产物位于 `dist\SunDeck-Setup-1.0.0-beta.1-x64.exe`。安装包包含 SunDeck 程序、WebView2 Loader、程序依赖的 vcpkg DLL 及其许可声明，以及当前前端资源。
+4. 目标电脑需要 Edge WebView2 Runtime 和与构建工具链兼容的 x64 Microsoft Visual C++ Redistributable。WebView2 的用户数据保存在 `%LOCALAPPDATA%\SunDeck\WebView2`。

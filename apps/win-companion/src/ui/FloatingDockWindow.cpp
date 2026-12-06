@@ -1,9 +1,11 @@
 #include "ui/FloatingDockWindow.hpp"
+#include "ui/WebViewFileDrop.hpp"
 
 #include <dwmapi.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <utility>
 
 #include "logging/AsyncLogger.hpp"
@@ -144,7 +146,7 @@ std::string FloatingDockWindow::WideToUtf8(const wchar_t* wide) {
     return out;
 }
 
-bool FloatingDockWindow::Create(HINSTANCE instance) {
+bool FloatingDockWindow::Create(HINSTANCE instance, const std::filesystem::path& userDataDir) {
     static bool classRegistered = false;
     if (!classRegistered) {
         WNDCLASSEXW wc{};
@@ -191,7 +193,7 @@ bool FloatingDockWindow::Create(HINSTANCE instance) {
     }
 
     const HRESULT hr = create(
-        nullptr, nullptr, nullptr,
+        nullptr, userDataDir.c_str(), nullptr,
         new DockEnvHandler([this](HRESULT result, ICoreWebView2Environment* env) {
             OnEnvironmentReady(result, env);
         }));
@@ -232,6 +234,7 @@ void FloatingDockWindow::OnControllerReady(HRESULT result, ICoreWebView2Controll
         &messageToken_);
     messageHooked_ = SUCCEEDED(hook);
 
+    PreventWebViewFileNavigation(webview_.get());
     NavigateToDockFrontend();
     ApplyWindowGeometry();
 }
@@ -256,6 +259,7 @@ void FloatingDockWindow::NavigateToDockFrontend() {
 }
 
 void FloatingDockWindow::SetMonitorAndTopOffset(const DockMonitorMetrics& monitor, int topOffsetLogical) {
+    if (monitor_ == monitor && topOffsetLogical_ == topOffsetLogical) return;
     monitor_ = monitor;
     const int monitorLogicalH = static_cast<int>(
         (monitor_.bottom - monitor_.top) / (std::max(96, monitor_.dpi) / 96.0));
@@ -284,14 +288,48 @@ void FloatingDockWindow::ApplyWindowGeometry() {
 
     const auto rect = ComputeDockWindowRect(
         mode_, topOffsetLogical_, logicalWidth_, logicalHeight_, monitor_);
-    ::SetWindowPos(
-        hwnd_, HWND_TOPMOST,
-        rect.x, rect.y, rect.width, rect.height,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    if (controller_) {
-        (void)controller_->put_Bounds({0, 0, rect.width, rect.height});
-        (void)controller_->put_IsVisible(TRUE);
+    ApplyHitRegion(rect.width, rect.height);
+    const RECT bounds{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
+    RECT current{};
+    if (!::IsWindowVisible(hwnd_) || !::GetWindowRect(hwnd_, &current) || !::EqualRect(&bounds, &current)) {
+        ::SetWindowPos(hwnd_, HWND_TOPMOST, rect.x, rect.y, rect.width, rect.height,
+                       SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+    if (controller_) {
+        const RECT client{0, 0, rect.width, rect.height};
+        if (FAILED(controller_->get_Bounds(&current)) || !::EqualRect(&client, &current)) {
+            (void)controller_->put_Bounds(client);
+        }
+        BOOL visible = FALSE;
+        if (FAILED(controller_->get_IsVisible(&visible)) || !visible) {
+            (void)controller_->put_IsVisible(TRUE);
+        }
+    }
+}
+
+void FloatingDockWindow::ApplyHitRegion(int width, int height) {
+    if (hitAreas_.empty()) {
+        (void)::SetWindowRgn(hwnd_, nullptr, TRUE);
+        return;
+    }
+    const double scale = std::max(96, monitor_.dpi) / 96.0;
+    const HRGN region = ::CreateRectRgn(0, 0, 0, 0);
+    if (!region) return;
+    for (const auto& area : hitAreas_) {
+        const auto right = std::clamp(width - static_cast<int>(std::floor(area.right * scale)), 0, width);
+        const auto left = std::clamp(width - static_cast<int>(std::ceil((area.right + area.width) * scale)), 0, width);
+        const auto top = std::clamp(static_cast<int>(std::floor(area.top * scale)), 0, height);
+        const auto bottom = std::clamp(static_cast<int>(std::ceil((area.top + area.height) * scale)), 0, height);
+        const int corner = static_cast<int>(std::lround(18 * scale));
+        const HRGN part = area.width < 16
+            ? ::CreateRectRgn(left, top, right, bottom)
+            : ::CreateRoundRectRgn(left, top, right + 1, bottom + 1, corner, corner);
+        if (part) {
+            ::CombineRgn(region, region, part, RGN_OR);
+            ::DeleteObject(part);
+        }
+    }
+    if (!::SetWindowRgn(hwnd_, region, TRUE)) ::DeleteObject(region);
 }
 
 void FloatingDockWindow::PushState(const nlohmann::json& state) {
@@ -325,7 +363,20 @@ void FloatingDockWindow::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
         const auto nextMode = ParseDockMode(msg.value("mode", "collapsed"));
         const int w = msg.value("width", kDockCollapsedWidth);
         const int h = msg.value("height", kDockCollapsedHeight);
-        if (nextMode != DockMode::Hidden) SetVisibleMode(nextMode, w, h);
+        hitAreas_.clear();
+        if (const auto areas = msg.find("areas"); areas != msg.end() && areas->is_array()) {
+            for (const auto& area : *areas) {
+                if (!area.is_object() || hitAreas_.size() >= 8) break;
+                const auto r = area.value("right", 0.0);
+                const auto t = area.value("top", 0.0);
+                const auto aw = area.value("width", 0.0);
+                const auto ah = area.value("height", 0.0);
+                if (r >= 0 && t >= 0 && aw > 0 && ah > 0 &&
+                    r + aw <= 2048 && t + ah <= 2048) hitAreas_.push_back({r, t, aw, ah});
+            }
+        }
+        if (nextMode != DockMode::Hidden) SetVisibleMode(nextMode, std::clamp(w, 1, 2048),
+                                                       std::clamp(h, 1, 2048));
         return;
     }
     if (type == "dock_set_top_offset") {
@@ -339,7 +390,7 @@ void FloatingDockWindow::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
         }
         topOffsetLogical_ = ClampDockTopOffset(requested, monitorLogicalH);
         ApplyWindowGeometry();
-        if (callbacks_.onTopOffsetChanged) callbacks_.onTopOffsetChanged(topOffsetLogical_);
+        if (callbacks_.onTopOffsetChanged) callbacks_.onTopOffsetChanged(topOffsetLogical_, msg.value("persist", true));
         return;
     }
 

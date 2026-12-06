@@ -27,7 +27,7 @@ public:
     SettingsWindow(const SettingsWindow&) = delete;
     SettingsWindow& operator=(const SettingsWindow&) = delete;
 
-    [[nodiscard]] bool Create(HINSTANCE instance);
+    [[nodiscard]] bool Create(HINSTANCE instance, const std::filesystem::path& userDataDir);
     void Show();
     [[nodiscard]] bool IsVisible() const noexcept { return hwnd_ != nullptr; }
     void PushState(const nlohmann::json& state);
@@ -51,6 +51,7 @@ private:
     wil::com_ptr<ICoreWebView2> webview_;
     EventRegistrationToken messageToken_{};
     bool messageHooked_ = false;
+    std::string themePreference_ = "system";
     std::filesystem::path uiDir_;
 };
 

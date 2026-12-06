@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -17,11 +17,11 @@ import {
   Monitor,
   RefreshCw,
   Settings,
-  Unplug,
   Wrench,
   X,
 } from 'lucide-react';
 import {
+  bindLegacyLicense,
   browserPreviewState,
   cancelDownload,
   chooseFiles,
@@ -46,22 +46,26 @@ import {
   setClipboardPaused,
   setDockEnabled,
   setHotkey,
+  setNativeTheme,
+  setStrictLicense,
   setQualityPreset,
-  unpair,
   type HotkeyState,
   type SundeckState,
 } from './bridge';
-import { hasDroppedDirectory } from './dock/dockHelpers';
+import { containsDraggedFiles, hasDroppedDirectory } from './dock/dockHelpers';
 import { OnboardingWizard } from './onboarding/OnboardingWizard';
+import { PairedDevices } from './PairedDevices';
 
 type ThemePreference = 'system' | 'light' | 'dark';
-type ActiveView = 'home' | 'settings';
+type ActiveView = 'home' | 'settings' | 'license';
 
 const THEME_STORAGE_KEY = 'sundeck_theme_preference';
 
 const emptyState: SundeckState = {
   ...browserPreviewState,
   paired: false,
+  paired_devices: [],
+  active_device_id: "",
   server_name: '',
   host: '',
   cert_sha256: '',
@@ -70,6 +74,7 @@ const emptyState: SundeckState = {
   rtt_ms: null,
   moonlight_focused: false,
   moonlight_running: false,
+  moonlight_streaming: false,
   moonlight_minimized: false,
   moonlight_installed: false,
   moonlight_path: '',
@@ -110,10 +115,12 @@ function Switch({
   checked,
   onChange,
   label,
+  disabled = false,
 }: {
   checked: boolean;
   onChange: (value: boolean) => void;
   label: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -121,13 +128,14 @@ function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       className="relative h-5 w-9 shrink-0 rounded-full transition-colors duration-120"
       style={{ background: checked ? 'var(--sd-accent)' : 'var(--sd-border-default)' }}
     >
       <span
-        className={`absolute top-0.5 size-4 rounded-full bg-white shadow-sm transition-transform duration-120 ${
-          checked ? 'translate-x-[18px]' : 'translate-x-0.5'
+        className={`absolute left-0.5 top-0.5 size-4 rounded-full bg-white shadow-sm transition-transform duration-120 ${
+          checked ? 'translate-x-4' : ''
         }`}
       />
     </button>
@@ -138,6 +146,8 @@ export default function App() {
   const inWebView = useMemo(isInsideWebView, []);
   const [state, setState] = useState<SundeckState>(inWebView ? emptyState : browserPreviewState);
   const [view, setView] = useState<ActiveView>('home');
+  const licenseHeading = useRef<HTMLHeadingElement>(null);
+  const lastLicenseRequest = useRef(0);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [showManualPair, setShowManualPair] = useState(false);
   const [pairMode, setPairMode] = useState<'uri' | 'manual'>('uri');
@@ -149,6 +159,7 @@ export default function App() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [folderDropWarning, setFolderDropWarning] = useState(false);
+  const [proDropBlocked, setProDropBlocked] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [draft, setDraft] = useState<Omit<HotkeyState, 'label'>>({
     enabled: false,
@@ -161,7 +172,22 @@ export default function App() {
 
   useEffect(() => {
     applyThemePreference(theme);
+    setNativeTheme(theme);
   }, [theme]);
+
+  useLayoutEffect(() => {
+    if (view === 'license') {
+      licenseHeading.current?.focus();
+      licenseHeading.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [view]);
+
+  useEffect(() => {
+    if (state.open_license_request && state.open_license_request !== lastLicenseRequest.current) {
+      lastLicenseRequest.current = state.open_license_request;
+      setView('license');
+    }
+  }, [state.open_license_request]);
 
   useEffect(() => {
     const off = onState(setState);
@@ -278,7 +304,7 @@ export default function App() {
       : 'Pro 授权'
     : '免费基础版';
 
-  if (view === 'settings') {
+  if (view !== 'home') {
     return (
       <main
         className="flex min-h-full flex-col"
@@ -416,42 +442,10 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between px-3.5 py-3">
-                <div>
-                  <div className="text-[13px] font-medium">
-                    {state.paired ? `已配对：${state.server_name}` : '尚未配对 Mac'}
-                  </div>
-                  <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                    {state.paired ? '可重新引导配对或撤销当前设备' : '运行引导快速连接 Mac'}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={reopenOnboarding}
-                    className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--sd-bg-hover)]"
-                    style={{ background: 'var(--sd-bg-subtle)' }}
-                  >
-                    重新引导
-                  </button>
-                  {state.paired && (
-                    <button
-                      type="button"
-                      onClick={unpair}
-                      className="inline-flex items-center gap-1 rounded-[6px] px-2.5 py-1 text-[12px] font-medium"
-                      style={{
-                        background: 'var(--sd-danger-subtle)',
-                        color: 'var(--sd-danger)',
-                      }}
-                    >
-                      <Unplug size={12} />
-                      解除配对
-                    </button>
-                  )}
-                </div>
-              </div>
             </div>
           </section>
+
+          <PairedDevices state={state} />
 
           {/* 外观与控制坞 */}
           <section className="space-y-2">
@@ -589,7 +583,12 @@ export default function App() {
 
           {/* 授权 */}
           <section className="space-y-2">
-            <h2 className="px-1 text-[12px] font-medium" style={{ color: 'var(--sd-text-secondary)' }}>
+            <h2
+              ref={licenseHeading}
+              tabIndex={-1}
+              className="scroll-mt-[64px] px-1 text-[12px] font-medium"
+              style={{ color: 'var(--sd-text-secondary)' }}
+            >
               授权
             </h2>
             <div className="sd-surface space-y-3 rounded-[10px] p-3.5">
@@ -617,6 +616,21 @@ export default function App() {
                     同步状态
                   </button>
                 )}
+              </div>
+
+              <div className="flex items-center justify-between gap-3 border-y border-[var(--sd-border-subtle)] py-2.5">
+                <div>
+                  <div className="text-[13px] font-medium">严格授权门控</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--sd-text-secondary)]">
+                    {state.strict_license_forced
+                      ? '已强制启用，无法在此处关闭。'
+                      : state.license.strict_gate_enforced
+                        ? '严格模式。Free 会拦截文件互传和剪贴板图片。'
+                        : '预览模式。Free 仍可传输文件和剪贴板图片。'}
+                  </div>
+                </div>
+                <Switch checked={state.license.strict_gate_enforced} label="严格授权门控"
+                  onChange={setStrictLicense} disabled={state.strict_license_forced} />
               </div>
 
               <div className="flex gap-2">
@@ -653,6 +667,13 @@ export default function App() {
                   </button>
                 )}
               </div>
+
+              {state.active_device_id && state.legacy_license_available && (
+                <button type="button" onClick={bindLegacyLicense}
+                  className="rounded-[6px] border border-[var(--sd-border-default)] px-2.5 py-1.5 text-[12px]">
+                  将旧离线授权绑定到当前 Mac
+                </button>
+              )}
 
               {state.license_feedback && (
                 <div
@@ -872,7 +893,7 @@ export default function App() {
               </p>
 
               <div className="mt-5 flex items-center gap-2">
-                {state.moonlight_running && !state.moonlight_focused ? (
+                {state.moonlight_streaming && !state.moonlight_focused ? (
                   <button
                     type="button"
                     onClick={returnToRemote}
@@ -880,7 +901,7 @@ export default function App() {
                     style={{ background: 'var(--sd-accent)' }}
                   >
                     <Monitor size={15} strokeWidth={1.85} />
-                    回到远程画面
+                    返回远程桌面
                   </button>
                 ) : (
                   <button
@@ -1063,6 +1084,12 @@ export default function App() {
         <section
           className="flex-1 py-4"
           style={{ borderTop: '1px solid var(--sd-border-subtle)' }}
+          onDrop={(event) => {
+            if (!uploadBlockedByStrictGate || !containsDraggedFiles(event.dataTransfer)) return;
+            event.preventDefault();
+            setFolderDropWarning(false);
+            setProDropBlocked(true);
+          }}
         >
           <div className="mb-2.5 flex items-center justify-between">
             <span className="text-[12.5px] font-semibold">文件互传</span>
@@ -1072,7 +1099,7 @@ export default function App() {
               className="text-[12px] font-medium hover:underline"
               style={{ color: 'var(--sd-accent)' }}
             >
-              打开文件夹
+              打开接收文件夹
             </button>
           </div>
 
@@ -1086,11 +1113,11 @@ export default function App() {
             >
               <span className="inline-flex items-center gap-1.5">
                 <Lock size={13} />
-                双向文件互传为 Pro 功能
+                文件互传需要 SunDeck Pro
               </span>
               <button
                 type="button"
-                onClick={() => setView('settings')}
+                onClick={() => setView('license')}
                 className="font-medium underline"
                 style={{ color: 'var(--sd-accent)' }}
               >
@@ -1138,12 +1165,18 @@ export default function App() {
                   color: 'var(--sd-text-primary)',
                 }}
               >
-                选择文件
+                选择并发送
               </button>
             </div>
           )}
 
-          {folderDropWarning && (
+          {uploadBlockedByStrictGate && proDropBlocked && (
+            <p role="status" className="mt-1.5 text-[12px] text-[var(--sd-warning)]">
+              文件未发送。请激活 SunDeck Pro 后再试。
+            </p>
+          )}
+
+          {!uploadBlockedByStrictGate && folderDropWarning && (
             <div className="mt-1.5 text-[11px]" style={{ color: 'var(--sd-warning)' }}>
               暂不支持直接发送文件夹，请压缩或选择单个文件。
             </div>
@@ -1229,11 +1262,11 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setView('settings')}
+          onClick={() => setView('license')}
           className="text-[12px] transition-colors hover:underline"
           style={{ color: isPro ? 'var(--sd-success)' : 'var(--sd-text-tertiary)' }}
         >
-          {licenseShortLabel}
+          {licenseShortLabel}{!isPro && (state.license.strict_gate_enforced ? ' · 严格模式' : ' · 预览模式')}
         </button>
       </footer>
     </main>

@@ -69,6 +69,11 @@ export function friendlyTransferError(code?: string, fallback?: string): string 
   }
 }
 
+export function containsDraggedFiles(dataTransfer: DataTransfer | null): boolean {
+  return dataTransfer !== null &&
+    (dataTransfer.types.includes('Files') || dataTransfer.files.length > 0);
+}
+
 export function hasDroppedDirectory(dataTransfer: DataTransfer): boolean {
   if (!dataTransfer.items) return false;
   for (let i = 0; i < dataTransfer.items.length; i += 1) {

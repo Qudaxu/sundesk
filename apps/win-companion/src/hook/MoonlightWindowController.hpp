@@ -16,10 +16,12 @@ struct MoonlightWindowInfo {
     bool visible = false;
     bool minimized = false;
     bool foreground = false;
+    bool streaming = false;
     DockMonitorMetrics monitor{};
 };
 
 [[nodiscard]] std::optional<MoonlightWindowInfo> FindMoonlightWindow();
+[[nodiscard]] bool HasMoonlightStream();
 bool SwitchToWindowsDesktop();
 bool ReturnToMoonlight();
 bool DisconnectMoonlight();

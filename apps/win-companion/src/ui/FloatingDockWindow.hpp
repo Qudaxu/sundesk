@@ -21,7 +21,7 @@ struct FloatingDockCallbacks {
     std::function<nlohmann::json()> buildState;
     std::function<void(const nlohmann::json& message,
                        const std::vector<std::wstring>& files)> onCommand;
-    std::function<void(int newTopOffsetLogical)> onTopOffsetChanged;
+    std::function<void(int newTopOffsetLogical, bool persist)> onTopOffsetChanged;
 };
 
 class FloatingDockWindow {
@@ -31,7 +31,7 @@ public:
     FloatingDockWindow(const FloatingDockWindow&) = delete;
     FloatingDockWindow& operator=(const FloatingDockWindow&) = delete;
 
-    [[nodiscard]] bool Create(HINSTANCE instance);
+    [[nodiscard]] bool Create(HINSTANCE instance, const std::filesystem::path& userDataDir);
     void SetMonitorAndTopOffset(const DockMonitorMetrics& monitor, int topOffsetLogical);
     void SetVisibleMode(DockMode mode, int logicalWidth = kDockCollapsedWidth,
                         int logicalHeight = kDockCollapsedHeight);
@@ -50,6 +50,7 @@ private:
     void OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args);
     void NavigateToDockFrontend();
     void ApplyWindowGeometry();
+    void ApplyHitRegion(int width, int height);
     static std::wstring Utf8ToWide(std::string_view utf8);
     static std::string WideToUtf8(const wchar_t* wide);
 
@@ -60,6 +61,13 @@ private:
     int topOffsetLogical_ = kDockDefaultTopOffset;
     int logicalWidth_ = kDockCollapsedWidth;
     int logicalHeight_ = kDockCollapsedHeight;
+    struct HitArea {
+        double right;
+        double top;
+        double width;
+        double height;
+    };
+    std::vector<HitArea> hitAreas_;
 
     wil::com_ptr<ICoreWebView2Environment> environment_;
     wil::com_ptr<ICoreWebView2Controller> controller_;

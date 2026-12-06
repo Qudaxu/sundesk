@@ -16,6 +16,7 @@ struct DockMonitorMetrics {
     int right = 1920;
     int bottom = 1080;
     int dpi = 96;
+    bool operator==(const DockMonitorMetrics&) const = default;
 };
 
 struct DockWindowRect {
