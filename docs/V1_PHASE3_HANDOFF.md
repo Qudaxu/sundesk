@@ -211,7 +211,7 @@ Mac 日志确认低负载 H.264 VideoToolbox 同样反复报告未生成 IDR。�
 
 ### 5.2 非阻断后续专项与待补测清单（归档追踪）
 
-以下事项经实机验收如实记录、由用户确认不阻塞 Phase 3 收尾与 Phase 4 启动，后续按独立专项或目标硬件/隔离快照条件安排推进与验证：
+以下事项经实机验收如实记录、由用户确认不阻塞 Phase 3 收尾与 Phase 4 启动；为保持 [V1_COMMERCIAL_ROADMAP.md](./V1_COMMERCIAL_ROADMAP.md) 原定 `Phase 1 → Phase 4` 开发节奏，已统一归档至 [V1_POST_PHASE4_REMOTE_ROAMING_PLAN.md](./V1_POST_PHASE4_REMOTE_ROAMING_PLAN.md)，待 **Phase 4 全部开发完成后** 统一专项攻克与清零：
 
 1. **热点 + Tailscale DERP 串流与双向漫游专项**
    - 现象：手机热点经 Tailscale DERP 中继时 RTSP/UDP 47999 控制握手及 VideoToolbox IDR 易超时/高丢包（`96.85%`），`ping_timeout = 30000` 单变量实测仍高延迟；此外切回家庭 Wi-Fi 后 SunDeck 同步层已可自动迁回 LAN（~9s），但 Moonlight 6.2 会缓存此前 Tailscale 地址，完整串流层双向漫游策略与官方新版本（如含原生 VideoToolbox 编码器的 `v2026.1202.222431` / PR #6086）及 Tailscale P2P 直连异网环境待专项验证。
