@@ -122,6 +122,18 @@ final class PairingManagerTests: XCTestCase {
         }
     }
 
+    func testPairingCandidatesExcludePrivatePointToPointIPv4ButKeepTailscale() {
+        XCTAssertNil(NetworkAddressDiscovery.advertisedIPv4Kind("172.19.0.1", isPointToPoint: true))
+        XCTAssertEqual(
+            NetworkAddressDiscovery.advertisedIPv4Kind("172.19.0.1", isPointToPoint: false),
+            .lanIPv4
+        )
+        XCTAssertEqual(
+            NetworkAddressDiscovery.advertisedIPv4Kind("100.64.1.5", isPointToPoint: true),
+            .tailscaleIPv4
+        )
+    }
+
     func testPairingURIFormattingForIPv4AndIPv6() {
         let fp = String(repeating: "f", count: 64)
         let v4 = NetworkAddressDiscovery.buildPairingURI(host: "100.64.1.5", port: 48100, pin: "123456", certSHA256: fp)

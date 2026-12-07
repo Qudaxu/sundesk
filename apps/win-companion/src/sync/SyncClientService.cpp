@@ -658,6 +658,11 @@ void SyncClientService::PairWithUri(std::string uri) {
         if (stopped_.load()) return;
         try {
             const auto pairing = ParsePairingUri(uri);
+            if (setup::LanDiscovery::IsLocalAddress(pairing.host)) {
+                EmitError("PROTO_BAD_REQUEST", "口令指向本机地址。请选择发现的 Mac，或使用 Mac 地址和六位配对码。");
+                Emit("pairing_result", {{"status", "failed"}});
+                return;
+            }
             DoPair(pairing, pairing.pin, pairing.cert_sha256);
         } catch (const std::exception& error) {
             ReportException(error);

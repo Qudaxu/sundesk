@@ -98,6 +98,28 @@ private:
 
 }  // namespace
 
+TEST_CASE("Pairing URI pointing to Windows explains the local address conflict", "[sync][pairing]") {
+    const TempSyncDir temp;
+    const CredentialStore credStore(temp.root / "sync_credentials.dat");
+    const LicenseStore licenseStore(temp.root / "license.dat");
+    EventWaiter waiter;
+    SyncClientService::Callbacks callbacks;
+    callbacks.onEvent = [&waiter](const nlohmann::json& event) { waiter.Push(event); };
+    SyncClientService service(credStore, std::move(callbacks), licenseStore);
+    service.Start();
+
+    service.PairWithUri("sundeck://pair?host=127.0.0.1&port=48100&pin=123456&fp=" + std::string(64, 'a'));
+    REQUIRE(waiter.WaitFor("pairing_result", 1, std::chrono::seconds(3)));
+    const auto events = waiter.Snapshot();
+    REQUIRE(events.size() >= 2);
+    const auto& error = events[events.size() - 2];
+    CHECK(error.value("type", "") == "error");
+    CHECK(error.value("code", "") == "PROTO_BAD_REQUEST");
+    CHECK(error.value("message", "").find("口令指向本机地址") != std::string::npos);
+    CHECK(events.back().value("status", "") == "failed");
+    CHECK(credStore.Load().devices.empty());
+}
+
 TEST_CASE("RemoveDevice succeeds cleanly when Mac is offline without crashing or sticking DEVICE_BUSY",
           "[sync][devices][regression]") {
     const TempSyncDir temp;

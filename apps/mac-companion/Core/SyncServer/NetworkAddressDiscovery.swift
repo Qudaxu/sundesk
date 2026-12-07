@@ -39,9 +39,9 @@ public enum NetworkAddressDiscovery {
                 guard rc == 0 else { continue }
                 let ip = String(cString: hostBuffer)
                 guard !ip.hasPrefix("127."), !ip.hasPrefix("169.254.") else { continue }
+                let isPointToPoint = (flags & IFF_POINTOPOINT) != 0
+                guard let kind = advertisedIPv4Kind(ip, isPointToPoint: isPointToPoint) else { continue }
                 guard seenAddresses.insert(ip).inserted else { continue }
-
-                let kind = classifyIPv4(ip)
                 results.append(CandidateNetworkAddress(
                     address: ip,
                     interfaceName: ifName,
@@ -87,6 +87,13 @@ public enum NetworkAddressDiscovery {
             }
             return lhs.address < rhs.address
         }
+    }
+
+    static func advertisedIPv4Kind(_ ip: String, isPointToPoint: Bool) -> NetworkAddressKind? {
+        let kind = classifyIPv4(ip)
+        // Private tunnel addresses cannot serve as LAN endpoints for pairing.
+        if isPointToPoint && kind == .lanIPv4 { return nil }
+        return kind
     }
 
     public static func classifyIPv4(_ ip: String) -> NetworkAddressKind {

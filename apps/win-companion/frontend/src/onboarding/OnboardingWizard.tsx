@@ -1,25 +1,17 @@
 import { useEffect, useState } from 'react';
 import {
-  CheckCircle2, Copy, ExternalLink, Globe, Laptop,
-  LoaderCircle, Monitor, RefreshCw, ShieldCheck, Wifi,
+  CheckCircle2, Copy, ExternalLink, Globe,
+  LoaderCircle, Monitor, RefreshCw,
 } from 'lucide-react';
-import type { DiscoveredLanMac, SundeckState } from '../bridge';
+import type { SundeckState } from '../bridge';
+import { MacPairing } from '../MacPairing';
 import {
-  completeOnboarding, launchRemoteStream, openExternalUrl, pairManual, pairWithUri,
+  completeOnboarding, launchRemoteStream, openExternalUrl,
   scanMacs, skipOnboardingForNow, startMoonlightInstall, startTailscaleInstall,
 } from '../bridge';
 
 interface OnboardingWizardProps {
   state: SundeckState;
-}
-
-function isTailscaleUriHost(uri: string): boolean {
-  const match = uri.match(/host=([^&]+)/i);
-  if (!match) return false;
-  const host = decodeURIComponent(match[1]).replace(/^\[|\]$/g, '').toLowerCase();
-  if (host.startsWith('fd7a:115c:a1e0:')) return true;
-  const parts = host.split('.').map(Number);
-  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
 export function OnboardingWizard({ state }: OnboardingWizardProps) {
@@ -28,16 +20,9 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
     !(state.moonlight_installed && setup.moonlight_preset_applied),
   );
   const [skipTailscaleInheritance, setSkipTailscaleInheritance] = useState(false);
-  const [selectedMac, setSelectedMac] = useState<DiscoveredLanMac | null>(null);
-  const [manualHost, setManualHost] = useState('');
-  const [pin, setPin] = useState('');
-  const [showUriInput, setShowUriInput] = useState(false);
-  const [pairUri, setPairUri] = useState('');
-  const [uriNeedsTailscaleHint, setUriNeedsTailscaleHint] = useState(false);
   const [copiedMacLink, setCopiedMacLink] = useState(false);
 
   const step1Ready = state.moonlight_installed && setup.moonlight_preset_applied;
-  const pairingBusy = state.sync_state === 'pairing';
   const pairedHostReady = state.paired && state.sync_state === 'connected' &&
     setup.sunshine_reachable === true;
   const needTailscaleInheritance =
@@ -55,19 +40,13 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
   }, [step, step1Ready, setup.moonlight_install_status]);
 
   useEffect(() => {
-    if (step !== 1) scanMacs();
+    if (step === 1 || (step === 2 && !state.paired)) return;
+    scanMacs();
     if (step === 2) {
-      const timer = window.setInterval(() => scanMacs(), 2500);
+      const timer = window.setInterval(scanMacs, 2500);
       return () => window.clearInterval(timer);
     }
-    return undefined;
-  }, [step]);
-
-  useEffect(() => {
-    if (!selectedMac && setup.discovered_lan_macs.length > 0) {
-      setSelectedMac(setup.discovered_lan_macs[0]);
-    }
-  }, [setup.discovered_lan_macs, selectedMac]);
+  }, [state.paired, step]);
 
   const handleCopyMacDownload = async () => {
     const url = 'https://sundeck.app/download-mac';
@@ -78,27 +57,6 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
     } catch {
       setCopiedMacLink(false);
     }
-  };
-
-  const handlePairSelected = (host: string, port: number) => {
-    if (!host || pin.length !== 6 || pairingBusy) return;
-    pairManual(host, port, pin);
-    setPin('');
-  };
-
-  const handlePairUri = () => {
-    const trimmed = pairUri.trim();
-    if (!trimmed) return;
-    if (
-      isTailscaleUriHost(trimmed) &&
-      (setup.tailscale_three_state === 'not_installed' || setup.tailscale_three_state === 'needs_login')
-    ) {
-      setUriNeedsTailscaleHint(true);
-      return;
-    }
-    setUriNeedsTailscaleHint(false);
-    pairWithUri(trimmed);
-    setPairUri('');
   };
 
   const tailscaleMac = setup.tailscale_matched_name || 'Mac';
@@ -129,12 +87,9 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
         ))}
       </div>
 
-      {state.last_error && (
+      {state.last_error && (step !== 2 || state.paired) && (
         <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-            {state.last_error}
-            {step === 2 && !state.paired && state.last_error_code === 'NETWORK_UNAVAILABLE' && (
-              <p className="mt-1">如果启用了 TUN，可将这台 Mac 的地址设为直连后重试。</p>
-            )}
+          {state.last_error}
         </div>
       )}
 
@@ -266,173 +221,12 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             </div>
           )}
 
-          {!state.paired && (setup.discovered_lan_macs.length > 0 || setup.tailscale_three_state === 'found_online') && (
-            <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
-              <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
-                <Wifi size={14} />已发现 Mac
-              </div>
-
-              <div className="space-y-1.5">
-                {setup.discovered_lan_macs.map((mac) => {
-                  const active = selectedMac?.host === mac.host;
-                  return (
-                    <button
-                      key={`${mac.server_name}-${mac.host}`}
-                      type="button"
-                      onClick={() => setSelectedMac(mac)}
-                      className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs ${
-                        active
-                          ? 'border-blue-400 bg-blue-500/15 text-[var(--sd-text-primary)]'
-                          : 'border-[var(--sd-border-default)] bg-[var(--sd-bg-subtle)] text-[var(--sd-text-secondary)]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 font-medium">
-                        <Laptop size={14} />{mac.server_name}
-                      </span>
-                      <span className="text-[11px] text-emerald-300">局域网发现</span>
-                    </button>
-                  );
-                })}
-                {setup.tailscale_three_state === 'found_online' && setup.tailscale_matched_host && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedMac({
-                        server_name: setup.tailscale_matched_name || '我的 Mac',
-                        host: setup.tailscale_matched_host,
-                        port: 48100,
-                        fp_prefix: '',
-                      })
-                    }
-                    className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs ${
-                      selectedMac?.host === setup.tailscale_matched_host
-                        ? 'border-blue-400 bg-blue-500/15 text-[var(--sd-text-primary)]'
-                        : 'border-[var(--sd-border-default)] bg-[var(--sd-bg-subtle)] text-[var(--sd-text-secondary)]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 font-medium">
-                      <Globe size={14} />{setup.tailscale_matched_name || 'Mac'}
-                    </span>
-                    <span className="text-[11px] text-blue-300">远程加速通道</span>
-                  </button>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2.5 pt-1">
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={pin}
-                  onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="输入 Mac 上显示的 6 位配对码"
-                  className="flex-1 rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-3 py-2 text-center font-mono text-sm tracking-widest text-[var(--sd-text-primary)] outline-none focus:border-blue-400"
-                />
-                <button
-                  type="button"
-                  disabled={pin.length !== 6 || pairingBusy || !selectedMac}
-                  onClick={() => {
-                    if (selectedMac) handlePairSelected(selectedMac.host, selectedMac.port);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-                >
-                  {pairingBusy ? <LoaderCircle size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
-                  完成配对
-                </button>
-              </div>
-            </div>
-          )}
-
+          {!state.paired && <MacPairing state={state} />}
           {!state.paired && setup.discovered_lan_macs.length === 0 && setup.tailscale_three_state !== 'found_online' && (
-            <div className="space-y-3 rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-2 text-[var(--sd-text-primary)]">
-                  <LoaderCircle size={14} className="animate-spin text-blue-400" />
-                  正在搜索同一 Wi-Fi 下的 Mac…
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCopyMacDownload}
-                  className="inline-flex items-center gap-1 rounded-md bg-[var(--sd-bg-subtle)] px-2.5 py-1 text-[11px] text-blue-300 hover:bg-[var(--sd-bg-hover)]"
-                >
-                  <Copy size={11} />{copiedMacLink ? '已复制 Mac 下载链接' : '复制 Mac 下载链接'}
-                </button>
-              </div>
-
-            </div>
-          )}
-
-          {!state.paired && (
-              <div className="space-y-2 rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setShowUriInput((v) => !v)}
-                  className="flex w-full items-center justify-between rounded-lg bg-[var(--sd-bg-subtle)] px-3 py-2 text-left text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]/70"
-                >
-                  <span>用 Mac 地址或一键配对口令连接</span>
-                  <span className="text-[11px] text-[var(--sd-text-secondary)]">{showUriInput ? '收起' : '展开'}</span>
-                </button>
-
-                {showUriInput && (
-                  <div className="space-y-2 rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] p-3">
-                    <textarea
-                      rows={2}
-                      value={pairUri}
-                      onChange={(e) => setPairUri(e.target.value)}
-                      placeholder="粘贴 Mac 上复制的一键配对口令"
-                      className="w-full resize-none rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] p-2 font-mono text-[11px] text-[var(--sd-text-primary)] outline-none focus:border-blue-400"
-                    />
-                    {uriNeedsTailscaleHint && (
-                      <div className="space-y-2 rounded-lg bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
-                        <p>检测到这是一个跨网加速口令，本机需要先启用 Tailscale 加密通道才能连上。</p>
-                        <button
-                          type="button"
-                          onClick={startTailscaleInstall}
-                          className="rounded bg-blue-600 px-2.5 py-1 font-medium text-white"
-                        >
-                          一键安装/登录 Tailscale
-                        </button>
-                      </div>
-                    )}
-                    <div>
-                      <button
-                        type="button"
-                        disabled={!pairUri.trim() || pairingBusy}
-                        onClick={handlePairUri}
-                        className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-                      >
-                        配对这台 Mac
-                      </button>
-                    </div>
-                    <form className="space-y-2 border-t border-[var(--sd-border-default)] pt-2"
-                      onSubmit={(e) => { e.preventDefault(); handlePairSelected(manualHost.trim(), 0); }}>
-                      <input
-                        value={manualHost}
-                        onChange={(e) => setManualHost(e.target.value)}
-                        placeholder="Mac IP 地址或主机名"
-                        aria-label="Mac 地址"
-                        className="w-full rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-2.5 py-1.5 text-[var(--sd-text-primary)]"
-                      />
-                      <div className="flex gap-2">
-                        <input
-                          type="password"
-                          inputMode="numeric"
-                          maxLength={6}
-                          value={pin}
-                          onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
-                          placeholder="6 位配对码"
-                          aria-label="手动连接配对码"
-                          className="min-w-0 flex-1 rounded-lg border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-2.5 py-1.5 text-[var(--sd-text-primary)]"
-                        />
-                        <button type="submit" disabled={!manualHost.trim() || pin.length !== 6 || pairingBusy}
-                          className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white disabled:opacity-50">
-                          按地址配对
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-                )}
-              </div>
+            <button type="button" onClick={handleCopyMacDownload}
+              className="inline-flex items-center gap-1 text-xs text-[var(--sd-accent)] hover:underline">
+              <Copy size={12} />{copiedMacLink ? '已复制 Mac 下载链接' : '复制 Mac 下载链接'}
+            </button>
           )}
 
           <div className="flex items-center justify-between pt-2">
@@ -511,15 +305,17 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--sd-text-primary)]">
               <Globe size={15} />Tailscale 跨网扫描
             </h2>
-            <button
-              type="button"
-              onClick={scanMacs}
-              disabled={setup.tailscale_scan_in_progress}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)] disabled:opacity-50"
-            >
-              <RefreshCw size={13} className={setup.tailscale_scan_in_progress ? 'animate-spin' : undefined} />
-              重新扫描
-            </button>
+            {state.paired && (
+              <button
+                type="button"
+                onClick={scanMacs}
+                disabled={setup.tailscale_scan_in_progress}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)] disabled:opacity-50"
+              >
+                <RefreshCw size={13} className={setup.tailscale_scan_in_progress ? 'animate-spin' : undefined} />
+                重新扫描
+              </button>
+            )}
           </div>
           <p className="text-[var(--sd-text-secondary)]" role="status">
             {setup.tailscale_three_state === null

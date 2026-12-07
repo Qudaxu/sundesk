@@ -1,25 +1,18 @@
 import { useEffect, useState } from 'react';
 import { Laptop, Plus } from 'lucide-react';
-import { pairManual, pairWithUri, removeDevice, selectDevice, type SundeckState } from './bridge';
+import { removeDevice, selectDevice, type SundeckState } from './bridge';
+import { MacPairing } from './MacPairing';
 
 const button = 'rounded-[6px] bg-[var(--sd-bg-subtle)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--sd-bg-hover)]';
-const input = 'w-full rounded-[6px] border border-[var(--sd-border-default)] bg-[var(--sd-bg-canvas)] px-2.5 py-2 text-[12px]';
 
 export function PairedDevices({ state }: { state: SundeckState }) {
   const [adding, setAdding] = useState(false);
-  const [manual, setManual] = useState(false);
-  const [uri, setUri] = useState('');
-  const [host, setHost] = useState('');
-  const [pin, setPin] = useState('');
   const [removeId, setRemoveId] = useState('');
   const pending = state.pairing_result === 'pairing';
 
   useEffect(() => {
     if (state.pairing_result === 'saved') {
       setAdding(false);
-      setUri('');
-      setHost('');
-      setPin('');
     }
   }, [state.pairing_result]);
 
@@ -29,8 +22,9 @@ export function PairedDevices({ state }: { state: SundeckState }) {
         <h2 id="paired-devices-title" className="px-1 text-[12px] font-medium text-[var(--sd-text-secondary)]">
           已配对设备
         </h2>
-        <button type="button" className={`${button} flex items-center gap-1`} onClick={() => setAdding(!adding)}>
-          <Plus size={13} /> 添加 Mac
+        <button type="button" className={`${button} flex items-center gap-1`} aria-expanded={adding} disabled={pending}
+          onClick={() => setAdding(!adding)}>
+          {adding ? '取消' : <><Plus size={13} /> 添加 Mac</>}
         </button>
       </div>
       <div className="sd-surface divide-y divide-[var(--sd-border-subtle)] rounded-[10px]">
@@ -61,35 +55,10 @@ export function PairedDevices({ state }: { state: SundeckState }) {
           );
         })}
         {adding && (
-          <form className="space-y-2 p-3.5" onSubmit={(event) => {
-            event.preventDefault();
-            if (pending) return;
-            if (manual) pairManual(host.trim(), 0, pin);
-            else pairWithUri(uri.trim());
-          }}>
-            {manual ? (
-              <>
-                <input className={input} aria-label="Mac 地址" placeholder="Mac 地址，可附端口" value={host}
-                  onChange={(event) => setHost(event.target.value)} required />
-                <input className={input} aria-label="6 位配对码" placeholder="6 位配对码" value={pin} inputMode="numeric"
-                  onChange={(event) => setPin(event.target.value.replace(/\D/g, '').slice(0, 6))}
-                  minLength={6} maxLength={6} required />
-              </>
-            ) : (
-              <input className={input} aria-label="Mac 配对口令" placeholder="粘贴 Mac 的配对口令" value={uri}
-                onChange={(event) => setUri(event.target.value)} required />
-            )}
-            <div className="flex flex-wrap gap-2">
-              <button type="submit" className={button} disabled={pending}>{pending ? '正在配对…' : '配对'}</button>
-              <button type="button" className={button} onClick={() => setManual(!manual)}>
-                {manual ? '使用配对口令' : '使用地址和配对码'}
-              </button>
-              <button type="button" className={button} onClick={() => setAdding(false)}>取消</button>
-            </div>
-          </form>
+          <div className="p-3.5"><MacPairing state={state} /></div>
         )}
       </div>
-      {state.last_error && <p role="status" className="px-1 text-[12px] text-[var(--sd-warning)]">{state.last_error}</p>}
+      {!adding && state.last_error && <p role="status" className="px-1 text-[12px] text-[var(--sd-warning)]">{state.last_error}</p>}
     </section>
   );
 }

@@ -60,6 +60,6 @@ test('address pairing stays available with a discovered Mac and with no discover
   const discovered = { server_name: '验收 Mac', host: '192.168.3.72', port: 48100, fp_prefix: '' };
   for (const hosts of [[], [discovered]]) {
     const html = renderWizard('no_mac', { paired: false, setup_status: { discovered_lan_macs: hosts } });
-    assert.match(html, /用 Mac 地址或一键配对口令连接/);
+    assert.match(html, /其他配对方式.*手动输入地址.*粘贴一键配对口令/);
   }
 });

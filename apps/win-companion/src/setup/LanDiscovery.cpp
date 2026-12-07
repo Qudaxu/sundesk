@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -174,6 +175,27 @@ bool LanDiscovery::HasDirectIPv4Route(const std::string& host) {
     return ::GetBestRoute(address.S_un.S_addr, 0, &route) == NO_ERROR &&
            route.dwForwardType == MIB_IPROUTE_TYPE_DIRECT &&
            route.dwForwardMask != 0;
+}
+
+bool LanDiscovery::IsLocalAddress(const std::string& host) {
+    IN_ADDR ipv4{};
+    IN6_ADDR ipv6{};
+    const bool isIPv4 = ::InetPtonA(AF_INET, host.c_str(), &ipv4) == 1;
+    if (!isIPv4 && ::InetPtonA(AF_INET6, host.c_str(), &ipv6) != 1) return false;
+
+    MIB_UNICASTIPADDRESS_TABLE* rawTable = nullptr;
+    const auto family = static_cast<ADDRESS_FAMILY>(isIPv4 ? AF_INET : AF_INET6);
+    if (::GetUnicastIpAddressTable(family, &rawTable) != NO_ERROR || !rawTable) return false;
+    const std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&::FreeMibTable)>
+        table(rawTable, &::FreeMibTable);
+    for (ULONG index = 0; index < table->NumEntries; ++index) {
+        const auto& address = table->Table[index].Address;
+        if (isIPv4 ? address.Ipv4.sin_addr.S_un.S_addr == ipv4.S_un.S_addr
+                   : std::memcmp(&address.Ipv6.sin6_addr, &ipv6, sizeof(ipv6)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool LanDiscovery::ProbeHostPort(const std::string& host, std::uint16_t port, int timeoutMs) {

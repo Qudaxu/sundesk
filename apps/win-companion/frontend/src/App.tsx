@@ -11,7 +11,6 @@ import {
   FolderOpen,
   Keyboard,
   Laptop,
-  Link2,
   LoaderCircle,
   Lock,
   Monitor,
@@ -33,8 +32,6 @@ import {
   onState,
   openInboxFolder,
   openReceivedFile,
-  pairManual,
-  pairWithUri,
   reconnectRemoteStream,
   refreshStatus,
   reopenOnboarding,
@@ -148,12 +145,6 @@ export default function App() {
   const licenseHeading = useRef<HTMLHeadingElement>(null);
   const lastLicenseRequest = useRef(0);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
-  const [showManualPair, setShowManualPair] = useState(false);
-  const [pairMode, setPairMode] = useState<'uri' | 'manual'>('uri');
-  const [uri, setUri] = useState('');
-  const [hostName, setHostName] = useState('');
-  const [port, setPort] = useState(48100);
-  const [pin, setPin] = useState('');
   const [licenseInput, setLicenseInput] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dropActive, setDropActive] = useState(false);
@@ -202,7 +193,6 @@ export default function App() {
   }, [state.hotkey, capturing]);
 
   const connected = state.sync_state === 'connected';
-  const pairing = state.sync_state === 'pairing';
   const isPro = state.license.status === 'valid' && state.license.tier === 'pro';
   const uploadBlockedByStrictGate =
     state.license.strict_gate_enforced && !state.license.capabilities.file_upload;
@@ -947,125 +937,7 @@ export default function App() {
                 >
                   开始连接我的 Mac
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowManualPair((v) => !v)}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-[8px] px-3.5 text-[12.5px] font-medium"
-                  style={{
-                    background: 'var(--sd-bg-subtle)',
-                    color: 'var(--sd-text-primary)',
-                  }}
-                >
-                  <Link2 size={14} />
-                  配对口令
-                </button>
               </div>
-
-              {showManualPair && (
-                <div className="sd-surface mt-4 w-full rounded-[10px] p-3.5 text-left">
-                  <div
-                    className="mb-3 inline-flex w-full rounded-[7px] p-0.5 text-[12px]"
-                    style={{ background: 'var(--sd-bg-subtle)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setPairMode('uri')}
-                      className="flex-1 rounded-[5px] py-1 font-medium"
-                      style={{
-                        background: pairMode === 'uri' ? 'var(--sd-bg-surface)' : 'transparent',
-                      }}
-                    >
-                      粘贴一键配对口令
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPairMode('manual')}
-                      className="flex-1 rounded-[5px] py-1 font-medium"
-                      style={{
-                        background: pairMode === 'manual' ? 'var(--sd-bg-surface)' : 'transparent',
-                      }}
-                    >
-                      手动地址 + 6 位码
-                    </button>
-                  </div>
-                  {pairMode === 'uri' ? (
-                    <div className="space-y-2.5">
-                      <input
-                        value={uri}
-                        onChange={(e) => setUri(e.target.value)}
-                        placeholder="粘贴从 Mac 复制的配对口令"
-                        className="w-full rounded-[6px] border px-2.5 py-2 font-mono text-[11.5px] outline-none"
-                        style={{
-                          background: 'var(--sd-bg-canvas)',
-                          borderColor: 'var(--sd-border-default)',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        disabled={!uri.trim() || pairing}
-                        onClick={() => {
-                          pairWithUri(uri.trim());
-                          setUri('');
-                        }}
-                        className="rounded-[6px] px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
-                        style={{ background: 'var(--sd-accent)' }}
-                      >
-                        {pairing ? '配对中…' : '立即配对'}
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <div className="grid grid-cols-3 gap-2">
-                        <input
-                          value={hostName}
-                          onChange={(e) => setHostName(e.target.value)}
-                          placeholder="Mac 地址"
-                          className="col-span-2 rounded-[6px] border px-2.5 py-1.5 text-[12px] outline-none"
-                          style={{
-                            background: 'var(--sd-bg-canvas)',
-                            borderColor: 'var(--sd-border-default)',
-                          }}
-                        />
-                        <input
-                          type="number"
-                          value={port}
-                          onChange={(e) => setPort(Number(e.target.value) || 48100)}
-                          className="rounded-[6px] border px-2.5 py-1.5 font-mono text-[12px] outline-none"
-                          style={{
-                            background: 'var(--sd-bg-canvas)',
-                            borderColor: 'var(--sd-border-default)',
-                          }}
-                        />
-                      </div>
-                      <div className="flex gap-2">
-                        <input
-                          value={pin}
-                          maxLength={6}
-                          onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
-                          placeholder="6 位配对码"
-                          className="tabular-nums flex-1 rounded-[6px] border px-2.5 py-1.5 font-mono text-[13px] tracking-widest outline-none"
-                          style={{
-                            background: 'var(--sd-bg-canvas)',
-                            borderColor: 'var(--sd-border-default)',
-                          }}
-                        />
-                        <button
-                          type="button"
-                          disabled={!hostName.trim() || pin.length !== 6 || pairing}
-                          onClick={() => {
-                            pairManual(hostName.trim(), port, pin);
-                            setPin('');
-                          }}
-                          className="rounded-[6px] px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
-                          style={{ background: 'var(--sd-accent)' }}
-                        >
-                          配对
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
             </>
           )}
         </section>
