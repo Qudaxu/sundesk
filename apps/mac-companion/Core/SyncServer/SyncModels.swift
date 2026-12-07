@@ -1741,6 +1741,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
     public var certSHA256: String
     public var clipboardSyncEnabled: Bool
     public var connectedClientCount: Int
+    public var connectedClientIds: Set<String>
     public var pairedClients: [PairedClientSummary]
     public var activePin: String?
     public var pinExpiresAt: Date?
@@ -1757,6 +1758,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         certSHA256: String = "",
         clipboardSyncEnabled: Bool = true,
         connectedClientCount: Int = 0,
+        connectedClientIds: Set<String> = [],
         pairedClients: [PairedClientSummary] = [],
         activePin: String? = nil,
         pinExpiresAt: Date? = nil,
@@ -1772,6 +1774,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         self.certSHA256 = certSHA256
         self.clipboardSyncEnabled = clipboardSyncEnabled
         self.connectedClientCount = connectedClientCount
+        self.connectedClientIds = connectedClientIds
         self.pairedClients = pairedClients
         self.activePin = activePin
         self.pinExpiresAt = pinExpiresAt

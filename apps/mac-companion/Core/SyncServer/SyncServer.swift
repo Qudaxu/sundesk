@@ -380,7 +380,9 @@ public final class SyncServer: @unchecked Sendable {
         let port = actualPort
         let conflict = portConflictError
         let clipEnabled = config.clipboardSyncEnabled
-        let wsCount = connections.values.filter { $0.isWebSocketActive }.count
+        let activeSessions = connections.values.filter { $0.isWebSocketActive }
+        let wsCount = activeSessions.count
+        let connectedIds = Set(activeSessions.compactMap { $0.authenticatedPairedClientId ?? $0.authenticatedClientId })
         let files = recentFiles
         let inbox = config.inboxPath
         lock.unlock()
@@ -392,6 +394,7 @@ public final class SyncServer: @unchecked Sendable {
             certSHA256: identityBundle.certSHA256,
             clipboardSyncEnabled: clipEnabled,
             connectedClientCount: wsCount,
+            connectedClientIds: connectedIds,
             pairedClients: paired,
             activePin: pinState.pin,
             pinExpiresAt: pinState.expiresAt,
@@ -512,11 +515,11 @@ public final class SyncServer: @unchecked Sendable {
         session.start()
     }
 
-    fileprivate func removeSession(id: UUID) {
+    fileprivate func removeSession(id: UUID, wasWebSocketActive: Bool) {
         lock.lock()
         let existed = connections.removeValue(forKey: id)
         lock.unlock()
-        if existed?.isWebSocketActive == true {
+        if existed != nil && wasWebSocketActive {
             emitSnapshot()
         }
     }
@@ -637,7 +640,17 @@ public final class SyncServer: @unchecked Sendable {
 
     private func disconnectClient(clientId: String, reason: String) {
         lock.lock()
-        let matching = connections.values.filter { $0.authenticatedClientId == clientId }
+        let matching = connections.values.filter { session in
+            if let pairedId = session.authenticatedPairedClientId,
+               pairedId.caseInsensitiveCompare(clientId) == .orderedSame {
+                return true
+            }
+            if let authId = session.authenticatedClientId,
+               authId.caseInsensitiveCompare(clientId) == .orderedSame {
+                return true
+            }
+            return false
+        }
         lock.unlock()
         for session in matching {
             session.close(sendWSClose: true, reason: reason)
@@ -1009,6 +1022,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
     private(set) var isWebSocketActive = false
     private(set) var authenticatedClientId: String?
+    private(set) var authenticatedPairedClientId: String?
     private(set) var lastPongAt = Date()
 
     init(
@@ -1056,19 +1070,23 @@ private final class SyncConnectionSession: @unchecked Sendable {
     }
 
     func close(sendWSClose: Bool, reason: String) {
-        if sendWSClose && isWebSocketActive {
+        let wasWS = isWebSocketActive
+        isWebSocketActive = false
+        if sendWSClose && wasWS {
+            mode = .closing
             var payload = Data([0x03, 0xF0]) // 1008 Policy Violation
             payload.append(contentsOf: reason.utf8.prefix(120))
             let closeFrame = WebSocketCodec.encodeServerFrame(opcode: .close, payload: payload)
             connection.send(content: closeFrame, completion: .contentProcessed({ [weak self] _ in
-                self?.cleanup()
+                self?.cleanup(previousWebSocketActive: true)
             }))
             return
         }
-        cleanup()
+        cleanup(previousWebSocketActive: wasWS)
     }
 
-    private func cleanup() {
+    private func cleanup(previousWebSocketActive: Bool = false) {
+        let wasWS = isWebSocketActive || previousWebSocketActive
         if case .streamingUpload(_, _, _, let uploadSession) = mode {
             uploadSession.cancel()
         }
@@ -1085,7 +1103,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
         mode = .closed
         isWebSocketActive = false
         connection.cancel()
-        server?.removeSession(id: id)
+        server?.removeSession(id: id, wasWebSocketActive: wasWS)
     }
 
     private func receiveNext() {
@@ -1356,6 +1374,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
             switch server.pairingManager.pair(request: pairReq, remoteIP: remoteIPString()) {
             case .success(let resp):
+                server.emitSnapshot()
                 sendHTTPAndClose(HTTPResponseBuilder.json(resp, statusCode: 200))
             case .failure(let err):
                 sendHTTPAndClose(HTTPResponseBuilder.error(err))
@@ -1478,6 +1497,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
             sendHTTPAndClose(HTTPResponseBuilder.error(err))
             return
         case .authorized(let client):
+            authenticatedPairedClientId = client.id
             authenticatedClientId = head.headers["x-client-id"] ?? client.id
         }
 

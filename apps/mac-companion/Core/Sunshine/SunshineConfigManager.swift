@@ -70,6 +70,7 @@ public struct SunshineConfigAudit: Equatable, Sendable {
     public let isOfficePresetComplete: Bool
     public let presetItems: [SunshineConfigPresetItem]
     public let appsExcludingGlobalPrep: [String]
+    public let recognizedDevices: [SunshineRecognizedDevice]
     public let parseWarning: String?
 
     public init(
@@ -79,6 +80,7 @@ public struct SunshineConfigAudit: Equatable, Sendable {
         isOfficePresetComplete: Bool,
         presetItems: [SunshineConfigPresetItem],
         appsExcludingGlobalPrep: [String],
+        recognizedDevices: [SunshineRecognizedDevice] = [],
         parseWarning: String? = nil
     ) {
         self.configExists = configExists
@@ -87,6 +89,7 @@ public struct SunshineConfigAudit: Equatable, Sendable {
         self.isOfficePresetComplete = isOfficePresetComplete
         self.presetItems = presetItems
         self.appsExcludingGlobalPrep = appsExcludingGlobalPrep
+        self.recognizedDevices = recognizedDevices
         self.parseWarning = parseWarning
     }
 }
@@ -245,6 +248,7 @@ public final class SunshineConfigManager: @unchecked Sendable {
 
         let complete = configExists && items.allSatisfy { !$0.needsChange }
         let excludedApps = inspectAppsExcludingGlobalPrep()
+        let recognizedDevices = readRecognizedDevices(parsedConfig: parsedMap)
 
         return SunshineConfigAudit(
             configExists: configExists,
@@ -253,6 +257,7 @@ public final class SunshineConfigManager: @unchecked Sendable {
             isOfficePresetComplete: complete,
             presetItems: items,
             appsExcludingGlobalPrep: excludedApps,
+            recognizedDevices: recognizedDevices,
             parseWarning: prepInspection.parseWarning
         )
     }
@@ -314,6 +319,130 @@ public final class SunshineConfigManager: @unchecked Sendable {
     }
 
     // MARK: - Silent Credential Initialization & Process Control
+
+    public func readRecognizedDevices(
+        stateURL: URL? = nil,
+        parsedConfig: [String: String]? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [SunshineRecognizedDevice] {
+        let candidateURLs = candidateStateFileURLs(
+            explicitURL: stateURL,
+            parsedConfig: parsedConfig,
+            homeDirectory: homeDirectory
+        )
+        for url in candidateURLs {
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                return Self.parseRecognizedDevicesFromStateData(data)
+            }
+        }
+        return []
+    }
+
+    private func candidateStateFileURLs(
+        explicitURL: URL?,
+        parsedConfig: [String: String]?,
+        homeDirectory: URL
+    ) -> [URL] {
+        if let explicitURL {
+            return [explicitURL]
+        }
+
+        var urls: [URL] = []
+        let map: [String: String]
+        if let parsedConfig {
+            map = parsedConfig
+        } else {
+            let raw = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
+            map = parseKeyValues(from: raw)
+        }
+
+        if let customFileState = map["file_state"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customFileState.isEmpty {
+            let expanded = (customFileState as NSString).expandingTildeInPath
+            let customURL = expanded.hasPrefix("/")
+                ? URL(fileURLWithPath: expanded, isDirectory: false)
+                : configURL.deletingLastPathComponent().appendingPathComponent(expanded, isDirectory: false)
+            urls.append(customURL)
+        }
+
+        urls.append(stateFileURL)
+
+        let legacyStateURL = homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("sunshine", isDirectory: true)
+            .appendingPathComponent("sunshine_state.json", isDirectory: false)
+        if !urls.contains(legacyStateURL) {
+            urls.append(legacyStateURL)
+        }
+
+        return urls
+    }
+
+    public static func parseRecognizedDevicesFromStateData(_ data: Data) -> [SunshineRecognizedDevice] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+
+        var containers: [[String: Any]] = []
+        if let rootDict = root["root"] as? [String: Any] {
+            containers.append(rootDict)
+        }
+        containers.append(root)
+
+        var seenIds = Set<String>()
+        var devices: [SunshineRecognizedDevice] = []
+        var foundNamedArray = false
+
+        for container in containers {
+            for key in ["named_devices", "named_certs"] {
+                guard let array = container[key] as? [[String: Any]] else { continue }
+                foundNamedArray = true
+                for entry in array {
+                    if let enabled = entry["enabled"] as? Bool, !enabled {
+                        continue
+                    }
+                    if let enabledStr = entry["enabled"] as? String,
+                       enabledStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "false" {
+                        continue
+                    }
+                    let uuid = (entry["uuid"] as? String) ?? (entry["id"] as? String)
+                    let name = (entry["name"] as? String) ?? (entry["hostname"] as? String) ?? ""
+                    let hasCert = entry["cert"] != nil
+                    let trimmedUUID = uuid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedUUID.isEmpty || !trimmedName.isEmpty || hasCert else {
+                        continue
+                    }
+                    let device = SunshineRecognizedDevice(uuid: uuid, name: name)
+                    if seenIds.insert(device.id).inserted {
+                        devices.append(device)
+                    }
+                }
+            }
+        }
+
+        if foundNamedArray {
+            return devices
+        }
+
+        // Fallback for older Sunshine state files storing unnamed certs under `devices[].certs`.
+        for container in containers {
+            guard let legacyDevices = container["devices"] as? [[String: Any]] else { continue }
+            for entry in legacyDevices {
+                if let certs = entry["certs"] as? [Any], !certs.isEmpty {
+                    let uuid = entry["uniqueid"] as? String
+                    let name = (entry["name"] as? String) ?? "Moonlight 设备"
+                    let device = SunshineRecognizedDevice(uuid: uuid, name: name)
+                    if seenIds.insert(device.id).inserted {
+                        devices.append(device)
+                    }
+                }
+            }
+        }
+
+        return devices
+    }
 
     public static func hasExistingCredentialsInStateFile(at stateURL: URL) -> Bool {
         guard let data = try? Data(contentsOf: stateURL),

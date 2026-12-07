@@ -33,6 +33,7 @@ final class OnboardingWindowController {
         selectedStepModel.sessionNonce &+= 1
         selectedStepModel.isWindowVisible = true
         delegate.refreshDiagnostics()
+        delegate.refreshSyncState()
 
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
@@ -112,8 +113,10 @@ private struct OnboardingWindowView: View {
     @State private var existingUser: String = ""
     @State private var existingPass: String = ""
     @State private var setupStartedOnce = false
-    @State private var initialPairedCount: Int = 0
-    @State private var pairingCompleted = false
+    @State private var sessionBaselinePairedIds: Set<String> = []
+    @State private var didAutoMarkOnboarding = false
+    @State private var liveSunshineDevices: [SunshineRecognizedDevice]?
+    @State private var isPollingSunshineDevices = false
     @State private var copiedHint: String?
     @State private var showAdvancedRollback = false
     @State private var rollbackFeedback: String?
@@ -141,34 +144,46 @@ private struct OnboardingWindowView: View {
         }
         .frame(width: 520, height: 560)
         .onAppear {
-            initialPairedCount = model.syncState.pairedClients.count
+            delegate.refreshSyncState()
+            sessionBaselinePairedIds = Set(model.syncState.pairedClients.map(\.id))
+            didAutoMarkOnboarding = false
             if stepState.step == .autoSetup && !setupStartedOnce {
                 startAutoSetupPipeline()
+            } else if stepState.step == .pairing {
+                ensurePairingStepReady()
             }
         }
         .onChange(of: stepState.sessionNonce) { _ in
+            delegate.refreshSyncState()
             qualityPreset = SunDeckMacPreferences.qualityPreset()
             remoteIntent = SunDeckMacPreferences.remoteAccessIntent()
             setupStartedOnce = false
             autoSetupPhase = .idle
             tailscaleStatus = nil
             rollbackFeedback = nil
+            copiedHint = nil
             scheduledPermissionAdvance = false
+            sessionBaselinePairedIds = Set(model.syncState.pairedClients.map(\.id))
+            didAutoMarkOnboarding = false
+            liveSunshineDevices = nil
             if stepState.step == .autoSetup {
                 startAutoSetupPipeline()
+            } else if stepState.step == .pairing {
+                ensurePairingStepReady()
             }
         }
         .onChange(of: stepState.step) { newStep in
             scheduledPermissionAdvance = false
             if newStep == .autoSetup && !setupStartedOnce {
                 startAutoSetupPipeline()
-            } else if newStep == .pairing && model.syncState.activePin == nil {
-                delegate.refreshPairingPin()
+            } else if newStep == .pairing {
+                ensurePairingStepReady()
             }
         }
         .onReceive(pollTimer) { _ in
             guard stepState.isWindowVisible else { return }
             delegate.refreshDiagnostics()
+            delegate.refreshSyncState()
             handlePollingTick()
         }
     }
@@ -570,6 +585,13 @@ private struct OnboardingWindowView: View {
             }
         }
 
+        let sunshineDevices = liveSunshineDevices ?? model.diagnostics.configAudit.recognizedDevices
+        let deviceStatuses = DevicePairingStatusResolver.resolve(
+            sunshineDevices: sunshineDevices,
+            pairedClients: sync.pairedClients,
+            connectedClientIds: sync.connectedClientIds
+        )
+
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("在 Windows 上打开 SunDeck 完成配对")
@@ -581,24 +603,10 @@ private struct OnboardingWindowView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if pairingCompleted || sync.connectedClientCount > 0 {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已成功连上你的 Windows 电脑")
-                            .font(.subheadline.weight(.semibold))
-                        Text("现在可以关闭向导，随时通过右上角或顶部菜单栏使用 SunDeck。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.green.opacity(0.1))
-                .cornerRadius(10)
-            }
+            recognizedDevicesCard(
+                sunshineDevices: sunshineDevices,
+                deviceStatuses: deviceStatuses
+            )
 
             VStack(spacing: 10) {
                 if let pin = sync.activePin {
@@ -927,18 +935,149 @@ private struct OnboardingWindowView: View {
                 }
             }
         case .pairing:
-            if model.syncState.pairedClients.count > initialPairedCount || model.syncState.connectedClientCount > 0 {
-                if !pairingCompleted {
-                    pairingCompleted = true
-                    delegate.markOnboardingCompleted()
-                }
+            if model.syncState.activePin == nil && model.syncState.pairingLockedUntil == nil {
+                delegate.refreshPairingPin()
+            }
+            refreshSunshineClientsIfNeeded()
+            let currentPairedIds = Set(model.syncState.pairedClients.map(\.id))
+            if !currentPairedIds.subtracting(sessionBaselinePairedIds).isEmpty && !didAutoMarkOnboarding {
+                didAutoMarkOnboarding = true
+                delegate.markOnboardingCompleted()
             }
         default:
             break
         }
     }
 
+    private func ensurePairingStepReady() {
+        if model.syncState.activePin == nil && model.syncState.pairingLockedUntil == nil {
+            delegate.refreshPairingPin()
+        }
+        refreshSunshineClientsIfNeeded()
+    }
+
+    private func refreshSunshineClientsIfNeeded() {
+        guard !isPollingSunshineDevices else { return }
+        guard model.diagnostics.sunshine.isRunning else {
+            liveSunshineDevices = nil
+            return
+        }
+        isPollingSunshineDevices = true
+        Task { @MainActor in
+            defer { isPollingSunshineDevices = false }
+            switch await delegate.sunshineAPIClient.listPairedClients() {
+            case .success(let devices):
+                if liveSunshineDevices != devices {
+                    liveSunshineDevices = devices
+                }
+            case .failure:
+                if liveSunshineDevices != nil {
+                    liveSunshineDevices = nil
+                }
+            }
+        }
+    }
+
     // MARK: - Subviews
+
+    private func recognizedDevicesCard(
+        sunshineDevices: [SunshineRecognizedDevice],
+        deviceStatuses: [RecognizedDevicePairingStatus]
+    ) -> some View {
+        let recognizedCount = deviceStatuses.filter(\.recognizedBySunshine).count
+        let unpairedSunshineCount = deviceStatuses.filter { $0.recognizedBySunshine && !$0.sunDeckState.isPaired }.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("当前 Sunshine 已识别设备与 SunDeck 配对情况")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Text(recognizedCount == 0 ? "Sunshine 暂无设备" : "Sunshine 已识别 \(recognizedCount) 台")
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            if deviceStatuses.isEmpty {
+                Text("当前 Sunshine 尚未识别到配对设备。请在控制端打开 SunDeck 输入下方 6 位配对码完成配对。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(deviceStatuses) { item in
+                        recognizedDeviceRow(item)
+                    }
+                }
+
+                if unpairedSunshineCount > 0 {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("Sunshine 画面服务已识别上述未配对设备，但尚未完成 SunDeck 配对；请在对应设备上输入下方 6 位配对码。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .cornerRadius(10)
+    }
+
+    private func recognizedDeviceRow(_ item: RecognizedDevicePairingStatus) -> some View {
+        let statusVisual = sunDeckStatusPresentation(for: item.sunDeckState)
+
+        return HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 13))
+                .foregroundStyle(statusVisual.color)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(item.recognizedBySunshine ? "Sunshine 已识别" : "Sunshine 待首次串流配对")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Image(systemName: statusVisual.icon)
+                    .font(.caption2)
+                Text(statusVisual.label)
+                    .font(.caption.weight(.medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .foregroundStyle(statusVisual.color)
+            .background(statusVisual.color.opacity(0.12))
+            .clipShape(Capsule())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.primary.opacity(0.035))
+        .cornerRadius(8)
+    }
+
+    private func sunDeckStatusPresentation(
+        for state: SunDeckDevicePairState
+    ) -> (label: String, icon: String, color: Color) {
+        switch state {
+        case .unpaired:
+            return ("SunDeck 未配对", "exclamationmark.circle.fill", .orange)
+        case .pairedConnected:
+            return ("SunDeck 已配对 · 在线", "checkmark.circle.fill", .green)
+        case .pairedOffline:
+            return ("SunDeck 已配对 · 未在线", "checkmark.circle", .accentColor)
+        }
+    }
 
     private func choiceRow(title: String, subtitle: String, selected: Bool, onSelect: @escaping () -> Void) -> some View {
         Button(action: onSelect) {

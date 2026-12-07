@@ -18,6 +18,140 @@ public struct PermissionDiagnostics: Equatable, Sendable {
     }
 }
 
+public struct SunshineRecognizedDevice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let uuid: String?
+    public let name: String
+
+    public init(uuid: String? = nil, name: String) {
+        let trimmedUUID = uuid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedUUID = (trimmedUUID?.isEmpty == false) ? trimmedUUID : nil
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? "Moonlight 设备" : trimmedName
+        self.uuid = cleanedUUID
+        self.name = finalName
+        self.id = cleanedUUID ?? "name:\(finalName.lowercased())"
+    }
+}
+
+public enum SunDeckDevicePairState: Equatable, Sendable {
+    case unpaired
+    case pairedOffline(clientId: String, clientOS: ClientOS)
+    case pairedConnected(clientId: String, clientOS: ClientOS)
+
+    public var isPaired: Bool {
+        switch self {
+        case .unpaired:
+            return false
+        case .pairedOffline, .pairedConnected:
+            return true
+        }
+    }
+
+    public var isConnected: Bool {
+        if case .pairedConnected = self {
+            return true
+        }
+        return false
+    }
+}
+
+public struct RecognizedDevicePairingStatus: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let recognizedBySunshine: Bool
+    public let sunDeckState: SunDeckDevicePairState
+
+    public init(
+        id: String,
+        name: String,
+        recognizedBySunshine: Bool,
+        sunDeckState: SunDeckDevicePairState
+    ) {
+        self.id = id
+        self.name = name
+        self.recognizedBySunshine = recognizedBySunshine
+        self.sunDeckState = sunDeckState
+    }
+}
+
+public enum DevicePairingStatusResolver {
+    public static func normalizeDeviceName(_ raw: String) -> String {
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasSuffix(".local"), normalized.count > ".local".count {
+            normalized.removeLast(".local".count)
+        }
+        return normalized
+    }
+
+    /// Resolves Sunshine-recognized devices against SunDeck's paired and active WebSocket clients.
+    public static func resolve(
+        sunshineDevices: [SunshineRecognizedDevice],
+        pairedClients: [PairedClientSummary],
+        connectedClientIds: Set<String>
+    ) -> [RecognizedDevicePairingStatus] {
+        let normalizedConnectedIds = Set(connectedClientIds.map { $0.lowercased() })
+        func isClientConnected(_ clientId: String) -> Bool {
+            normalizedConnectedIds.contains(clientId.lowercased())
+        }
+
+        let sortedClients = pairedClients.sorted { lhs, rhs in
+            let lhsOnline = isClientConnected(lhs.id)
+            let rhsOnline = isClientConnected(rhs.id)
+            if lhsOnline != rhsOnline {
+                return lhsOnline && !rhsOnline
+            }
+            return lhs.pairedAt > rhs.pairedAt
+        }
+
+        var consumedClientIds = Set<String>()
+        var seenSunshineNames = Set<String>()
+        var results: [RecognizedDevicePairingStatus] = []
+
+        for sunDevice in sunshineDevices {
+            let sunNormalized = normalizeDeviceName(sunDevice.name)
+            guard seenSunshineNames.insert(sunNormalized).inserted else {
+                continue
+            }
+            let matchedClient = sortedClients.first { client in
+                guard !consumedClientIds.contains(client.id) else { return false }
+                return normalizeDeviceName(client.clientName) == sunNormalized
+            }
+
+            let state: SunDeckDevicePairState
+            if let client = matchedClient {
+                consumedClientIds.insert(client.id)
+                state = isClientConnected(client.id)
+                    ? .pairedConnected(clientId: client.id, clientOS: client.clientOS)
+                    : .pairedOffline(clientId: client.id, clientOS: client.clientOS)
+            } else {
+                state = .unpaired
+            }
+
+            results.append(RecognizedDevicePairingStatus(
+                id: "sunshine:\(sunDevice.id)",
+                name: sunDevice.name,
+                recognizedBySunshine: true,
+                sunDeckState: state
+            ))
+        }
+
+        for client in sortedClients where !consumedClientIds.contains(client.id) {
+            let state: SunDeckDevicePairState = isClientConnected(client.id)
+                ? .pairedConnected(clientId: client.id, clientOS: client.clientOS)
+                : .pairedOffline(clientId: client.id, clientOS: client.clientOS)
+            results.append(RecognizedDevicePairingStatus(
+                id: "sundeck:\(client.id)",
+                name: client.clientName,
+                recognizedBySunshine: false,
+                sunDeckState: state
+            ))
+        }
+
+        return results
+    }
+}
+
 public struct SunshineInstallDiagnostics: Equatable, Sendable {
     public let installed: Bool
     public let binaryPath: String?

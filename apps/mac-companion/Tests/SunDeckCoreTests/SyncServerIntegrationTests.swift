@@ -1048,6 +1048,118 @@ final class SyncServerIntegrationTests: XCTestCase {
         let trailing = buf.subdata(in: sep.upperBound..<buf.endIndex)
         return LoopbackWSClient(conn: conn, initialBytes: trailing)
     }
+
+    func testWebSocketDisconnectAndUnpairImmediatelyEmitUpdatedSnapshots() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-sync-disconnect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let inboxDir = tmpRoot.appendingPathComponent("SunDeckInbox", isDirectory: true)
+        let config = SyncServerConfig(
+            listenPort: 0,
+            clipboardSyncEnabled: true,
+            notifyOnFileReceived: false,
+            revealInFinder: false,
+            inboxPath: inboxDir.path,
+            serverId: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        )
+        let server = try SyncServer(
+            config: config,
+            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
+            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls", isDirectory: true),
+            pairingStorageURL: tmpRoot.appendingPathComponent("paired_clients.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
+            advertiseBonjour: false
+        )
+
+        let snapLock = NSLock()
+        var latestSnapshot: SyncServerSnapshot?
+        let disconnectExp = expectation(description: "snapshot emitted after WS disconnect")
+        var waitingForDisconnect = false
+
+        server.onSnapshotChange = { snap in
+            snapLock.lock()
+            latestSnapshot = snap
+            let shouldFulfill = waitingForDisconnect && snap.connectedClientCount == 0
+            if shouldFulfill {
+                waitingForDisconnect = false
+            }
+            snapLock.unlock()
+            if shouldFulfill {
+                disconnectExp.fulfill()
+            }
+        }
+
+        try server.start()
+        defer { server.stop() }
+
+        let port = server.currentListeningPort()
+        let expectedFP = server.identityBundle.certSHA256
+        let (pin, _) = server.refreshPairingPin()
+        let clientId = "550e8400-e29b-41d4-a716-446655440099"
+        let pairBody = try JSONEncoder().encode(PairRequest(
+            pin: pin,
+            clientId: clientId,
+            clientName: "DESKTOP-WIN",
+            clientOS: .windows,
+            clientVersion: "0.1.0"
+        ))
+
+        let pairHTTP = try sendTLSHTTPRequest(
+            port: port,
+            expectedCertSHA256: expectedFP,
+            rawRequest: buildHTTPRequest(
+                method: "POST",
+                path: "/api/v1/pair",
+                headers: ["Content-Type": "application/json"],
+                body: pairBody
+            )
+        )
+        XCTAssertEqual(pairHTTP.statusCode, 200)
+        let pairResp = try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
+
+        let wsClient = try connectWebSocket(
+            port: port,
+            expectedCertSHA256: expectedFP,
+            token: pairResp.token,
+            clientId: clientId
+        )
+        _ = try wsClient.receiveNextTextMessage(timeout: 3.0)
+
+        let connectedSnap = server.currentSnapshot()
+        XCTAssertEqual(connectedSnap.connectedClientCount, 1)
+        XCTAssertEqual(connectedSnap.connectedClientIds, [clientId])
+
+        snapLock.lock()
+        waitingForDisconnect = true
+        snapLock.unlock()
+        wsClient.close()
+
+        wait(for: [disconnectExp], timeout: 3.0)
+        snapLock.lock()
+        let afterDisconnect = latestSnapshot
+        snapLock.unlock()
+        XCTAssertEqual(afterDisconnect?.connectedClientCount, 0)
+        XCTAssertEqual(afterDisconnect?.connectedClientIds, [])
+        XCTAssertEqual(afterDisconnect?.pairedClients.count, 1)
+
+        // Now revoke from Windows via DELETE /api/v1/pair and verify pairedClients becomes empty immediately.
+        let unpairHTTP = try sendTLSHTTPRequest(
+            port: port,
+            expectedCertSHA256: expectedFP,
+            rawRequest: buildHTTPRequest(
+                method: "DELETE",
+                path: "/api/v1/pair",
+                headers: ["Authorization": "Bearer \(pairResp.token)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(unpairHTTP.statusCode, 200)
+        let finalSnap = server.currentSnapshot()
+        XCTAssertTrue(finalSnap.pairedClients.isEmpty)
+        XCTAssertEqual(finalSnap.connectedClientCount, 0)
+        XCTAssertTrue(finalSnap.connectedClientIds.isEmpty)
+    }
 }
 
 private final class IntegrationNoOpPowerDriver: IOPMAssertionDriver, @unchecked Sendable {

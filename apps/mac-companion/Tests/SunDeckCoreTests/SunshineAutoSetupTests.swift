@@ -463,4 +463,147 @@ final class SunshineAutoSetupTests: XCTestCase {
         }
         XCTAssertTrue(err.error.retryable)
     }
+
+    func testSunshineStateFileReadsRecognizedDevicesAndAuditExposesThem() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-sun-devices-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let confURL = tmpDir.appendingPathComponent("sunshine.conf")
+        let stateURL = tmpDir.appendingPathComponent("sunshine_state.json")
+        try "encoder = videotoolbox\n".write(to: confURL, atomically: true, encoding: .utf8)
+        let stateJSON = """
+        {
+          "root": {
+            "named_devices": [
+              {
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "name": "DESKTOP-WORK",
+                "cert": "-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----"
+              },
+              {
+                "uuid": "66666666-7777-8888-9999-aaaaaaaaaaaa",
+                "name": "Disabled-PC",
+                "enabled": false
+              },
+              {
+                "uuid": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+                "name": "Home-Laptop"
+              }
+            ]
+          }
+        }
+        """
+        try stateJSON.write(to: stateURL, atomically: true, encoding: .utf8)
+
+        let manager = SunshineConfigManager(configURL: confURL)
+        let devices = manager.readRecognizedDevices(stateURL: stateURL, homeDirectory: tmpDir)
+        XCTAssertEqual(devices.map(\.name), ["DESKTOP-WORK", "Home-Laptop"])
+        XCTAssertEqual(devices.first?.uuid, "11111111-2222-3333-4444-555555555555")
+
+        let audit = manager.auditCurrentConfig()
+        XCTAssertEqual(audit.recognizedDevices.map(\.name), ["DESKTOP-WORK", "Home-Laptop"])
+    }
+
+    func testSunshineAPIClientListsPairedClients() async throws {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "sundeck_admin", password: "secret")
+        let transport = StubRESTTransport()
+        transport.response = (
+            Data("""
+            {
+              "status": true,
+              "named_certs": [
+                {"uuid": "abc-1", "name": "DESKTOP-WORK"},
+                {"uuid": "abc-2", "hostname": "Surface-Pro"}
+              ]
+            }
+            """.utf8),
+            200
+        )
+
+        let client = SunshineAPIClient(credentialStore: store, transport: transport)
+        let result = await client.listPairedClients()
+        switch result {
+        case .success(let devices):
+            XCTAssertEqual(devices.map(\.name), ["DESKTOP-WORK", "Surface-Pro"])
+            XCTAssertEqual(devices.map(\.uuid), ["abc-1", "abc-2"])
+        case .failure(let error):
+            XCTFail("Expected client list success, got \(error)")
+        }
+        XCTAssertEqual(transport.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(transport.lastRequest?.url?.path, "/api/clients/list")
+    }
+
+    func testDevicePairingStatusResolverDistinguishesSunshineOnlyVsSunDeckPairedAndOnline() {
+        let sunshineDevices = [
+            SunshineRecognizedDevice(uuid: "u-1", name: "DESKTOP-UNPAIRED"),
+            SunshineRecognizedDevice(uuid: "u-2", name: "DESKTOP-ONLINE.local"),
+            SunshineRecognizedDevice(uuid: "u-3", name: "LAPTOP-OFFLINE")
+        ]
+        let pairedClients = [
+            PairedClientSummary(
+                id: "c-online",
+                clientName: "desktop-online",
+                clientOS: .windows,
+                pairedAt: 200,
+                lastSeenAt: 210
+            ),
+            PairedClientSummary(
+                id: "c-offline",
+                clientName: "LAPTOP-OFFLINE",
+                clientOS: .windows,
+                pairedAt: 100,
+                lastSeenAt: 150
+            ),
+            PairedClientSummary(
+                id: "c-sundeck-only",
+                clientName: "NEW-PC",
+                clientOS: .windows,
+                pairedAt: 300,
+                lastSeenAt: 300
+            )
+        ]
+
+        let statuses = DevicePairingStatusResolver.resolve(
+            sunshineDevices: sunshineDevices,
+            pairedClients: pairedClients,
+            connectedClientIds: ["c-online", "c-sundeck-only"]
+        )
+
+        XCTAssertEqual(statuses.count, 4)
+
+        XCTAssertEqual(statuses[0].name, "DESKTOP-UNPAIRED")
+        XCTAssertTrue(statuses[0].recognizedBySunshine)
+        XCTAssertEqual(statuses[0].sunDeckState, .unpaired)
+
+        XCTAssertEqual(statuses[1].name, "DESKTOP-ONLINE.local")
+        XCTAssertTrue(statuses[1].recognizedBySunshine)
+        XCTAssertEqual(statuses[1].sunDeckState, .pairedConnected(clientId: "c-online", clientOS: .windows))
+
+        XCTAssertEqual(statuses[2].name, "LAPTOP-OFFLINE")
+        XCTAssertTrue(statuses[2].recognizedBySunshine)
+        XCTAssertEqual(statuses[2].sunDeckState, .pairedOffline(clientId: "c-offline", clientOS: .windows))
+
+        XCTAssertEqual(statuses[3].name, "NEW-PC")
+        XCTAssertFalse(statuses[3].recognizedBySunshine)
+        XCTAssertEqual(statuses[3].sunDeckState, .pairedConnected(clientId: "c-sundeck-only", clientOS: .windows))
+    }
+
+    func testDevicePairingStatusResolverDeduplicatesSameNameWithDifferentUUIDs() {
+        let sunshineDevices = [
+            SunshineRecognizedDevice(uuid: "4F564AB2-DDBF-2508-1A9C-C36FF9EF9F41", name: "HONOR_OF_QU"),
+            SunshineRecognizedDevice(uuid: "F917A406-4B37-6921-AA82-6A0EF2D6EAEC", name: "HONOR_OF_QU")
+        ]
+        let statuses = DevicePairingStatusResolver.resolve(
+            sunshineDevices: sunshineDevices,
+            pairedClients: [],
+            connectedClientIds: []
+        )
+        XCTAssertEqual(statuses.count, 1)
+        XCTAssertEqual(statuses[0].name, "HONOR_OF_QU")
+        XCTAssertTrue(statuses[0].recognizedBySunshine)
+        XCTAssertEqual(statuses[0].sunDeckState, .unpaired)
+    }
 }

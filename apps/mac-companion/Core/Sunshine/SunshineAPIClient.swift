@@ -416,6 +416,126 @@ public final class SunshineAPIClient: @unchecked Sendable {
             ))
         }
     }
+
+    public func listPairedClients(
+        credentials: SunshineCredentials? = nil
+    ) async -> Result<[SunshineRecognizedDevice], IPCErrorResponse> {
+        guard let creds = credentials ?? credentialStore.loadCredentials() else {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "未保存 Sunshine 本地管理凭据。",
+                retryable: false
+            ))
+        }
+        guard let url = URL(string: "/api/clients/list", relativeTo: baseURL),
+              let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: "无效的 Sunshine API 地址。"
+            ))
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 2.5)
+        request.httpMethod = "GET"
+        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, statusCode) = try await transport.send(request)
+            if statusCode == 401 || statusCode == 403 {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "本机 Sunshine 管理凭据校验未通过。",
+                    retryable: false
+                ))
+            }
+            guard (200..<300).contains(statusCode) else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Sunshine 设备列表接口返回状态码 \(statusCode)。",
+                    retryable: true
+                ))
+            }
+            return Self.parseClientsListResponse(data)
+        } catch {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "无法连接到本机 Sunshine 服务。",
+                retryable: true
+            ))
+        }
+    }
+
+    public static func parseClientsListResponse(
+        _ data: Data
+    ) -> Result<[SunshineRecognizedDevice], IPCErrorResponse> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "Sunshine 设备列表响应格式无效。",
+                retryable: true
+            ))
+        }
+
+        var rawArrays: [[[String: Any]]] = []
+        if let topArray = root as? [[String: Any]] {
+            rawArrays.append(topArray)
+        } else if let obj = root as? [String: Any] {
+            if let ok = obj["status"] as? Bool, !ok {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: "Sunshine 未返回有效设备列表。",
+                    retryable: true
+                ))
+            }
+            for key in ["named_certs", "named_devices", "clients"] {
+                if let arr = obj[key] as? [[String: Any]] {
+                    rawArrays.append(arr)
+                }
+            }
+            if let dataDict = obj["data"] as? [String: Any] {
+                for key in ["named_certs", "named_devices", "clients"] {
+                    if let arr = dataDict[key] as? [[String: Any]] {
+                        rawArrays.append(arr)
+                    }
+                }
+            } else if let dataArr = obj["data"] as? [[String: Any]] {
+                rawArrays.append(dataArr)
+            }
+        } else {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: "Sunshine 设备列表响应结构无效。",
+                retryable: true
+            ))
+        }
+
+        var seenIds = Set<String>()
+        var devices: [SunshineRecognizedDevice] = []
+        for arr in rawArrays {
+            for entry in arr {
+                if let enabled = entry["enabled"] as? Bool, !enabled {
+                    continue
+                }
+                if let enabledStr = entry["enabled"] as? String,
+                   enabledStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "false" {
+                    continue
+                }
+                let uuid = (entry["uuid"] as? String) ?? (entry["id"] as? String)
+                let name = (entry["name"] as? String) ?? (entry["hostname"] as? String) ?? ""
+                let trimmedUUID = uuid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedUUID.isEmpty || !trimmedName.isEmpty else {
+                    continue
+                }
+                let device = SunshineRecognizedDevice(uuid: uuid, name: name)
+                if seenIds.insert(device.id).inserted {
+                    devices.append(device)
+                }
+            }
+        }
+
+        return .success(devices)
+    }
 }
 
 private final class LocalhostSelfSignedTrustDelegate: NSObject, URLSessionDelegate {

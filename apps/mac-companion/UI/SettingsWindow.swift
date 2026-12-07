@@ -362,9 +362,10 @@ private struct PairingSettingsView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(client.clientName)
                                         .font(.system(size: 13, weight: .medium))
-                                    Text(client.clientOS.rawValue.capitalized)
+                                    let isOnline = model.syncState.connectedClientIds.contains { $0.caseInsensitiveCompare(client.id) == .orderedSame }
+                                    Text("\(client.clientOS.rawValue.capitalized) · \(isOnline ? "在线" : "未连接")")
                                         .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(isOnline ? SDTheme.success : .secondary)
                                 }
                                 Spacer()
                                 Button("撤销") {

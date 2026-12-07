@@ -403,6 +403,13 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         _ = syncServer?.refreshPairingPin()
     }
 
+    func refreshSyncState() {
+        guard let syncServer else { return }
+        let snap = syncServer.currentSnapshot()
+        model.updateSyncState(snap)
+        fileDropDockController?.update(syncState: snap, licenseState: model.licenseState)
+    }
+
     func toggleClipboardSync() {
         guard let syncServer else { return }
         syncServer.setClipboardSyncEnabled(!model.syncState.clipboardSyncEnabled)
