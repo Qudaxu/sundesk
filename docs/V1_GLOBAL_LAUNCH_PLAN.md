@@ -232,7 +232,8 @@ flowchart LR
 
 - **工程侧**：
   - [x] 将本总纲落盘归档至 `docs/V1_GLOBAL_LAUNCH_PLAN.md`
-  - [ ] 启动 **Step 1**：修复 Windows `0xc0000409` 崩溃隐患 + 落地 7 天离线试用模型与双端单测
+  - [x] 完成 **Step 1**：修复 Windows `0xc0000409` 崩溃隐患 + 落地 7 天离线试用模型与双端单测（`0a51c12` / `bb762de`：Mac `106/106 + 3/3` · Win 前端 `4/4` · Schema `11/11` · Win 实测完成）
+  - [ ] 启动 **Step 2**：前 3 分钟防流失 UX（Onboarding Step 4 分流与内置 4 位 PIN 审批、菜单栏实时虚拟屏规格与温和试用倒计时）+ 全端 EN/ZH 双语本地化（英文第一优先级、消除 UI “UU”品牌词）
 - **运营侧（可与 Step 1 并行）**：
   - [ ] 申请 **Apple Developer Program（$99/年）**（审核通常 1–3 天）
   - [ ] 注册 **Lemon Squeezy**（或 **Creem**）个人账号及 **Cloudflare / Resend** 免费账号
