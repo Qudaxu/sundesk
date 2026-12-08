@@ -51,6 +51,7 @@ import {
 import { containsDraggedFiles, hasDroppedDirectory } from './dock/dockHelpers';
 import { OnboardingWizard } from './onboarding/OnboardingWizard';
 import { PairedDevices } from './PairedDevices';
+import { useLanguage, type LanguagePreference } from './i18n';
 
 type ThemePreference = 'system' | 'light' | 'dark';
 type ActiveView = 'home' | 'settings' | 'license';
@@ -139,6 +140,7 @@ function Switch({
 }
 
 export default function App() {
+  const { preference: langPreference, setPreference: setLangPreference, t } = useLanguage();
   const inWebView = useMemo(isInsideWebView, []);
   const [state, setState] = useState<SundeckState>(inWebView ? emptyState : browserPreviewState);
   const [view, setView] = useState<ActiveView>('home');
@@ -258,7 +260,10 @@ export default function App() {
                 color: 'var(--sd-warning)',
               }}
             >
-              浏览器预览模式：请从 Windows 系统托盘打开 SunDeck 以控制真实服务。
+              {t(
+                'Browser preview mode: open SunDeck from the Windows system tray to control the live service.',
+                '浏览器预览模式：请从 Windows 系统托盘打开 SunDeck 以控制真实服务。',
+              )}
             </div>
           </div>
         )}
@@ -268,12 +273,12 @@ export default function App() {
   }
 
   const statusText = !state.paired
-    ? '等待配对'
+    ? t('Not Paired', '等待配对')
     : connected
-      ? `${state.server_name || 'Mac'} 在线`
+      ? t(`${state.server_name || 'Mac'} Online`, `${state.server_name || 'Mac'} 在线`)
       : state.sync_state === 'reconnecting'
-        ? '重连中'
-        : '离线';
+        ? t('Reconnecting', '重连中')
+        : t('Offline', '离线');
 
   const statusDotColor = !state.paired
     ? 'var(--sd-text-tertiary)'
@@ -281,19 +286,19 @@ export default function App() {
       ? 'var(--sd-success)'
       : 'var(--sd-warning)';
 
-  const qualitySummary = `${state.quality_preset === 'office' ? '办公超清晰' : '影音流畅'} · ${
+  const qualitySummary = `${state.quality_preset === 'office' ? t('Crisp Text', '办公超清晰') : t('Smooth Media', '影音流畅')} · ${
     state.refresh_policy === 'auto_high'
-      ? `自动 ${state.monitor_refresh_hz >= 120 ? '120Hz' : `${state.monitor_refresh_hz}Hz`}`
-      : '锁定 60Hz'
+      ? t(`Auto ${state.monitor_refresh_hz >= 120 ? '120Hz' : `${state.monitor_refresh_hz}Hz`}`, `自动 ${state.monitor_refresh_hz >= 120 ? '120Hz' : `${state.monitor_refresh_hz}Hz`}`)
+      : t('Lock 60Hz', '锁定 60Hz')
   }`;
 
   const licenseShortLabel = isPro
     ? state.license.perpetual
-      ? '永久授权'
-      : '已激活授权'
+      ? t('Lifetime License', '永久授权')
+      : t('Active License', '已激活授权')
     : uploadBlockedByStrictGate
-      ? '试用已到期 · 需激活'
-      : '7 天全功能试用';
+      ? t('Trial Ended · Activate', '试用已到期 · 需激活')
+      : t('7-Day Full Trial', '7 天全功能试用');
 
   if (view !== 'home') {
     return (
@@ -315,22 +320,22 @@ export default function App() {
             style={{ color: 'var(--sd-text-primary)' }}
           >
             <ArrowLeft size={15} strokeWidth={1.75} />
-            <span>返回</span>
+            <span>{t('Back', '返回')}</span>
           </button>
-          <span className="text-[14px] font-semibold">设置</span>
+          <span className="text-[14px] font-semibold">{t('Settings', '设置')}</span>
           <div className="w-12" />
         </header>
 
         <div className="mx-auto flex w-full max-w-[540px] flex-1 flex-col gap-5 px-5 py-5">
-          {/* 连接与画质 */}
+          {/* Connection & Stream Quality */}
           <section className="space-y-2">
             <h2 className="px-1 text-[12px] font-medium" style={{ color: 'var(--sd-text-secondary)' }}>
-              连接与画质
+              {t('Connection & Quality', '连接与画质')}
             </h2>
             <div className="sd-surface divide-y divide-[var(--sd-border-subtle)] rounded-[10px]">
               <div className="p-3.5">
                 <div className="mb-2.5 flex items-center justify-between">
-                  <span className="text-[13px] font-medium">画质场景</span>
+                  <span className="text-[13px] font-medium">{t('Quality Preset', '画质场景')}</span>
                   {state.setup_status.reconnect_pending && (
                     <button
                       type="button"
@@ -340,7 +345,7 @@ export default function App() {
                       style={{ background: 'var(--sd-accent)' }}
                     >
                       <RefreshCw size={11} />
-                      立即重连生效
+                      {t('Reconnect to Apply', '立即重连生效')}
                     </button>
                   )}
                 </div>
@@ -360,11 +365,11 @@ export default function App() {
                           : 'var(--sd-bg-subtle)',
                     }}
                   >
-                    <div className="text-[12.5px] font-medium">办公 / 写代码</div>
+                    <div className="text-[12.5px] font-medium">{t('Work & Code', '办公 / 写代码')}</div>
                     <div className="mt-0.5 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
                       {state.setup_status.yuv444_degraded_to_420
-                        ? '高码率高清低延迟模式'
-                        : '文字超清晰，低延迟优化'}
+                        ? t('High-bitrate HD low-latency mode', '高码率高清低延迟模式')
+                        : t('4:4:4 crisp text, low-latency tuned', '文字超清晰，低延迟优化')}
                     </div>
                   </button>
                   <button
@@ -382,9 +387,9 @@ export default function App() {
                           : 'var(--sd-bg-subtle)',
                     }}
                   >
-                    <div className="text-[12.5px] font-medium">影音 / 省流量</div>
+                    <div className="text-[12.5px] font-medium">{t('Media & Low Bandwidth', '影音 / 省流量')}</div>
                     <div className="mt-0.5 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                      更省带宽，弱网更流畅
+                      {t('Lower bandwidth, smoother on remote networks', '更省带宽，弱网更流畅')}
                     </div>
                   </button>
                 </div>
@@ -392,9 +397,9 @@ export default function App() {
 
               <div className="flex items-center justify-between px-3.5 py-3">
                 <div>
-                  <div className="text-[13px] font-medium">刷新率策略</div>
+                  <div className="text-[13px] font-medium">{t('Refresh Rate Policy', '刷新率策略')}</div>
                   <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                    当前本机显示器 {state.monitor_refresh_hz}Hz
+                    {t(`Current monitor: ${state.monitor_refresh_hz}Hz`, `当前本机显示器 ${state.monitor_refresh_hz}Hz`)}
                   </div>
                 </div>
                 <div
@@ -403,8 +408,8 @@ export default function App() {
                 >
                   {(
                     [
-                      ['auto_high', '自动高刷'],
-                      ['lock_60', '锁定 60Hz'],
+                      ['auto_high', t('Auto High Hz', '自动高刷')],
+                      ['lock_60', t('Lock 60Hz', '锁定 60Hz')],
                     ] as const
                   ).map(([val, label]) => (
                     <button
@@ -438,23 +443,52 @@ export default function App() {
 
           <PairedDevices state={state} />
 
-          {/* 外观与控制坞 */}
+          {/* Appearance, Language & Floating Dock */}
           <section className="space-y-2">
             <h2 className="px-1 text-[12px] font-medium" style={{ color: 'var(--sd-text-secondary)' }}>
-              外观与悬浮控制坞
+              {t('Language, Appearance & Dock', '语言、外观与悬浮控制坞')}
             </h2>
             <div className="sd-surface divide-y divide-[var(--sd-border-subtle)] rounded-[10px]">
               <div className="flex items-center justify-between px-3.5 py-3">
-                <span className="text-[13px] font-medium">外观模式</span>
+                <span className="text-[13px] font-medium">{t('Language', '界面语言')}</span>
                 <div
                   className="inline-flex rounded-[7px] p-0.5"
                   style={{ background: 'var(--sd-bg-subtle)' }}
                 >
                   {(
                     [
-                      ['system', '跟随系统'],
-                      ['light', '浅色'],
-                      ['dark', '深色'],
+                      ['system', t('System', '跟随系统')],
+                      ['en', 'English'],
+                      ['zh', '中文'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setLangPreference(val as LanguagePreference)}
+                      className="rounded-[5px] px-2.5 py-1 text-[11.5px] font-medium transition-colors"
+                      style={{
+                        background: langPreference === val ? 'var(--sd-bg-surface)' : 'transparent',
+                        color:
+                          langPreference === val ? 'var(--sd-text-primary)' : 'var(--sd-text-secondary)',
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between px-3.5 py-3">
+                <span className="text-[13px] font-medium">{t('Appearance', '外观模式')}</span>
+                <div
+                  className="inline-flex rounded-[7px] p-0.5"
+                  style={{ background: 'var(--sd-bg-subtle)' }}
+                >
+                  {(
+                    [
+                      ['system', t('System', '跟随系统')],
+                      ['light', t('Light', '浅色')],
+                      ['dark', t('Dark', '深色')],
                     ] as const
                   ).map(([val, label]) => (
                     <button
@@ -475,29 +509,29 @@ export default function App() {
               </div>
               <div className="flex items-center justify-between px-3.5 py-3">
                 <div>
-                  <div className="text-[13px] font-medium">右上角隐身式悬浮控制坞</div>
+                  <div className="text-[13px] font-medium">{t('Right-Edge Floating Control Dock', '右上角隐身式悬浮控制坞')}</div>
                   <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                    全屏远程 Mac 时在右侧边缘悬停呼出快捷控制栏
+                    {t('Hover the right edge during fullscreen streams for quick display, keymap & file controls', '全屏远程 Mac 时在右侧边缘悬停呼出快捷控制栏')}
                   </div>
                 </div>
                 <Switch
                   checked={state.dock_enabled}
                   onChange={setDockEnabled}
-                  label="启用右上角悬浮控制坞"
+                  label={t('Enable floating control dock', '启用右上角悬浮控制坞')}
                 />
               </div>
             </div>
           </section>
 
-          {/* 文件与快捷键 */}
+          {/* Files & Hotkey */}
           <section className="space-y-2">
             <h2 className="px-1 text-[12px] font-medium" style={{ color: 'var(--sd-text-secondary)' }}>
-              文件与快捷键
+              {t('Files & Shortcut', '文件与快捷键')}
             </h2>
             <div className="sd-surface divide-y divide-[var(--sd-border-subtle)] rounded-[10px]">
               <div className="flex items-center justify-between gap-3 px-3.5 py-3">
                 <div className="min-w-0">
-                  <div className="text-[13px] font-medium">SunDeck 接收文件夹</div>
+                  <div className="text-[13px] font-medium">{t('SunDeck Inbox Folder', 'SunDeck 接收文件夹')}</div>
                   <div
                     className="truncate font-mono text-[11px]"
                     style={{ color: 'var(--sd-text-secondary)' }}
@@ -512,16 +546,16 @@ export default function App() {
                   style={{ background: 'var(--sd-bg-subtle)' }}
                 >
                   <FolderOpen size={13} />
-                  打开
+                  {t('Open', '打开')}
                 </button>
               </div>
 
               <div className="space-y-2.5 px-3.5 py-3">
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-[13px] font-medium">资源管理器发文件快捷键</div>
+                    <div className="text-[13px] font-medium">{t('Explorer Send-File Hotkey', '资源管理器发文件快捷键')}</div>
                     <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                      默认关闭；开启后选中文件按 {state.hotkey.label} 直接发给 Mac
+                      {t(`Off by default; press ${state.hotkey.label} with files selected to send to Mac`, `默认关闭；开启后选中文件按 ${state.hotkey.label} 直接发给 Mac`)}
                     </div>
                   </div>
                   <Switch
@@ -531,7 +565,7 @@ export default function App() {
                       setDraft(next);
                       setHotkey(next);
                     }}
-                    label="启用全局发送文件快捷键"
+                    label={t('Enable global send-file hotkey', '启用全局发送文件快捷键')}
                   />
                 </div>
                 {draft.enabled && (
@@ -564,7 +598,7 @@ export default function App() {
                       }}
                     >
                       <Keyboard size={13} />
-                      {capturing ? '请按下组合键（如 Ctrl+Alt+U）…' : `修改快捷键 (${state.hotkey.label})`}
+                      {capturing ? t('Press key combo (e.g. Ctrl+Alt+U)…', '请按下组合键（如 Ctrl+Alt+U）…') : t(`Change Hotkey (${state.hotkey.label})`, `修改快捷键 (${state.hotkey.label})`)}
                     </button>
                   </div>
                 )}
@@ -572,7 +606,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* 授权 */}
+          {/* License */}
           <section className="space-y-2">
             <h2
               ref={licenseHeading}
@@ -580,7 +614,7 @@ export default function App() {
               className="scroll-mt-[64px] px-1 text-[12px] font-medium"
               style={{ color: 'var(--sd-text-secondary)' }}
             >
-              授权
+              {t('License', '授权')}
             </h2>
             <div className="sd-surface space-y-3 rounded-[10px] p-3.5">
               <div className="flex items-center justify-between">
@@ -594,10 +628,10 @@ export default function App() {
                     <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
                       {state.license.message ||
                         (isPro
-                          ? '已激活全功能离线永久授权'
+                          ? t('Offline lifetime license active', '已激活全功能离线永久授权')
                           : uploadBlockedByStrictGate
-                            ? 'Mac 端 7 天试用已到期，粘贴永久激活码可立即恢复全部功能'
-                            : '试用期全功能开放；在 Mac 激活永久码后自动同步，也可直接粘贴')}
+                            ? t('Mac 7-day trial ended — paste a lifetime key to unlock immediately', 'Mac 端 7 天试用已到期，粘贴永久激活码可立即恢复全部功能')
+                            : t('Full features unlocked during trial; syncs automatically when activated on Mac', '试用期全功能开放；在 Mac 激活永久码后自动同步，也可直接粘贴'))}
                     </div>
                   </div>
                 </div>
@@ -608,7 +642,7 @@ export default function App() {
                     className="rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--sd-bg-hover)]"
                     style={{ background: 'var(--sd-bg-subtle)' }}
                   >
-                    同步状态
+                    {t('Sync Status', '同步状态')}
                   </button>
                 )}
               </div>
@@ -617,7 +651,7 @@ export default function App() {
                 <input
                   value={licenseInput}
                   onChange={(e) => setLicenseInput(e.target.value)}
-                  placeholder="粘贴 SUNDECK1... 离线激活码"
+                  placeholder={t('Paste SUNDECK1... offline license key', '粘贴 SUNDECK1... 离线激活码')}
                   className="min-w-0 flex-1 rounded-[6px] border px-2.5 py-1.5 font-mono text-[11.5px] outline-none"
                   style={{
                     background: 'var(--sd-bg-canvas)',
@@ -634,7 +668,7 @@ export default function App() {
                   className="rounded-[6px] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
                   style={{ background: 'var(--sd-accent)' }}
                 >
-                  激活
+                  {t('Activate', '激活')}
                 </button>
                 {state.license.status !== 'unlicensed' && (
                   <button
@@ -643,7 +677,7 @@ export default function App() {
                     className="rounded-[6px] px-2.5 py-1.5 text-[12px]"
                     style={{ color: 'var(--sd-danger)' }}
                   >
-                    清除
+                    {t('Remove', '清除')}
                   </button>
                 )}
               </div>
@@ -651,7 +685,7 @@ export default function App() {
               {state.active_device_id && state.legacy_license_available && (
                 <button type="button" onClick={bindLegacyLicense}
                   className="rounded-[6px] border border-[var(--sd-border-default)] px-2.5 py-1.5 text-[12px]">
-                  将旧离线授权绑定到当前 Mac
+                  {t('Bind legacy offline license to this Mac', '将旧离线授权绑定到当前 Mac')}
                 </button>
               )}
 
@@ -668,7 +702,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* 高级与诊断（默认折叠） */}
+          {/* Advanced & Diagnostics (collapsed by default) */}
           <section className="sd-surface rounded-[10px]">
             <button
               type="button"
@@ -677,7 +711,7 @@ export default function App() {
             >
               <span className="inline-flex items-center gap-2 text-[13px] font-medium">
                 <Wrench size={14} style={{ color: 'var(--sd-text-secondary)' }} />
-                高级与诊断
+                {t('Advanced & Diagnostics', '高级与诊断')}
               </span>
               {showAdvanced ? (
                 <ChevronDown size={15} style={{ color: 'var(--sd-text-secondary)' }} />
@@ -693,12 +727,12 @@ export default function App() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-medium">远程画面组件路径 (Moonlight)</div>
+                    <div className="font-medium">{t('Moonlight Client Path', '远程画面组件路径 (Moonlight)')}</div>
                     <div
                       className="truncate font-mono text-[11px]"
                       style={{ color: 'var(--sd-text-secondary)' }}
                     >
-                      {state.moonlight_path || '未检测到'}
+                      {state.moonlight_path || t('Not detected', '未检测到')}
                     </div>
                   </div>
                   <div className="flex shrink-0 gap-1.5">
@@ -708,7 +742,7 @@ export default function App() {
                       className="rounded-[6px] px-2 py-1 text-[11.5px]"
                       style={{ background: 'var(--sd-bg-subtle)' }}
                     >
-                      选择路径
+                      {t('Browse', '选择路径')}
                     </button>
                     {state.setup_status.moonlight_backup_exists && (
                       <button
@@ -717,7 +751,7 @@ export default function App() {
                         className="rounded-[6px] px-2 py-1 text-[11.5px]"
                         style={{ background: 'var(--sd-bg-subtle)' }}
                       >
-                        还原原配置
+                        {t('Restore Backup', '还原原配置')}
                       </button>
                     )}
                   </div>
@@ -725,9 +759,9 @@ export default function App() {
 
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="font-medium">画面防撕裂缓冲 (V-Sync)</div>
+                    <div className="font-medium">{t('V-Sync', '画面防撕裂缓冲 (V-Sync)')}</div>
                     <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                      默认关闭以降低鼠标延迟
+                      {t('Off by default for lower mouse latency', '默认关闭以降低鼠标延迟')}
                     </div>
                   </div>
                   <Switch
@@ -739,15 +773,15 @@ export default function App() {
                         refresh_policy: state.refresh_policy,
                       })
                     }
-                    label="开启 V-Sync"
+                    label={t('Enable V-Sync', '开启 V-Sync')}
                   />
                 </div>
 
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="font-medium">帧平滑缓冲 (Frame Pacing)</div>
+                    <div className="font-medium">{t('Frame Pacing', '帧平滑缓冲 (Frame Pacing)')}</div>
                     <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                      默认关闭以获得最低输入延迟
+                      {t('Off by default for lowest input latency', '默认关闭以获得最低输入延迟')}
                     </div>
                   </div>
                   <Switch
@@ -759,7 +793,7 @@ export default function App() {
                         refresh_policy: state.refresh_policy,
                       })
                     }
-                    label="开启 Frame Pacing"
+                    label={t('Enable Frame Pacing', '开启 Frame Pacing')}
                   />
                 </div>
 
@@ -771,11 +805,11 @@ export default function App() {
                   }}
                 >
                   <div>
-                    主机：{state.paired ? `${state.host}:${state.port}` : '未配对'}
+                    {t('Host:', '主机：')}{state.paired ? `${state.host}:${state.port}` : t('Not paired', '未配对')}
                   </div>
-                  <div>证书指纹：{fingerprint}</div>
-                  <div>显卡：{state.gpu_capability.adapter_name || '默认'}</div>
-                  <div>延迟自检：远程画面中按 Ctrl+Alt+Shift+S 查看硬解与解码耗时</div>
+                  <div>{t('Cert Fingerprint:', '证书指纹：')}{fingerprint}</div>
+                  <div>{t('GPU:', '显卡：')}{state.gpu_capability.adapter_name || t('Default', '默认')}</div>
+                  <div>{t('Latency Overlay: Press Ctrl+Alt+Shift+S during a stream to inspect decode stats', '延迟自检：远程画面中按 Ctrl+Alt+Shift+S 查看硬解与解码耗时')}</div>
                 </div>
               </div>
             )}
@@ -790,7 +824,7 @@ export default function App() {
       className="flex min-h-full flex-col"
       style={{ background: 'var(--sd-bg-canvas)', color: 'var(--sd-text-primary)' }}
     >
-      {/* 极简顶栏 */}
+      {/* Minimal Header */}
       <header
         className="flex h-[52px] shrink-0 items-center justify-between px-5"
         style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}
@@ -812,8 +846,8 @@ export default function App() {
           </div>
           <button
             type="button"
-            title="设置"
-            aria-label="打开设置"
+            title={t('Settings', '设置')}
+            aria-label={t('Open Settings', '打开设置')}
             onClick={() => setView('settings')}
             className="flex size-8 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--sd-bg-hover)]"
             style={{ color: 'var(--sd-text-secondary)' }}
@@ -823,7 +857,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* 主体内容区 */}
+      {/* Main Content */}
       <div className="mx-auto flex w-full max-w-[540px] flex-1 flex-col px-5">
         {state.last_error && (
           <div
@@ -843,7 +877,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Hero 主控区 */}
+        {/* Hero Section */}
         <section className="flex flex-col items-center py-8 text-center">
           <div
             className="mb-3 flex size-14 items-center justify-center rounded-[14px]"
@@ -859,17 +893,17 @@ export default function App() {
           {state.paired ? (
             <>
               <h1 className="text-[18px] font-semibold tracking-tight">
-                {state.server_name || '我的 Mac'}
+                {state.server_name || t('My Mac', '我的 Mac')}
               </h1>
               <p
                 className="tabular-nums mt-1 text-[12.5px]"
                 style={{ color: 'var(--sd-text-secondary)' }}
               >
                 {connected
-                  ? `${state.connection_route === 'lan' ? '局域网直连' : '远程加速'}${
-                      state.rtt_ms !== null ? ` · 延迟 ${state.rtt_ms} ms` : ''
+                  ? `${state.connection_route === 'lan' ? t('Direct LAN', '局域网直连') : t('Remote Tunnel', '远程加速')}${
+                      state.rtt_ms !== null ? t(` · ${state.rtt_ms} ms`, ` · 延迟 ${state.rtt_ms} ms`) : ''
                     }`
-                  : '等待 Mac 上线'}
+                  : t('Waiting for Mac to come online', '等待 Mac 上线')}
               </p>
 
               <div className="mt-5 flex items-center gap-2">
@@ -881,7 +915,7 @@ export default function App() {
                     style={{ background: 'var(--sd-accent)' }}
                   >
                     <Monitor size={15} strokeWidth={1.85} />
-                    返回远程桌面
+                    {t('Return to Mac Stream', '返回远程桌面')}
                   </button>
                 ) : (
                   <button
@@ -896,7 +930,7 @@ export default function App() {
                     ) : (
                       <Monitor size={15} strokeWidth={1.85} />
                     )}
-                    {state.setup_status.stream_launching ? '正在连接…' : '连接我的 Mac'}
+                    {state.setup_status.stream_launching ? t('Connecting…', '正在连接…') : t('Connect to My Mac', '连接我的 Mac')}
                   </button>
                 )}
               </div>
@@ -917,16 +951,16 @@ export default function App() {
                     className="text-[11.5px] font-medium hover:underline"
                     style={{ color: 'var(--sd-accent)' }}
                   >
-                    立即重连生效
+                    {t('Reconnect to Apply', '立即重连生效')}
                   </button>
                 )}
               </div>
             </>
           ) : (
             <>
-              <h1 className="text-[17px] font-semibold tracking-tight">连接你的 Mac</h1>
+              <h1 className="text-[17px] font-semibold tracking-tight">{t('Connect Your Mac', '连接你的 Mac')}</h1>
               <p className="mt-1 text-[12.5px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                完成一次配对后，即可一键进入高清无边框远程桌面
+                {t('Pair once for one-click Retina HiDPI streaming, floating dock, clipboard & file sync', '完成一次配对后，即可一键进入高清无边框远程桌面')}
               </p>
               <div className="mt-5 flex items-center gap-2.5">
                 <button
@@ -935,14 +969,14 @@ export default function App() {
                   className="inline-flex h-10 items-center justify-center gap-2 rounded-[8px] px-5 text-[13px] font-medium text-white"
                   style={{ background: 'var(--sd-accent)' }}
                 >
-                  开始连接我的 Mac
+                  {t('Pair My Mac', '开始连接我的 Mac')}
                 </button>
               </div>
             </>
           )}
         </section>
 
-        {/* 文件互传区 */}
+        {/* File Transfers */}
         <section
           className="flex-1 py-4"
           style={{ borderTop: '1px solid var(--sd-border-subtle)' }}
@@ -954,14 +988,14 @@ export default function App() {
           }}
         >
           <div className="mb-2.5 flex items-center justify-between">
-            <span className="text-[12.5px] font-semibold">文件互传</span>
+            <span className="text-[12.5px] font-semibold">{t('File Transfers', '文件互传')}</span>
             <button
               type="button"
               onClick={openInboxFolder}
               className="text-[12px] font-medium hover:underline"
               style={{ color: 'var(--sd-accent)' }}
             >
-              打开接收文件夹
+              {t('Open Inbox Folder', '打开接收文件夹')}
             </button>
           </div>
 
@@ -975,7 +1009,7 @@ export default function App() {
             >
               <span className="inline-flex items-center gap-1.5">
                 <Lock size={13} />
-                文件互传需要 SunDeck Pro
+                {t('Trial ended — activate your SunDeck lifetime license', '试用已到期，请激活 SunDeck 永久授权')}
               </span>
               <button
                 type="button"
@@ -983,7 +1017,7 @@ export default function App() {
                 className="font-medium underline"
                 style={{ color: 'var(--sd-accent)' }}
               >
-                去激活
+                {t('Activate', '去激活')}
               </button>
             </div>
           ) : (
@@ -1014,7 +1048,7 @@ export default function App() {
               <div className="flex items-center gap-2 text-[12.5px]">
                 <FileUp size={15} style={{ color: 'var(--sd-text-secondary)' }} />
                 <span style={{ color: 'var(--sd-text-secondary)' }}>
-                  {connected ? '拖入文件发送到 Mac' : '连接 Mac 后即可互传文件'}
+                  {connected ? t('Drop files here to send to Mac', '拖入文件发送到 Mac') : t('Connect to your Mac to transfer files', '连接 Mac 后即可互传文件')}
                 </span>
               </div>
               <button
@@ -1027,20 +1061,20 @@ export default function App() {
                   color: 'var(--sd-text-primary)',
                 }}
               >
-                选择并发送
+                {t('Browse & Send', '选择并发送')}
               </button>
             </div>
           )}
 
           {uploadBlockedByStrictGate && proDropBlocked && (
             <p role="status" className="mt-1.5 text-[12px] text-[var(--sd-warning)]">
-              文件未发送。请激活 SunDeck Pro 后再试。
+              {t('File not sent. Activate your SunDeck lifetime license and try again.', '文件未发送。请激活 SunDeck 永久授权后再试。')}
             </p>
           )}
 
           {!uploadBlockedByStrictGate && folderDropWarning && (
             <div className="mt-1.5 text-[11px]" style={{ color: 'var(--sd-warning)' }}>
-              暂不支持直接发送文件夹，请压缩或选择单个文件。
+              {t('Folders cannot be sent directly — zip the folder or choose individual files.', '暂不支持直接发送文件夹，请压缩或选择单个文件。')}
             </div>
           )}
 
@@ -1088,15 +1122,15 @@ export default function App() {
                         className="text-[11.5px] font-medium hover:underline"
                         style={{ color: 'var(--sd-accent)' }}
                       >
-                        定位
+                        {t('Reveal', '定位')}
                       </button>
                     ) : item.error ? (
                       <span className="text-[11px]" style={{ color: 'var(--sd-danger)' }}>
-                        失败
+                        {t('Failed', '失败')}
                       </span>
                     ) : (
                       <span className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>
-                        已完成
+                        {t('Done', '已完成')}
                       </span>
                     )}
                   </div>
@@ -1107,18 +1141,18 @@ export default function App() {
         </section>
       </div>
 
-      {/* 极简状态底栏 */}
+      {/* Minimal Footer */}
       <footer
         className="flex h-[44px] shrink-0 items-center justify-between px-5"
         style={{ borderTop: '1px solid var(--sd-border-subtle)' }}
       >
         <div className="flex items-center gap-2 text-[12px]">
           <Clipboard size={13} style={{ color: 'var(--sd-text-secondary)' }} />
-          <span style={{ color: 'var(--sd-text-secondary)' }}>双向剪贴板</span>
+          <span style={{ color: 'var(--sd-text-secondary)' }}>{t('Clipboard Sync', '双向剪贴板')}</span>
           <Switch
             checked={!state.clipboard_paused}
             onChange={(enabled) => setClipboardPaused(!enabled)}
-            label="双向剪贴板同步"
+            label={t('Bidirectional Clipboard Sync', '双向剪贴板同步')}
           />
         </div>
 

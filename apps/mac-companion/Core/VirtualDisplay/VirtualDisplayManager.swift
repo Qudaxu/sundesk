@@ -432,7 +432,10 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 )
                 return .error(IPCErrorResponse(
                     code: .licenseProRequired,
-                    message: "7 天试用已结束，已暂停创建虚拟屏。导入永久授权码可立即恢复，或随时还原 Sunshine 原配置。",
+                    message: SunDeckL10n.t(
+                        "Your 7-day trial has ended and virtual display creation is paused. Activate a lifetime license key to resume immediately, or restore your original Sunshine config anytime.",
+                        zh: "7 天试用已结束，已暂停创建虚拟屏。导入永久授权码可立即恢复，或随时还原 Sunshine 原配置。"
+                    ),
                     retryable: false
                 ))
             }

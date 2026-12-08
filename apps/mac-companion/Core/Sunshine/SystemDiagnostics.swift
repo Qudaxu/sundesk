@@ -27,7 +27,7 @@ public struct SunshineRecognizedDevice: Identifiable, Equatable, Sendable {
         let trimmedUUID = uuid?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedUUID = (trimmedUUID?.isEmpty == false) ? trimmedUUID : nil
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = trimmedName.isEmpty ? "Moonlight 设备" : trimmedName
+        let finalName = trimmedName.isEmpty ? SunDeckL10n.t("Moonlight Device", zh: "Moonlight 设备") : trimmedName
         self.uuid = cleanedUUID
         self.name = finalName
         self.id = cleanedUUID ?? "name:\(finalName.lowercased())"
@@ -61,17 +61,20 @@ public struct RecognizedDevicePairingStatus: Identifiable, Equatable, Sendable {
     public let name: String
     public let recognizedBySunshine: Bool
     public let sunDeckState: SunDeckDevicePairState
+    public let sunshineUUIDs: [String]
 
     public init(
         id: String,
         name: String,
         recognizedBySunshine: Bool,
-        sunDeckState: SunDeckDevicePairState
+        sunDeckState: SunDeckDevicePairState,
+        sunshineUUIDs: [String] = []
     ) {
         self.id = id
         self.name = name
         self.recognizedBySunshine = recognizedBySunshine
         self.sunDeckState = sunDeckState
+        self.sunshineUUIDs = sunshineUUIDs
     }
 }
 
@@ -104,6 +107,18 @@ public enum DevicePairingStatusResolver {
             return lhs.pairedAt > rhs.pairedAt
         }
 
+        var uuidsByName: [String: [String]] = [:]
+        for sunDevice in sunshineDevices {
+            let key = normalizeDeviceName(sunDevice.name)
+            if let uuid = sunDevice.uuid, !uuid.isEmpty {
+                var list = uuidsByName[key] ?? []
+                if !list.contains(uuid) {
+                    list.append(uuid)
+                }
+                uuidsByName[key] = list
+            }
+        }
+
         var consumedClientIds = Set<String>()
         var seenSunshineNames = Set<String>()
         var results: [RecognizedDevicePairingStatus] = []
@@ -132,7 +147,8 @@ public enum DevicePairingStatusResolver {
                 id: "sunshine:\(sunDevice.id)",
                 name: sunDevice.name,
                 recognizedBySunshine: true,
-                sunDeckState: state
+                sunDeckState: state,
+                sunshineUUIDs: uuidsByName[sunNormalized] ?? []
             ))
         }
 
@@ -512,7 +528,10 @@ public enum SystemDiagnostics {
             completion(.failure(NSError(
                 domain: "com.sundeck.sunshine",
                 code: 401,
-                userInfo: [NSLocalizedDescriptionKey: "未在 Keychain 找到 Sunshine 本地凭据，请通过 Web UI 或 brew services restart sunshine 重启。"]
+                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
+                    "Local Sunshine credentials not found in Keychain. Please restart Sunshine via its Web UI or `brew services restart sunshine`.",
+                    zh: "未在 Keychain 找到 Sunshine 本地凭据，请通过 Web UI 或 brew services restart sunshine 重启。"
+                )]
             )))
             return
         }
@@ -523,7 +542,10 @@ public enum SystemDiagnostics {
             completion(.failure(NSError(
                 domain: "com.sundeck.sunshine",
                 code: 400,
-                userInfo: [NSLocalizedDescriptionKey: "无效的 Sunshine API 地址或凭据编码。"]
+                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
+                    "Invalid Sunshine API URL or credential encoding.",
+                    zh: "无效的 Sunshine API 地址或凭据编码。"
+                )]
             )))
             return
         }
@@ -547,7 +569,10 @@ public enum SystemDiagnostics {
                 completion(.failure(NSError(
                     domain: "com.sundeck.sunshine",
                     code: 500,
-                    userInfo: [NSLocalizedDescriptionKey: "Sunshine 未返回 HTTP 响应。"]
+                    userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
+                        "Sunshine did not return an HTTP response.",
+                        zh: "Sunshine 未返回 HTTP 响应。"
+                    )]
                 )))
                 return
             }
@@ -557,7 +582,10 @@ public enum SystemDiagnostics {
                 completion(.failure(NSError(
                     domain: "com.sundeck.sunshine",
                     code: http.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "Sunshine /api/restart 返回状态码 \(http.statusCode)。"]
+                    userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
+                        "Sunshine /api/restart returned status \(http.statusCode).",
+                        zh: "Sunshine /api/restart 返回状态码 \(http.statusCode)。"
+                    )]
                 )))
             }
         }

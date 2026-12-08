@@ -1706,10 +1706,10 @@ public enum NetworkAddressKind: Int, Comparable, Sendable {
     public var displayLabel: String {
         switch self {
         case .tailscaleIPv4: return "Tailscale IPv4"
-        case .publicIPv6: return "公网 IPv6"
+        case .publicIPv6: return SunDeckL10n.t("Public IPv6", zh: "公网 IPv6")
         case .tailscaleIPv6: return "Tailscale IPv6"
-        case .lanIPv4: return "局域网 IPv4"
-        case .other: return "本机地址"
+        case .lanIPv4: return SunDeckL10n.t("LAN IPv4", zh: "局域网 IPv4")
+        case .other: return SunDeckL10n.t("Local Address", zh: "本机地址")
         }
     }
 }

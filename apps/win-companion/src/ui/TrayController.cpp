@@ -1,6 +1,7 @@
 #include "ui/TrayController.hpp"
 
 #include "logging/AsyncLogger.hpp"
+#include "ui/WinI18n.hpp"
 
 namespace sundeck::win {
 
@@ -73,18 +74,19 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
     const HMENU menu = ::CreatePopupMenu();
     if (menu == nullptr) return 0;
     ::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
-                  data.connected ? L"已连接 Mac 同步服务" : L"Mac 同步服务未连接");
+                  data.connected ? i18n::W(L"Connected to Mac Sync Service", L"已连接 Mac 同步服务")
+                                 : i18n::W(L"Mac Sync Service Disconnected", L"Mac 同步服务未连接"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
-                  kTrayCmdReturnToRemote, L"返回远程桌面(&R)");
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"打开主控台(&S)...");
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, L"发送文件到 Mac(&F)...");
+                  kTrayCmdReturnToRemote, i18n::W(L"Return to Mac Stream (&R)", L"返回远程桌面(&R)"));
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, i18n::W(L"Open Dashboard (&S)...", L"打开主控台(&S)..."));
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, i18n::W(L"Send Files to Mac (&F)...", L"发送文件到 Mac(&F)..."));
     ::AppendMenuW(menu, MF_STRING | (data.dockEnabled ? MF_CHECKED : MF_UNCHECKED),
-                  kTrayCmdToggleDock, L"显示悬浮控制坞(&D)");
+                  kTrayCmdToggleDock, i18n::W(L"Show Floating Dock (&D)", L"显示悬浮控制坞(&D)"));
     ::AppendMenuW(menu, MF_STRING | (data.clipboardPaused ? MF_CHECKED : MF_UNCHECKED),
-                  kTrayCmdClipboardPause, L"暂停双向剪贴板(&P)");
+                  kTrayCmdClipboardPause, i18n::W(L"Pause Clipboard Sync (&P)", L"暂停双向剪贴板(&P)"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"退出 SunDeck(&X)");
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, i18n::W(L"Quit SunDeck (&X)", L"退出 SunDeck(&X)"));
     (void)::SetForegroundWindow(owner_);
     POINT cursor{};
     (void)::GetCursorPos(&cursor);

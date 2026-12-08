@@ -9,12 +9,14 @@ import {
   completeOnboarding, launchRemoteStream, openExternalUrl,
   scanMacs, skipOnboardingForNow, startMoonlightInstall, startTailscaleInstall,
 } from '../bridge';
+import { useLanguage } from '../i18n';
 
 interface OnboardingWizardProps {
   state: SundeckState;
 }
 
 export function OnboardingWizard({ state }: OnboardingWizardProps) {
+  const { t } = useLanguage();
   const setup = state.setup_status;
   const [showLocalSetup, setShowLocalSetup] = useState(
     !(state.moonlight_installed && setup.moonlight_preset_applied),
@@ -61,21 +63,33 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
 
   const tailscaleMac = setup.tailscale_matched_name || 'Mac';
   const tailscaleMessages = {
-    not_installed: '安装官方 Tailscale 并登录与 Mac 相同的账号，即可扫描跨网设备。',
-    needs_login: '请打开 Tailscale 并登录账号。',
-    found_online: `${tailscaleMac} 上的 SunDeck 可通过 Tailscale 连接。`,
-    mac_offline: `${tailscaleMac} 已安装 Tailscale，但尚未运行 SunDeck 或暂时无法连接。请在 Mac 上打开 SunDeck。`,
-    no_mac: '当前 Tailscale 账号下无 Mac。请确认 Mac 和 Windows 登录同一个 Tailscale 网络。',
+    not_installed: t(
+      'Install official Tailscale and sign in to the same account as your Mac to scan remote devices.',
+      '安装官方 Tailscale 并登录与 Mac 相同的账号，即可扫描跨网设备。',
+    ),
+    needs_login: t('Open Tailscale and sign in to your account.', '请打开 Tailscale 并登录账号。'),
+    found_online: t(
+      `SunDeck on ${tailscaleMac} is reachable over Tailscale.`,
+      `${tailscaleMac} 上的 SunDeck 可通过 Tailscale 连接。`,
+    ),
+    mac_offline: t(
+      `${tailscaleMac} is on Tailscale, but SunDeck isn't running or reachable yet. Open SunDeck on your Mac.`,
+      `${tailscaleMac} 已安装 Tailscale，但尚未运行 SunDeck 或暂时无法连接。请在 Mac 上打开 SunDeck。`,
+    ),
+    no_mac: t(
+      'No Mac found on this Tailscale account. Confirm both your Mac and Windows PC are signed in to the same tailnet.',
+      '当前 Tailscale 账号下无 Mac。请确认 Mac 和 Windows 登录同一个 Tailscale 网络。',
+    ),
   };
 
   return (
     <div className="mx-auto flex max-w-xl flex-col gap-5 px-6 py-8">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold text-[var(--sd-text-primary)]">欢迎使用 SunDeck</h1>
-          <p className="mt-0.5 text-xs text-[var(--sd-text-secondary)]">只需 3 步，即可从 Windows 流畅控制你的 Mac</p>
+          <h1 className="text-lg font-semibold text-[var(--sd-text-primary)]">{t('Welcome to SunDeck', '欢迎使用 SunDeck')}</h1>
+          <p className="mt-0.5 text-xs text-[var(--sd-text-secondary)]">{t('3 quick steps to pair this free Windows Companion with your Mac', '只需 3 步，即可从 Windows 流畅控制你的 Mac')}</p>
         </div>
-        <span className="tabular-nums text-xs text-[var(--sd-text-secondary)]">第 {step} / 3 步</span>
+        <span className="tabular-nums text-xs text-[var(--sd-text-secondary)]">{t(`Step ${step} of 3`, `第 ${step} / 3 步`)}</span>
       </div>
 
       <div className="grid grid-cols-3 gap-1.5">
@@ -103,31 +117,34 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
             )}
             <div>
               <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">
-                {step1Ready ? '本机远程环境已优化就绪' : '正在自动优化远程流畅度与键位…'}
+                {step1Ready ? t('Local streaming environment ready', '本机远程环境已优化就绪') : t('Optimizing streaming & keyboard presets…', '正在自动优化远程流畅度与键位…')}
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-[var(--sd-text-secondary)]">
-                自动装配官方桌面串流组件，并备份原设置后写入低延迟全屏、鼠标直映与高刷适配参数。
+                {t('Checking official Moonlight, backing up existing settings, and applying low-latency borderless fullscreen, 4:4:4, and high-refresh presets.', '自动装配官方桌面串流组件，并备份原设置后写入低延迟全屏、鼠标直映与高刷适配参数。')}
               </p>
             </div>
           </div>
 
           <div className="space-y-2 rounded-xl bg-[var(--sd-bg-subtle)]/55 p-3.5 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-[var(--sd-text-secondary)]">远程画面客户端组件</span>
+              <span className="text-[var(--sd-text-secondary)]">{t('Official Moonlight Client', '远程画面客户端组件')}</span>
               <span className={state.moonlight_installed ? 'text-emerald-300' : 'text-amber-300'}>
-                {state.moonlight_installed ? '已安装' : setup.moonlight_install_message || '准备中…'}
+                {state.moonlight_installed ? t('Installed', '已安装') : setup.moonlight_install_message || t('Preparing…', '准备中…')}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[var(--sd-text-secondary)]">低延迟画面与键盘适配</span>
+              <span className="text-[var(--sd-text-secondary)]">{t('Low-Latency & High-Refresh Preset', '低延迟画面与键盘适配')}</span>
               <span className={setup.moonlight_preset_applied ? 'text-emerald-300' : 'text-[var(--sd-text-secondary)]'}>
                 {setup.moonlight_preset_applied
-                  ? `已就绪（${state.monitor_refresh_hz >= 120 ? '120Hz 高刷优先' : `${state.monitor_refresh_hz}Hz`}）`
-                  : '等待组件就绪'}
+                  ? t(
+                      `Ready (${state.monitor_refresh_hz >= 120 ? '120Hz High-Refresh' : `${state.monitor_refresh_hz}Hz`})`,
+                      `已就绪（${state.monitor_refresh_hz >= 120 ? '120Hz 高刷优先' : `${state.monitor_refresh_hz}Hz`}）`,
+                    )
+                  : t('Waiting for Moonlight', '等待组件就绪')}
               </span>
             </div>
             {setup.moonlight_backup_exists && (
-              <p className="text-[11px] text-[var(--sd-text-tertiary)]">已自动备份原设置，随时可在高级设置中一键还原。</p>
+              <p className="text-[11px] text-[var(--sd-text-tertiary)]">{t('Original settings backed up automatically — restore anytime in Advanced Settings.', '已自动备份原设置，随时可在高级设置中一键还原。')}</p>
             )}
           </div>
 
@@ -140,14 +157,14 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                   onClick={() => openExternalUrl('https://github.com/moonlight-stream/moonlight-qt/releases/latest')}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
                 >
-                  <ExternalLink size={12} />打开官方下载页
+                  <ExternalLink size={12} />{t('Open Official Download', '打开官方下载页')}
                 </button>
                 <button
                   type="button"
                   onClick={startMoonlightInstall}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-xs text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]"
                 >
-                  <RefreshCw size={12} />重试自动安装
+                  <RefreshCw size={12} />{t('Retry Auto Install', '重试自动安装')}
                 </button>
               </div>
             </div>
@@ -159,7 +176,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               onClick={skipOnboardingForNow}
               className="text-xs text-[var(--sd-text-secondary)] hover:text-[var(--sd-text-primary)]"
             >
-              跳过向导
+              {t('Skip Setup', '跳过向导')}
             </button>
             <button
               type="button"
@@ -167,7 +184,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               onClick={() => setShowLocalSetup(false)}
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
             >
-              下一步：寻找你的 Mac
+              {t('Next: Find Your Mac', '下一步：寻找你的 Mac')}
             </button>
           </div>
         </section>
@@ -176,20 +193,20 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
       {step === 2 && (
         <section className="space-y-4 rounded-2xl border border-[var(--sd-border-subtle)] bg-[var(--sd-bg-surface)] p-5">
           <div>
-            <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">寻找你的 Mac</h2>
+            <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">{t('Find Your Mac', '寻找你的 Mac')}</h2>
             <p className="mt-1 text-xs text-[var(--sd-text-secondary)]">
-              建议先在 Mac 上打开 SunDeck；若 Mac 暂不在身边，也可以先完成本机准备，稍后再配对。
+              {t('Open SunDeck on your Mac first. If your Mac is not nearby, you can finish local setup now and pair later.', '建议先在 Mac 上打开 SunDeck；若 Mac 暂不在身边，也可以先完成本机准备，稍后再配对。')}
             </p>
           </div>
 
           {state.paired && !pairedHostReady && (
             <div className="rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs text-[var(--sd-text-secondary)]" role="status">
               {state.sync_state !== 'connected'
-                ? '正在等待 Mac 上的 SunDeck 重新连接。'
+                ? t('Waiting for SunDeck on your Mac to reconnect.', '正在等待 Mac 上的 SunDeck 重新连接。')
                 : setup.sunshine_reachable === false
-                  ? 'Mac 上的 SunDeck 已连接。请启动 Sunshine 以恢复远程画面。'
-                  : '正在检查 Mac 上的 Sunshine 是否可用…'}
-              <p className="mt-1 text-[var(--sd-text-secondary)]">已保存配对，服务恢复后会自动继续。</p>
+                  ? t('SunDeck on Mac is connected. Start Sunshine to resume remote display.', 'Mac 上的 SunDeck 已连接。请启动 Sunshine 以恢复远程画面。')
+                  : t('Checking Sunshine availability on your Mac…', '正在检查 Mac 上的 Sunshine 是否可用…')}
+              <p className="mt-1 text-[var(--sd-text-secondary)]">{t('Pairing is saved and will continue automatically once online.', '已保存配对，服务恢复后会自动继续。')}</p>
             </div>
           )}
 
@@ -198,8 +215,8 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               <div className="flex items-start gap-2.5">
                 <Globe className="mt-0.5 shrink-0 text-blue-300" size={16} />
                 <div>
-                  <p className="font-medium text-[var(--sd-text-primary)]">你的 Mac 已开启外出远程，现在顺手为这台电脑开启跨网通道吗？</p>
-                  <p className="mt-1 text-[var(--sd-text-secondary)]">开启后无论在家同一 Wi-Fi 还是在公司/外出，都能直接连回这台 Mac。</p>
+                  <p className="font-medium text-[var(--sd-text-primary)]">{t('Your Mac has remote access enabled. Set up Tailscale on this PC too?', '你的 Mac 已开启外出远程，现在顺手为这台电脑开启跨网通道吗？')}</p>
+                  <p className="mt-1 text-[var(--sd-text-secondary)]">{t('Connect back to your Mac seamlessly whether on home Wi-Fi or away.', '开启后无论在家同一 Wi-Fi 还是在公司/外出，都能直接连回这台 Mac。')}</p>
                 </div>
               </div>
               <div className="flex gap-2">
@@ -208,14 +225,14 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                   onClick={startTailscaleInstall}
                   className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
                 >
-                  一键开启
+                  {t('Enable Now', '一键开启')}
                 </button>
                 <button
                   type="button"
                   onClick={() => setSkipTailscaleInheritance(true)}
                   className="rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]"
                 >
-                  稍后在设置中开启
+                  {t('Later in Settings', '稍后在设置中开启')}
                 </button>
               </div>
             </div>
@@ -225,7 +242,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
           {!state.paired && setup.discovered_lan_macs.length === 0 && setup.tailscale_three_state !== 'found_online' && (
             <button type="button" onClick={handleCopyMacDownload}
               className="inline-flex items-center gap-1 text-xs text-[var(--sd-accent)] hover:underline">
-              <Copy size={12} />{copiedMacLink ? '已复制 Mac 下载链接' : '复制 Mac 下载链接'}
+              <Copy size={12} />{copiedMacLink ? t('Copied Mac download link', '已复制 Mac 下载链接') : t('Copy Mac download link', '复制 Mac 下载链接')}
             </button>
           )}
 
@@ -235,14 +252,14 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               onClick={() => setShowLocalSetup(true)}
               className="text-xs text-[var(--sd-text-secondary)] hover:text-[var(--sd-text-primary)]"
             >
-              上一步
+              {t('Back', '上一步')}
             </button>
             <button
               type="button"
               onClick={skipOnboardingForNow}
               className="rounded-lg border border-[var(--sd-border-default)] px-3.5 py-2 text-xs text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)]/60"
             >
-              先完成本机准备，稍后再配对
+              {t('Finish Local Setup, Pair Later', '先完成本机准备，稍后再配对')}
             </button>
           </div>
         </section>
@@ -253,25 +270,28 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
           <div className="flex items-start gap-3">
             <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-400" size={20} />
             <div>
-              <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">一切准备就绪！</h2>
+              <h2 className="text-sm font-semibold text-[var(--sd-text-primary)]">{t('All Set!', '一切准备就绪！')}</h2>
               <p className="mt-1 text-xs leading-relaxed text-[var(--sd-text-secondary)]">
-                进入全屏远程桌面后，将鼠标移到<strong className="text-[var(--sd-text-primary)]">屏幕右侧的把手</strong>，点击出现的按钮打开控制坞。你可以调整清晰度、切换键位、收发文件或返回控制端。
+                {t(
+                  'While streaming full-screen, move your cursor to the right-edge handle and click to open the floating dock for HiDPI scaling, keymaps, file transfers, and switching back to Windows.',
+                  '进入全屏远程桌面后，将鼠标移到屏幕右侧的把手，点击出现的按钮打开控制坞。你可以调整清晰度、切换键位、收发文件或返回控制端。',
+                )}
               </p>
               <p className="mt-1 text-xs text-[var(--sd-text-secondary)]">
-                若 Moonlight 捕获了鼠标，按 Ctrl+Alt+Shift+Z 释放，再操作控制坞。
+                {t('Tip: If Moonlight captures your cursor, press Ctrl+Alt+Shift+Z to release it.', '若 Moonlight 捕获了鼠标，按 Ctrl+Alt+Shift+Z 释放，再操作控制坞。')}
               </p>
             </div>
           </div>
 
           <div className="rounded-xl bg-[var(--sd-bg-subtle)]/55 p-4 text-xs text-[var(--sd-text-secondary)]">
             <div className="flex items-center justify-between">
-              <span>已配对 Mac</span>
+              <span>{t('Paired Mac', '已配对 Mac')}</span>
               <span className="font-medium text-[var(--sd-text-primary)]">{state.server_name || 'Mac'}</span>
             </div>
             <div className="mt-2 flex items-center justify-between">
-              <span>连接方式</span>
+              <span>{t('Connection Route', '连接方式')}</span>
               <span className="text-emerald-300">
-                {state.connection_route === 'lan' ? '局域网直连（超低延迟）' : '远程加速通道'}
+                {state.connection_route === 'lan' ? t('Direct LAN (Lowest Latency)', '局域网直连（超低延迟）') : t('Remote Encrypted Tunnel', '远程加速通道')}
               </span>
             </div>
           </div>
@@ -282,7 +302,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               onClick={completeOnboarding}
               className="text-xs text-[var(--sd-text-secondary)] hover:text-[var(--sd-text-primary)]"
             >
-              进入主控台
+              {t('Open Dashboard', '进入主控台')}
             </button>
             <button
               type="button"
@@ -293,7 +313,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               }}
               className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
             >
-              <Monitor size={14} />立即连接我的 Mac
+              <Monitor size={14} />{t('Connect to My Mac Now', '立即连接我的 Mac')}
             </button>
           </div>
         </section>
@@ -303,7 +323,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
         <section className="space-y-2.5 rounded-2xl border border-[var(--sd-border-subtle)] bg-[var(--sd-bg-surface)] px-5 py-4 text-xs">
           <div className="flex items-center justify-between gap-3">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--sd-text-primary)]">
-              <Globe size={15} />Tailscale 跨网扫描
+              <Globe size={15} />{t('Tailscale Remote Scan', 'Tailscale 跨网扫描')}
             </h2>
             {state.paired && (
               <button
@@ -313,13 +333,13 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--sd-bg-hover)] px-3 py-1.5 text-[var(--sd-text-primary)] hover:bg-[var(--sd-bg-hover)] disabled:opacity-50"
               >
                 <RefreshCw size={13} className={setup.tailscale_scan_in_progress ? 'animate-spin' : undefined} />
-                重新扫描
+                {t('Rescan', '重新扫描')}
               </button>
             )}
           </div>
           <p className="text-[var(--sd-text-secondary)]" role="status">
             {setup.tailscale_three_state === null
-              ? '正在扫描 Tailscale 网络…'
+              ? t('Scanning Tailscale network…', '正在扫描 Tailscale 网络…')
               : tailscaleMessages[setup.tailscale_three_state]}
           </p>
           {(setup.tailscale_three_state === 'not_installed' || setup.tailscale_three_state === 'needs_login') && (
@@ -328,7 +348,7 @@ export function OnboardingWizard({ state }: OnboardingWizardProps) {
               onClick={startTailscaleInstall}
               className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
             >
-              {setup.tailscale_three_state === 'not_installed' ? '安装 Tailscale' : '打开 Tailscale'}
+              {setup.tailscale_three_state === 'not_installed' ? t('Install Tailscale', '安装 Tailscale') : t('Open Tailscale', '打开 Tailscale')}
             </button>
           )}
         </section>

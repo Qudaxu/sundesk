@@ -1,6 +1,7 @@
 import { useEffect, useRef, type DragEvent } from 'react';
 import { SlidersHorizontal } from 'lucide-react';
 import { dockSetTopOffset } from '../bridge';
+import { useLanguage } from '../i18n';
 
 interface Props {
   visible: boolean;
@@ -13,6 +14,7 @@ interface Props {
 }
 
 export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, onDragState, onFileDrag }: Props) {
+  const { t } = useLanguage();
   const press = useRef<{
     element: HTMLButtonElement;
     start: number;
@@ -63,7 +65,7 @@ export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, 
   return (
     <button
       type="button"
-      aria-label="SunDeck 控制坞，可上下拖动"
+      aria-label={t('SunDeck floating dock — drag vertically to reposition', 'SunDeck 控制坞，可上下拖动')}
       aria-expanded={expanded}
       data-dock-hit
       className={visible

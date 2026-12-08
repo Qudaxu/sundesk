@@ -64,7 +64,11 @@ final class MacFileDropDockController: NSObject {
         if let latest = syncState.outgoingFiles.first, latest.phase == .completed {
             // Brief toast when a newly completed item finishes
             if Date().timeIntervalSince(latest.createdAt) < 15 && model.inlineNotice == nil {
-                showInlineNotice("已发送「\(latest.fileName)」", isError: false, duration: 3.0)
+                showInlineNotice(
+                    SunDeckL10n.t("Sent \"\(latest.fileName)\"", zh: "已发送「\(latest.fileName)」"),
+                    isError: false,
+                    duration: 3.0
+                )
             }
         }
 
@@ -233,7 +237,14 @@ final class MacFileDropDockController: NSObject {
         }
 
         if sawDirectory {
-            showInlineNotice("暂不支持文件夹，请先压缩为 ZIP 后发送", isError: true, duration: 3.5)
+            showInlineNotice(
+                SunDeckL10n.t(
+                    "Folders aren't supported yet — zip the folder first.",
+                    zh: "暂不支持文件夹，请先压缩为 ZIP 后发送"
+                ),
+                isError: true,
+                duration: 3.5
+            )
         }
         if !validFiles.isEmpty {
             model.mode = .expanded
@@ -431,17 +442,21 @@ private struct MacFileDropDockView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(model.mode == .dragging ? Color.accentColor : Color.secondary)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(model.mode == .dragging ? "松手发送到 Windows" : "发送文件到 Windows")
+                    Text(model.mode == .dragging
+                         ? SunDeckL10n.t("Drop to Send to Windows", zh: "松手发送到 Windows")
+                         : SunDeckL10n.t("Send Files to Windows", zh: "发送文件到 Windows"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text(model.isProBlocked ? "试用已到期，激活授权后发送文件" : "将 Mac 文件拖到此处，或点选文件")
+                    Text(model.isProBlocked
+                         ? SunDeckL10n.t("Trial ended — activate license to send files", zh: "试用已到期，激活授权后发送文件")
+                         : SunDeckL10n.t("Drop Mac files here or choose files", zh: "将 Mac 文件拖到此处，或点选文件"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Button(action: onChooseFiles) {
-                    Text("选择")
+                    Text(SunDeckL10n.t("Choose", zh: "选择"))
                         .font(.system(size: 11, weight: .medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)

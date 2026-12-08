@@ -218,7 +218,10 @@ final class SunshineAutoSetupTests: XCTestCase {
         }
         XCTAssertFalse(error.error.retryable)
         XCTAssertEqual(error.error.code, .controlApplyFailed)
-        XCTAssertTrue(error.error.message.contains("重新授权"))
+        XCTAssertTrue(
+            error.error.message.contains("重新授权") || error.error.message.localizedCaseInsensitiveContains("re-authorize"),
+            "Unexpected error message: \(error.error.message)"
+        )
     }
 
     func testSubmitPairingPinSelectsPendingRequestForCurrentSunshine() async throws {

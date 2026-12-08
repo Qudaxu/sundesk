@@ -37,6 +37,7 @@
 #include "ui/FloatingDockWindow.hpp"
 #include "ui/SettingsWindow.hpp"
 #include "ui/TrayController.hpp"
+#include "ui/WinI18n.hpp"
 
 namespace {
 
@@ -403,7 +404,9 @@ void LoadSettings(AppContext& ctx) {
 
 void RefreshUi(AppContext& ctx) {
     ctx.tray.UpdateTooltip(Utf8ToWide("SunDeck — " +
-        (ctx.syncState == "connected" ? "已连接 " + ctx.serverName : "未连接 Mac")));
+        (ctx.syncState == "connected"
+             ? (sundeck::win::i18n::U8Str("Connected: ", "已连接 ") + ctx.serverName)
+             : sundeck::win::i18n::U8Str("Mac Disconnected", "未连接 Mac"))));
     const auto stateJson = ctx.BuildStateJson();
     if (ctx.settings) ctx.settings->PushState(stateJson);
     if (ctx.dock) ctx.dock->PushState(stateJson);
@@ -463,23 +466,26 @@ void OpenSettingsNow(AppContext& ctx);
 bool CheckFileSend(AppContext& ctx, bool showDialog) {
     if (ctx.deviceChanging) {
         ctx.lastErrorCode = "DEVICE_BUSY";
-        ctx.lastError = "正在更新配对设备。请稍后再发送文件。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Updating paired device. Please wait before sending files.", "正在更新配对设备。请稍后再发送文件。");
     } else if (!ctx.paired || !ctx.sync) {
         ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
-        ctx.lastError = "请先配对一台 Mac，再发送文件。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Pair a Mac first before sending files.", "请先配对一台 Mac，再发送文件。");
     } else if (!ctx.sync->CanUploadFiles()) {
         ctx.lastErrorCode = "LICENSE_PRO_REQUIRED";
-        ctx.lastError = "Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Your Mac 7-day trial has ended. Activate a SunDeck lifetime license to transfer files.", "Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。");
     } else if (ctx.syncState != "connected") {
         ctx.lastErrorCode = "NETWORK_UNAVAILABLE";
-        ctx.lastError = "当前 Mac 离线。重新连接后再发送文件。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Mac is currently offline. Wait for reconnection to send files.", "当前 Mac 离线。重新连接后再发送文件。");
     } else {
         return true;
     }
     RefreshUi(ctx);
     if (showDialog) {
         if (ctx.lastErrorCode == "LICENSE_PRO_REQUIRED") {
-            if (::MessageBoxW(ctx.window, L"Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。要打开授权页吗？",
+            if (::MessageBoxW(ctx.window,
+                              sundeck::win::i18n::W(
+                                  L"Your Mac 7-day trial has ended. Activate a SunDeck lifetime license to transfer files. Open License settings?",
+                                  L"Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。要打开授权页吗？"),
                               L"SunDeck", MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES) {
                 ++ctx.openLicenseRequest;
                 OpenSettingsNow(ctx);
@@ -513,8 +519,9 @@ void SendFilesWithDialog(AppContext& ctx) {
 bool CheckDeviceChange(AppContext& ctx) {
     if (!ctx.deviceChanging && !ctx.streamLaunching && !sundeck::win::HasMoonlightStream()) return true;
     ctx.lastErrorCode = "DEVICE_BUSY";
-    ctx.lastError = ctx.deviceChanging ? "正在更新设备，请稍后再试。"
-                                     : "请先结束当前 Moonlight 串流，再添加、切换或移除当前设备。";
+    ctx.lastError = ctx.deviceChanging
+                        ? sundeck::win::i18n::U8Str("Updating device, please try again shortly.", "正在更新设备，请稍后再试。")
+                        : sundeck::win::i18n::U8Str("End the active Moonlight stream before adding, switching, or removing devices.", "请先结束当前 Moonlight 串流，再添加、切换或移除当前设备。");
     RefreshUi(ctx);
     return false;
 }
@@ -541,7 +548,7 @@ bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
                 ::RegisterHotKey(ctx.window, sundeck::win::kFileHotkeyId, oldModifiers, previous.virtualKey);
             }
             ctx.lastErrorCode = "HOTKEY_REGISTER_FAILED";
-            ctx.lastError = "快捷键已被其他应用占用，请更换组合。";
+            ctx.lastError = sundeck::win::i18n::U8Str("This shortcut is already in use by another app. Choose another combo.", "快捷键已被其他应用占用，请更换组合。");
             RefreshUi(ctx);
             return false;
         }
@@ -608,7 +615,7 @@ bool ApplyMoonlightPresetSync(AppContext& ctx, bool markPendingReconnect) {
         return true;
     } catch (const std::exception& err) {
         ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
-        ctx.lastError = std::string("写入 Moonlight 最佳配置失败：") + err.what();
+        ctx.lastError = sundeck::win::i18n::U8Str("Failed to write Moonlight preset: ", "写入 Moonlight 最佳配置失败：") + err.what();
         RefreshUi(ctx);
         return false;
     }
@@ -617,7 +624,7 @@ bool ApplyMoonlightPresetSync(AppContext& ctx, bool markPendingReconnect) {
 void RunMoonlightInstallAndOptimize(AppContext& ctx) {
     if (ctx.moonlightInstallStatus == "installing") return;
     ctx.moonlightInstallStatus = "installing";
-    ctx.moonlightInstallMessage = "正在检测并优化官方 Moonlight 客户端…";
+    ctx.moonlightInstallMessage = sundeck::win::i18n::U8Str("Checking and optimizing official Moonlight client…", "正在检测并优化官方 Moonlight 客户端…");
     RefreshUi(ctx);
 
     SpawnSetupWorker(ctx, [&ctx] {
@@ -632,7 +639,7 @@ void RunMoonlightInstallAndOptimize(AppContext& ctx) {
             if (detected) {
                 ctx.moonlightPath = *detected;
                 ctx.moonlightInstallStatus = "ready";
-                ctx.moonlightInstallMessage = "Moonlight 已就绪并完成低延迟优化";
+                ctx.moonlightInstallMessage = sundeck::win::i18n::U8Str("Moonlight ready with low-latency preset applied", "Moonlight 已就绪并完成低延迟优化");
                 (void)ApplyMoonlightPresetSync(ctx, false);
             } else if (outcome.kind == sundeck::setup::InstallOutcomeKind::InstallerLaunched ||
                        outcome.kind == sundeck::setup::InstallOutcomeKind::FallbackBrowser) {
@@ -747,7 +754,7 @@ void ScanMacsAndTailscale(AppContext& ctx) {
 
 void RunTailscaleInstallOrLaunch(AppContext& ctx) {
     ctx.tailscaleInstallStatus = "installing";
-    ctx.tailscaleInstallMessage = "正在准备外出跨网加密通道（Tailscale）…";
+    ctx.tailscaleInstallMessage = sundeck::win::i18n::U8Str("Preparing encrypted remote tunnel (Tailscale)…", "正在准备外出跨网加密通道（Tailscale）…");
     RefreshUi(ctx);
     SpawnSetupWorker(ctx, [&ctx] {
         const auto outcome = sundeck::setup::DependencyInstaller::InstallOrLaunchTailscale();
@@ -767,7 +774,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     if (ctx.streamLaunching) return;
     if (ctx.deviceChanging) {
         ctx.lastErrorCode = "DEVICE_BUSY";
-        ctx.lastError = "正在更新设备，请稍后再连接远程画面。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Updating device — please wait before starting a stream.", "正在更新设备，请稍后再连接远程画面。");
         RefreshUi(ctx);
         return;
     }
@@ -778,19 +785,21 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     }
     if (ctx.moonlightPath.empty()) {
         ctx.lastErrorCode = "PROTO_BAD_REQUEST";
-        ctx.lastError = "未检测到 Moonlight.exe，请先完成本机准备或手动指定路径。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Moonlight.exe not found. Finish local setup or browse to its path.", "未检测到 Moonlight.exe，请先完成本机准备或手动指定路径。");
         RefreshUi(ctx);
         return;
     }
     if (!ctx.paired || !ctx.sync) {
         ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
-        ctx.lastError = "请先配对你的 Mac 再连接远程画面。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Pair your Mac first before starting a remote stream.", "请先配对你的 Mac 再连接远程画面。");
         RefreshUi(ctx);
         return;
     }
 
     ctx.streamLaunching = true;
-    ctx.streamStatusMessage = isReconnect ? "正在应用新画质并重连远程画面…" : "正在建立低延迟远程画面连接…";
+    ctx.streamStatusMessage = isReconnect
+                                  ? sundeck::win::i18n::U8Str("Applying new quality settings and reconnecting…", "正在应用新画质并重连远程画面…")
+                                  : sundeck::win::i18n::U8Str("Launching low-latency Moonlight stream…", "正在建立低延迟远程画面连接…");
     ctx.lastError.clear();
     ctx.lastErrorCode.clear();
     RefreshUi(ctx);
@@ -835,12 +844,12 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                         exePath, endpoint->host, "Desktop", applyRes->settings, &launchErr);
                 }
             } else {
-                launchErr = "无法连到 Mac 的远程画面服务。请确认 Sunshine 正在运行后重试。";
+                launchErr = sundeck::win::i18n::U8Str("Cannot reach Sunshine on your Mac. Confirm Sunshine is running and try again.", "无法连到 Mac 的远程画面服务。请确认 Sunshine 正在运行后重试。");
             }
         } catch (const std::exception& error) {
             launchErr = error.what();
         } catch (...) {
-            launchErr = "连接远程桌面时发生未知异常。";
+            launchErr = sundeck::win::i18n::U8Str("Unexpected error while launching remote stream.", "连接远程桌面时发生未知异常。");
         }
 
         PostMainTask(ctx, [&ctx, launched, launchErr, applyRes] {
@@ -853,7 +862,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
             }
             if (launched) {
                 ctx.reconnectPending = false;
-                ctx.streamStatusMessage = "已启动 Moonlight 远程桌面";
+                ctx.streamStatusMessage = sundeck::win::i18n::U8Str("Moonlight stream launched", "已启动 Moonlight 远程桌面");
             } else {
                 ctx.streamStatusMessage = launchErr;
                 ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
@@ -983,7 +992,7 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                 sundeck::log::Log()->info("Windows license enforcement strict={}", enabled);
             } else {
                 ctx.strictLicenseEnabled = previous;
-                ctx.licenseFeedback = {{"ok", false}, {"message", "无法保存严格授权门控设置。"}};
+                ctx.licenseFeedback = {{"ok", false}, {"message", sundeck::win::i18n::U8Str("Failed to save license gate setting.", "无法保存严格授权门控设置。")}};
             }
             RefreshUi(ctx);
         } else if (type == "refresh_status") {
@@ -1002,7 +1011,7 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                 RefreshUi(ctx);
             } else {
                 ctx.lastErrorCode = "PROTO_BAD_REQUEST";
-                ctx.lastError = "未找到 Moonlight 原配置备份文件。";
+                ctx.lastError = sundeck::win::i18n::U8Str("Moonlight backup file not found.", "未找到 Moonlight 原配置备份文件。");
                 RefreshUi(ctx);
             }
         } else if (type == "scan_macs") {
@@ -1054,7 +1063,7 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
         RefreshUi(ctx);
     } catch (...) {
         ctx.lastErrorCode = "PROTO_INTERNAL_ERROR";
-        ctx.lastError = "处理界面指令时发生未知异常。";
+        ctx.lastError = sundeck::win::i18n::U8Str("Unexpected error handling UI command.", "处理界面指令时发生未知异常。");
         sundeck::log::Log()->error("HandleUiCommand caught unknown exception");
         RefreshUi(ctx);
     }
@@ -1074,7 +1083,9 @@ void OpenSettingsNow(AppContext& ctx) {
     ctx.settings = std::make_unique<sundeck::win::SettingsWindow>(std::move(callbacks));
     if (!ctx.settings->Create(ctx.instance, LocalAppDataSunDeck() / L"WebView2")) {
         ctx.settings.reset();
-        ctx.tray.ShowBalloon(L"设置页打开失败", L"WebView2 Runtime 或 ui 资源缺失，详见日志");
+        ctx.tray.ShowBalloon(
+            sundeck::win::i18n::W(L"Failed to Open Dashboard", L"设置页打开失败"),
+            sundeck::win::i18n::W(L"WebView2 Runtime or UI assets are missing. Check logs for details.", L"WebView2 Runtime 或 ui 资源缺失，详见日志"));
     }
 }
 
@@ -1166,8 +1177,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
                 {"ok", false},
                 {"code", errObj ? JsonString(*errObj, "code", "CONTROL_APPLY_FAILED")
                                 : std::string("CONTROL_APPLY_FAILED")},
-                {"message", errObj ? JsonString(*errObj, "message", "远程控制操作被拒绝")
-                                   : std::string("远程控制操作被拒绝")},
+                {"message", errObj ? JsonString(*errObj, "message", sundeck::win::i18n::U8("Remote control request rejected", "远程控制操作被拒绝"))
+                                   : sundeck::win::i18n::U8Str("Remote control request rejected", "远程控制操作被拒绝")},
                 {"rejected_fields", JsonArray(event, "rejected_fields")}
             };
         } else if (status == "applied" || status == "sync") {
@@ -1177,7 +1188,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     } else if (type == "error") {
         ctx.lastErrorCode = JsonString(event, "code", "PROTO_INTERNAL_ERROR");
         ctx.lastError = JsonString(event, "message", "Unknown error");
-        ctx.tray.ShowBalloon(L"SunDeck 同步提示", Utf8ToWide(ctx.lastError));
+        ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck Sync", L"SunDeck 同步提示"), Utf8ToWide(ctx.lastError));
     } else if (type == "clipboard") {
         ctx.lastClipboard = event;
     } else if (type == "license") {
@@ -1251,8 +1262,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
                     ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
                 } else {
                     ctx.tray.ShowBalloon(
-                        L"已收到 Mac 文件",
-                        Utf8ToWide(savedName + " 已保存至 SunDeckInbox"));
+                        sundeck::win::i18n::W(L"File Received from Mac", L"已收到 Mac 文件"),
+                        Utf8ToWide(savedName + sundeck::win::i18n::U8(" saved to SunDeckInbox", " 已保存至 SunDeckInbox")));
                 }
             } else if (type == "download_error") {
                 (*dl)["state"] = "error";
@@ -1407,7 +1418,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
                             ctx->moonlightPath = *detected;
                             ctx->moonlightInstallStatus = "ready";
-                            ctx->moonlightInstallMessage = "已检测到官方 Moonlight";
+                            ctx->moonlightInstallMessage = sundeck::win::i18n::U8Str("Official Moonlight detected", "已检测到官方 Moonlight");
                             (void)ApplyMoonlightPresetSync(*ctx, false);
                             needRefresh = true;
                         }
@@ -1444,7 +1455,9 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     const HANDLE mutex = ::CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
     if (mutex != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
         ::CloseHandle(mutex);
-        ::MessageBoxW(nullptr, L"SunDeck 已在运行中（请检查系统托盘图标）。", L"SunDeck",
+        ::MessageBoxW(nullptr,
+                      sundeck::win::i18n::W(L"SunDeck is already running (check the system tray).", L"SunDeck 已在运行中（请检查系统托盘图标）。"),
+                      L"SunDeck",
                       MB_OK | MB_ICONINFORMATION);
         return 0;
     }

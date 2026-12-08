@@ -2,6 +2,8 @@
 // main STA thread; handlers are minimal ref-counted implementations.
 
 #include "ui/SettingsWindow.hpp"
+
+#include "ui/WinI18n.hpp"
 #include "ui/WebViewFileDrop.hpp"
 
 #include <dwmapi.h>
@@ -54,8 +56,19 @@ int ScaleForDpi(int logicalPx, UINT dpi) {
 }
 
 // Fallback page shown when frontend/dist has not been copied to ui\ yet.
-const wchar_t* kFallbackPage =
-    LR"html(<html><head><meta charset="utf-8"><title>SunDeck</title>
+const wchar_t* FallbackPageHtml() {
+    return i18n::W(
+        LR"html(<html><head><meta charset="utf-8"><title>SunDeck</title>
+<style>:root{color-scheme:light dark}body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+background:#F7F8FA;color:#111318;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+@media(prefers-color-scheme:dark){body{background:#111214;color:#F2F4F8}.card{background:#181A1E;border-color:rgba(255,255,255,.1)}}
+.card{max-width:440px;padding:28px;border-radius:12px;background:#FFFFFF;border:1px solid rgba(15,23,42,.1)}
+h1{font-size:16px;margin:0 0 10px}p{line-height:1.6;opacity:.78;margin:8px 0;font-size:13px}
+code{padding:2px 6px;border-radius:5px;font-size:12px}</style></head>
+<body><div class="card"><h1>SunDeck UI Assets Not Ready</h1>
+<p>Frontend assets have not been copied into the <code>ui\</code> folder next to the executable.</p>
+<p>Run <code>scripts\build-win.ps1</code> and reopen this window. Background sync is unaffected.</p></div></body></html>)html",
+        LR"html(<html><head><meta charset="utf-8"><title>SunDeck</title>
 <style>:root{color-scheme:light dark}body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
 background:#F7F8FA;color:#111318;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
 @media(prefers-color-scheme:dark){body{background:#111214;color:#F2F4F8}.card{background:#181A1E;border-color:rgba(255,255,255,.1)}}
@@ -64,7 +77,8 @@ h1{font-size:16px;margin:0 0 10px}p{line-height:1.6;opacity:.78;margin:8px 0;fon
 code{padding:2px 6px;border-radius:5px;font-size:12px}</style></head>
 <body><div class="card"><h1>SunDeck 界面资源未就绪</h1>
 <p>前端资源尚未复制到程序目录的 <code>ui\</code> 文件夹。</p>
-<p>请运行 <code>scripts\build-win.ps1</code> 后重新打开本窗口。后台同步服务不受影响。</p></div></body></html>)html";
+<p>请运行 <code>scripts\build-win.ps1</code> 后重新打开本窗口。后台同步服务不受影响。</p></div></body></html>)html");
+}
 
 std::filesystem::path ModuleDirectory() {
     wchar_t path[MAX_PATH] = {};
@@ -332,7 +346,7 @@ void SettingsWindow::NavigateToBuiltFrontend() {
     const bool hasFrontend =
         std::filesystem::exists(uiDir_ / L"index.html", ec) && !ec;
     if (!hasFrontend) {
-        webview_->NavigateToString(kFallbackPage);
+        webview_->NavigateToString(FallbackPageHtml());
         return;
     }
     // Map the virtual host to the local folder and navigate. ICoreWebView2_3

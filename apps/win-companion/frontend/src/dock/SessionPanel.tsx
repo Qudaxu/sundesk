@@ -7,6 +7,7 @@ import {
   setClipboardPaused,
   switchToWindows,
 } from '../bridge';
+import { useLanguage } from '../i18n';
 
 interface SessionPanelProps {
   state: SundeckState;
@@ -42,6 +43,7 @@ function SessionSwitch({
 }
 
 export function SessionPanel({ state, showSessionActions = true }: SessionPanelProps) {
+  const { t } = useLanguage();
   const connected = state.sync_state === 'connected';
   const remote = state.remote_state;
   const preventSleep = remote?.prevent_sleep_enabled ?? false;
@@ -57,7 +59,7 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
   return (
     <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
       <div className="pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
-        <div className="font-medium">{state.server_name || 'Mac 主机'}</div>
+        <div className="font-medium">{state.server_name || t('Mac Host', 'Mac 主机')}</div>
         <div className="tabular-nums mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
           <span
             className="size-1.5 rounded-full"
@@ -65,27 +67,30 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
           />
           <span>
             {connected
-              ? `已安全连接${state.rtt_ms !== null ? ` · 延迟 ${state.rtt_ms} ms` : ''}`
-              : '正在尝试重连'}
+              ? t(
+                  `Connected securely${state.rtt_ms !== null ? ` · ${state.rtt_ms} ms` : ''}`,
+                  `已安全连接${state.rtt_ms !== null ? ` · 延迟 ${state.rtt_ms} ms` : ''}`,
+                )
+              : t('Reconnecting…', '正在尝试重连')}
           </span>
         </div>
       </div>
 
       <div className="space-y-2.5 py-2.5">
         <div className="flex items-center justify-between gap-3">
-          <span className="font-medium">保持 Mac 不休眠</span>
+          <span className="font-medium">{t('Keep Mac Awake', '保持 Mac 不休眠')}</span>
           <SessionSwitch
             checked={preventSleep}
-            label="保持 Mac 不休眠"
+            label={t('Keep Mac Awake', '保持 Mac 不休眠')}
             onChange={(next) => sendRemoteControlUpdate({ prevent_sleep_enabled: next })}
           />
         </div>
 
         <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-          <span className="font-medium">双向剪贴板同步</span>
+          <span className="font-medium">{t('Bidirectional Clipboard Sync', '双向剪贴板同步')}</span>
           <SessionSwitch
             checked={clipboardEnabled}
-            label="双向剪贴板同步"
+            label={t('Bidirectional Clipboard Sync', '双向剪贴板同步')}
             onChange={toggleClipboard}
           />
         </div>
@@ -99,7 +104,7 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
           style={{ background: 'var(--sd-bg-subtle)' }}
         >
           <AppWindow size={14} strokeWidth={1.75} />
-          <span>返回控制端</span>
+          <span>{t('Return to Windows', '返回控制端')}</span>
         </button>}
 
         <button
@@ -109,7 +114,7 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
           style={{ background: 'var(--sd-bg-subtle)' }}
         >
           <Settings size={14} strokeWidth={1.75} />
-          <span>打开 SunDeck 主控台</span>
+          <span>{t('Open SunDeck Dashboard', '打开 SunDeck 主控台')}</span>
         </button>
 
         {showSessionActions && <button
@@ -119,7 +124,7 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
           style={{ color: 'var(--sd-danger)' }}
         >
           <Power size={14} strokeWidth={1.75} />
-          <span>断开远程连接</span>
+          <span>{t('End Stream', '断开远程连接')}</span>
         </button>}
       </div>
     </div>

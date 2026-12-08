@@ -6,6 +6,14 @@ struct SunDeckMenuBarView: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
 
+    private var lang: SunDeckResolvedLanguage {
+        model.languagePreference.resolve()
+    }
+
+    private func t(_ en: String, zh: String) -> String {
+        SunDeckL10n.t(en, zh: zh, language: lang)
+    }
+
     private var hostDisplayName: String {
         Host.current().localizedName ?? "Mac"
     }
@@ -20,25 +28,38 @@ struct SunDeckMenuBarView: View {
 
     private var statusHeaderText: String {
         if model.licenseState.trialState.isExpired {
-            return "\(hostDisplayName) · 试用已到期"
+            return t("\(hostDisplayName) · Trial Ended", zh: "\(hostDisplayName) · 试用已到期")
         }
         if model.syncState.portConflictError != nil {
-            return "\(hostDisplayName) · 端口冲突"
+            return t("\(hostDisplayName) · Port Conflict", zh: "\(hostDisplayName) · 端口冲突")
         }
         if hasConnectedClient {
-            return "\(hostDisplayName) · 已连接 \(model.syncState.connectedClientCount) 台"
+            let n = model.syncState.connectedClientCount
+            return t(
+                "\(hostDisplayName) · \(n) Companion\(n == 1 ? "" : "s") Connected",
+                zh: "\(hostDisplayName) · 已连接 \(n) 台伴侣"
+            )
         }
-        return model.syncState.isListening ? "\(hostDisplayName) · 等待连接" : "\(hostDisplayName) · 服务未就绪"
+        return model.syncState.isListening
+            ? t("\(hostDisplayName) · Ready", zh: "\(hostDisplayName) · 等待连接")
+            : t("\(hostDisplayName) · Service Offline", zh: "\(hostDisplayName) · 服务未就绪")
+    }
+
+    private var virtualDisplayStatusText: String {
+        VirtualDisplayStatusFormatter.menuBarStatusLine(for: model.displayState, language: lang)
     }
 
     private var keymapMenuTitle: String {
         if model.inputState.isPaused {
-            return "键位习惯：已暂停"
+            return t("Keymap: Paused", zh: "键位模式：已暂停")
         }
         switch model.inputState.activeMode {
-        case .uuOffice: return "键位习惯：Windows 办公"
-        case .macPhysical: return "键位习惯：Mac 手感"
-        case .bypass: return "键位习惯：原始直通"
+        case .uuOffice:
+            return t("Keymap: Windows Shortcuts (Ctrl ↔ ⌘)", zh: "键位模式：Windows 办公快捷键 (Ctrl ↔ ⌘)")
+        case .macPhysical:
+            return t("Keymap: Mac Physical Layout", zh: "键位模式：Mac 键盘手感")
+        case .bypass:
+            return t("Keymap: Direct Passthrough", zh: "键位模式：原始直通")
         }
     }
 
@@ -50,37 +71,47 @@ struct SunDeckMenuBarView: View {
 
     private var onboardingMenuTitle: String {
         if !model.diagnostics.permissions.allGranted {
-            return "配置向导（待开启权限）…"
+            return t("Setup Wizard (Permissions Needed)…", zh: "配置向导（待开启权限）…")
         }
         if !model.diagnostics.configAudit.hasSunDeckPrepCommand {
-            return "配置向导（待配置画面）…"
+            return t("Setup Wizard (Display Setup Needed)…", zh: "配置向导（待配置画面）…")
         }
         if model.onboardingCompleted {
-            return "配置向导（已就绪）…"
+            return t("Setup Wizard (Ready)…", zh: "配置向导（已就绪）…")
         }
-        return "配置向导（未完成）…"
+        return t("Setup Wizard…", zh: "配置向导（未完成）…")
     }
 
     var body: some View {
-        // 状态头
+        // Status header + real-time Virtual Display spec line (no polling flicker; updates only on state change)
         Text(statusHeaderText)
+        Text(virtualDisplayStatusText)
 
         if !model.diagnostics.permissions.allGranted {
-            Button("需要开启系统权限…") {
+            Button(t("Grant macOS Permissions…", zh: "需要开启系统权限…")) {
                 delegate.openOnboardingWindow(initialStep: .permissions)
             }
         }
 
         if case .reminder(let daysRemaining, _) = model.licenseState.trialState {
-            Button("试用剩余 \(daysRemaining) 天 · 激活永久授权…") {
+            Button(t(
+                "Trial: \(daysRemaining)d left · Unlock Lifetime ($19 Early Bird)…",
+                zh: "试用剩余 \(daysRemaining) 天 · $19 早鸟买断解锁…"
+            )) {
                 delegate.openSettingsWindow(tab: .license)
             }
         } else if model.licenseState.trialState.isExpired {
-            Button("7 天试用已到期 · 激活永久授权…") {
+            Button(t(
+                "7-Day Trial Ended · Unlock Lifetime ($19 Early Bird)…",
+                zh: "7 天试用已到期 · 激活永久授权…"
+            )) {
                 delegate.openSettingsWindow(tab: .license)
             }
             if model.diagnostics.configAudit.backupExists {
-                Button("一键还原 Sunshine 原配置") {
+                Button(t(
+                    "Restore Original Sunshine Config (sunshine.conf.bak)",
+                    zh: "一键还原 Sunshine 原配置 (sunshine.conf.bak)"
+                )) {
                     try? delegate.restoreSunshineBackup()
                 }
             }
@@ -88,8 +119,15 @@ struct SunDeckMenuBarView: View {
 
         Divider()
 
-        // 1 级：发送文件到 Windows
-        Button(fileSendLocked ? "发送文件到 Windows…（需激活）" : "发送文件到 Windows…") {
+        // Quick 4-digit Moonlight PIN approval (zero Sunshine WebUI)
+        Button(t("Approve Moonlight 4-Digit PIN…", zh: "审批 Moonlight 4 位配对码…")) {
+            delegate.openQuickPinApprovalWindow()
+        }
+
+        // Send files to Windows companion
+        Button(fileSendLocked
+               ? t("Send Files to Windows… (Activation Required)", zh: "发送文件到 Windows…（需激活）")
+               : t("Send Files to Windows…", zh: "发送文件到 Windows…")) {
             if fileSendLocked {
                 delegate.openSettingsWindow(tab: .license)
             } else {
@@ -98,12 +136,12 @@ struct SunDeckMenuBarView: View {
         }
         .disabled(!hasConnectedClient && !fileSendLocked)
 
-        // 2 级：最近互传与接收文件夹
-        Menu("最近互传") {
+        // Recent transfers & inbox folder
+        Menu(t("Recent Transfers", zh: "最近互传")) {
             if !activeOutgoingTransfers.isEmpty {
                 ForEach(activeOutgoingTransfers.prefix(3)) { record in
                     let pct = Int((record.progressFraction * 100).rounded())
-                    Button("取消发送：\(record.fileName) (\(pct)%)") {
+                    Button(t("Cancel: \(record.fileName) (\(pct)%)", zh: "取消发送：\(record.fileName) (\(pct)%)")) {
                         delegate.cancelOutgoingTransfer(transferId: record.id)
                     }
                 }
@@ -123,55 +161,64 @@ struct SunDeckMenuBarView: View {
             if !model.syncState.outgoingFiles.isEmpty {
                 ForEach(model.syncState.outgoingFiles.prefix(3)) { record in
                     if record.phase == .completed {
-                        Text("↑ \(record.fileName) · 已发送")
+                        Text(t("↑ \(record.fileName) · Sent", zh: "↑ \(record.fileName) · 已发送"))
                     }
                 }
                 Divider()
             }
 
             if activeOutgoingTransfers.isEmpty && model.syncState.recentFiles.isEmpty && model.syncState.outgoingFiles.isEmpty {
-                Text("暂无最近互传记录")
+                Text(t("No recent transfers", zh: "暂无最近互传记录"))
                 Divider()
             }
 
-            Button("打开接收文件夹") {
+            Button(t("Open Inbox Folder", zh: "打开接收文件夹")) {
                 delegate.openInboxFolder()
             }
         }
 
         Divider()
 
-        // 2 级：键位与输入
+        // Keymap & Input
         Menu(keymapMenuTitle) {
-            keymapModeButton("Windows 办公习惯", mode: .uuOffice)
-            keymapModeButton("Mac 键盘手感", mode: .macPhysical)
-            keymapModeButton("原始直通", mode: .bypass)
+            keymapModeButton(
+                t("Windows Shortcuts (Ctrl ↔ ⌘)", zh: "Windows 办公快捷键 (Ctrl ↔ ⌘)"),
+                mode: .uuOffice
+            )
+            keymapModeButton(
+                t("Mac Physical Layout", zh: "Mac 键盘手感"),
+                mode: .macPhysical
+            )
+            keymapModeButton(
+                t("Direct Passthrough", zh: "原始直通"),
+                mode: .bypass
+            )
 
             Divider()
 
-            Button((model.inputState.isPaused ? "✓ " : "") + "暂停键位转换 (Ctrl+Alt+P)") {
+            Button((model.inputState.isPaused ? "✓ " : "") + t("Pause Keymap (Ctrl+Alt+P)", zh: "暂停键位转换 (Ctrl+Alt+P)")) {
                 delegate.togglePauseInput()
             }
-            Button((model.inputState.terminalBypassEnabled ? "✓ " : "") + "终端自动保留原始 Ctrl") {
+            Button((model.inputState.terminalBypassEnabled ? "✓ " : "") + t("Keep Raw Ctrl in Terminals", zh: "终端自动保留原始 Ctrl")) {
                 delegate.toggleTerminalBypass()
             }
-            Button((model.inputState.cursorGuardEnabled ? "✓ " : "") + "防止远程鼠标光标消失") {
+            Button((model.inputState.cursorGuardEnabled ? "✓ " : "") + t("Prevent Remote Cursor Hiding", zh: "防止远程鼠标光标消失")) {
                 delegate.toggleCursorGuard()
             }
         }
 
-        // 1 级：高频开关
-        Button((model.powerState.idleKeepAwakeEnabled ? "✓ " : "") + "保持 Mac 不休眠") {
+        // High-frequency toggles
+        Button((model.powerState.idleKeepAwakeEnabled ? "✓ " : "") + t("Keep Mac Awake", zh: "保持 Mac 不休眠")) {
             delegate.toggleIdleKeepAwake()
         }
 
-        Button((model.syncState.clipboardSyncEnabled ? "✓ " : "") + "双向剪贴板同步") {
+        Button((model.syncState.clipboardSyncEnabled ? "✓ " : "") + t("Bidirectional Clipboard Sync", zh: "双向剪贴板同步")) {
             delegate.toggleClipboardSync()
         }
 
         Divider()
 
-        // 1 级：配置向导、设置、退出
+        // Setup Wizard, Settings, Quit
         Button(onboardingMenuTitle) {
             let initialStep: OnboardingStep = (!model.diagnostics.permissions.allGranted && model.diagnostics.configAudit.hasSunDeckPrepCommand)
                 ? .permissions
@@ -179,14 +226,14 @@ struct SunDeckMenuBarView: View {
             delegate.openOnboardingWindow(initialStep: initialStep)
         }
 
-        Button("设置…") {
+        Button(t("Settings…", zh: "设置…")) {
             delegate.openSettingsWindow(tab: .general)
         }
         .keyboardShortcut(",")
 
         Divider()
 
-        Button("退出 SunDeck") {
+        Button(t("Quit SunDeck", zh: "退出 SunDeck")) {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")
@@ -196,7 +243,8 @@ struct SunDeckMenuBarView: View {
     private func keymapModeButton(_ title: String, mode: MacKeymapMode) -> some View {
         let isSelected = model.inputState.activeMode == mode
         let isLocked = (mode == .uuOffice && !model.licenseState.entitlements.uuOfficeKeymap)
-        Button((isSelected ? "✓ " : "") + title + (isLocked ? "（需激活）" : "")) {
+        let suffix = isLocked ? t(" (Activation Required)", zh: "（需激活）") : ""
+        Button((isSelected ? "✓ " : "") + title + suffix) {
             if isLocked {
                 delegate.openSettingsWindow(tab: .license)
             } else {

@@ -10,6 +10,7 @@ import {
   sendDroppedFiles,
 } from '../bridge';
 import { formatBytes, friendlyTransferError, hasDroppedDirectory } from './dockHelpers';
+import { useLanguage } from '../i18n';
 
 interface FilesPanelProps {
   state: SundeckState;
@@ -22,6 +23,7 @@ type MergedTransfer =
   | { kind: 'upload'; sortOrder: number; item: UploadItem };
 
 export function FilesPanel({ state, externalFolderNotice = false, externalProNotice = false }: FilesPanelProps) {
+  const { lang, t } = useLanguage();
   const [dragOver, setDragOver] = useState(false);
   const [folderWarning, setFolderWarning] = useState(externalFolderNotice);
   const [proDropBlocked, setProDropBlocked] = useState(false);
@@ -83,7 +85,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
       >
         <div className="flex items-center gap-1.5 text-[12px]">
           <UploadCloud size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
-          <span>{uploadBlocked ? '试用已到期，请激活 SunDeck 永久授权' : '拖文件到此处发往 Mac，或'}</span>
+          <span>{uploadBlocked ? t('Trial ended — activate license', '试用已到期，请激活 SunDeck 永久授权') : t('Drop files to send to Mac, or', '拖文件到此处发往 Mac，或')}</span>
           {!uploadBlocked && (
           <button
             type="button"
@@ -91,21 +93,21 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
             className="font-medium underline-offset-2 hover:underline"
             style={{ color: 'var(--sd-accent)' }}
           >
-            选择并发送
+            {t('Browse', '选择并发送')}
           </button>
           )}
         </div>
         {uploadBlocked ? (
           <div className="mt-1 flex items-center gap-1 text-[11px]" style={{ color: 'var(--sd-warning)' }}>
             <Lock size={11} strokeWidth={1.75} />
-            {(externalProNotice || proDropBlocked) && <span role="status">文件未发送</span>}
+            {(externalProNotice || proDropBlocked) && <span role="status">{t('File not sent', '文件未发送')}</span>}
             <button type="button" onClick={openSettingsWindow} className="underline">
-              去激活
+              {t('Activate', '去激活')}
             </button>
           </div>
         ) : (
           <span className="mt-1 text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>
-            单文件最大 4 GiB · 暂不支持整个文件夹
+            {t('Up to 4 GiB per file · Zip folders first', '单文件最大 4 GiB · 暂不支持整个文件夹')}
           </span>
         )}
       </div>
@@ -115,19 +117,19 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
           className="mt-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
           style={{ background: 'rgba(217, 119, 6, 0.12)', color: 'var(--sd-warning)' }}
         >
-          暂不支持直接发送文件夹，请先压缩为 ZIP 后传输
+          {t('Folders cannot be sent directly — please zip the folder first.', '暂不支持直接发送文件夹，请先压缩为 ZIP 后传输')}
         </div>
       )}
 
       <div className="mt-3">
         <div className="mb-1.5 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-          <span>最近互传</span>
-          <span className="tabular-nums">{recentTransfers.length} 条</span>
+          <span>{t('Recent Transfers', '最近互传')}</span>
+          <span className="tabular-nums">{t(`${recentTransfers.length}`, `${recentTransfers.length} 条`)}</span>
         </div>
 
         {recentTransfers.length === 0 ? (
           <div className="py-4 text-center text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>
-            暂无收发记录
+            {t('No recent transfers', '暂无收发记录')}
           </div>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--sd-border-subtle)' }}>
@@ -155,7 +157,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
                             </span>
                             <button
                               type="button"
-                              title="取消接收"
+                              title={t('Cancel Download', '取消接收')}
                               onClick={() => cancelDownload(item.id)}
                               className="flex size-5 items-center justify-center rounded hover:bg-[var(--sd-bg-hover)]"
                               style={{ color: 'var(--sd-text-secondary)' }}
@@ -175,15 +177,15 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
                               className="rounded-[6px] px-2 py-0.5 text-[11px] font-medium"
                               style={{ background: 'var(--sd-bg-subtle)', color: 'var(--sd-accent)' }}
                             >
-                              打开
+                              {t('Open', '打开')}
                             </button>
                           </>
                         )}
                         {item.state === 'cancelled' && (
-                          <span className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>已取消</span>
+                          <span className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>{t('Cancelled', '已取消')}</span>
                         )}
                         {item.state === 'error' && (
-                          <span className="text-[11px]" style={{ color: 'var(--sd-danger)' }}>失败</span>
+                          <span className="text-[11px]" style={{ color: 'var(--sd-danger)' }}>{t('Failed', '失败')}</span>
                         )}
                       </div>
                     </div>
@@ -194,7 +196,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
                     )}
                     {item.state === 'error' && (
                       <p className="mt-1 truncate text-[11px]" style={{ color: 'var(--sd-danger)' }}>
-                        {friendlyTransferError(item.code, item.error)}
+                        {friendlyTransferError(item.code, item.error, lang)}
                       </p>
                     )}
                   </div>
@@ -217,9 +219,9 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
                     </div>
                     <span className="tabular-nums shrink-0 text-[11px]" style={{ color: up.state === 'error' ? 'var(--sd-danger)' : 'var(--sd-text-tertiary)' }}>
                       {up.state === 'complete'
-                        ? `${formatBytes(up.total_bytes)} · 已发送`
+                        ? t(`${formatBytes(up.total_bytes)} · Sent`, `${formatBytes(up.total_bytes)} · 已发送`)
                         : up.state === 'error'
-                          ? '失败'
+                          ? t('Failed', '失败')
                           : `${pct}%`}
                     </span>
                   </div>
@@ -230,7 +232,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
                   )}
                   {up.state === 'error' && (
                     <p className="mt-1 truncate text-[11px]" style={{ color: 'var(--sd-danger)' }}>
-                      {friendlyTransferError(up.code, up.error)}
+                      {friendlyTransferError(up.code, up.error, lang)}
                     </p>
                   )}
                 </div>
@@ -244,7 +246,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
         className="mt-3 flex items-center justify-between pt-2.5 text-[11px]"
         style={{ borderTop: '1px solid var(--sd-border-subtle)', color: 'var(--sd-text-secondary)' }}
       >
-        <span className="truncate">收件目录：SunDeckInbox</span>
+        <span className="truncate">{t('Inbox: SunDeckInbox', '收件目录：SunDeckInbox')}</span>
         <button
           type="button"
           onClick={openInboxFolder}
@@ -252,7 +254,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
           style={{ color: 'var(--sd-text-primary)' }}
         >
           <FolderOpen size={12} strokeWidth={1.75} />
-          打开接收文件夹
+          {t('Open Inbox', '打开接收文件夹')}
         </button>
       </div>
     </div>

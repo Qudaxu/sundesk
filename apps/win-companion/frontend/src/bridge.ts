@@ -369,9 +369,9 @@ export const browserPreviewState: SundeckState = {
   downloads: [
     {
       id: '550e8400-e29b-41d4-a716-446655440010',
-      name: '项目方案 v2.pdf',
-      saved_name: '项目方案 v2.pdf',
-      saved_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox\\项目方案 v2.pdf',
+      name: 'Design Spec v2.pdf',
+      saved_name: 'Design Spec v2.pdf',
+      saved_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox\\Design Spec v2.pdf',
       state: 'complete',
       received_bytes: 5242880,
       total_bytes: 5242880,
@@ -467,7 +467,7 @@ export const browserPreviewState: SundeckState = {
     yuv444_degraded_to_420: false,
     reconnect_pending: false,
     moonlight_install_status: 'ready',
-    moonlight_install_message: 'Moonlight 已就绪并完成低延迟优化',
+    moonlight_install_message: 'Moonlight ready with low-latency preset applied',
     tailscale_install_status: 'idle',
     tailscale_three_state: 'not_installed',
     tailscale_scan_in_progress: false,

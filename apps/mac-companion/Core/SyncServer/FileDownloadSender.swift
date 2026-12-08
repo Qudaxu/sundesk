@@ -108,7 +108,10 @@ public final class FileDownloadSender: @unchecked Sendable {
         if isDirectory.boolValue {
             return .failure(IPCErrorResponse(
                 code: .fileInvalidFilename,
-                message: "暂不支持直接发送文件夹，请先压缩为 ZIP 后发送。"
+                message: SunDeckL10n.t(
+                    "Folders cannot be sent directly. Please zip the folder first.",
+                    zh: "暂不支持直接发送文件夹，请先压缩为 ZIP 后发送。"
+                )
             ))
         }
 
@@ -281,7 +284,7 @@ public final class FileDownloadSender: @unchecked Sendable {
             entries.removeValue(forKey: transferId)
             updateRecordLocked(transferId: transferId) { record in
                 record.phase = .expired
-                record.errorMessage = "文件发送链接已过期"
+                record.errorMessage = SunDeckL10n.t("File transfer link expired", zh: "文件发送链接已过期")
             }
             lock.unlock()
             return .failure(IPCErrorResponse(
@@ -304,7 +307,7 @@ public final class FileDownloadSender: @unchecked Sendable {
             entries.removeValue(forKey: transferId)
             updateRecordLocked(transferId: transferId) { record in
                 record.phase = .failed
-                record.errorMessage = "Mac 源文件不可读取或已修改"
+                record.errorMessage = SunDeckL10n.t("Source file on Mac is unreadable or modified", zh: "Mac 源文件不可读取或已修改")
             }
             lock.unlock()
             return .failure(IPCErrorResponse(
@@ -371,7 +374,7 @@ public final class FileDownloadSender: @unchecked Sendable {
             updateRecordLocked(transferId: transferId) { record in
                 if record.phase == .streaming || record.phase == .offered {
                     record.phase = current >= entry.expiresAtDate ? .expired : .failed
-                    record.errorMessage = "下载中断且超过最大重试次数"
+                    record.errorMessage = SunDeckL10n.t("Download interrupted after maximum retries", zh: "下载中断且超过最大重试次数")
                 }
             }
         }
@@ -395,7 +398,7 @@ public final class FileDownloadSender: @unchecked Sendable {
         }
         updateRecordLocked(transferId: transferId) { record in
             record.phase = .cancelled
-            record.errorMessage = "已取消发送"
+            record.errorMessage = SunDeckL10n.t("Transfer cancelled", zh: "已取消发送")
         }
         return true
     }
@@ -429,13 +432,13 @@ public final class FileDownloadSender: @unchecked Sendable {
             entries.removeValue(forKey: transferId)
             updateRecordLocked(transferId: transferId) { record in
                 record.phase = .failed
-                record.errorMessage = ack.error?.message ?? "Windows 接收失败"
+                record.errorMessage = ack.error?.message ?? SunDeckL10n.t("Windows failed to receive file", zh: "Windows 接收失败")
             }
         case .cancelled:
             entries.removeValue(forKey: transferId)
             updateRecordLocked(transferId: transferId) { record in
                 record.phase = .cancelled
-                record.errorMessage = "接收端已取消"
+                record.errorMessage = SunDeckL10n.t("Cancelled by receiver", zh: "接收端已取消")
             }
         }
         lock.unlock()
@@ -457,7 +460,7 @@ public final class FileDownloadSender: @unchecked Sendable {
                 if current >= entry.expiresAtDate && entry.state == .offered {
                     updateRecordLocked(transferId: id) { record in
                         record.phase = .expired
-                        record.errorMessage = "已过期"
+                        record.errorMessage = SunDeckL10n.t("Expired", zh: "已过期")
                     }
                 }
             }

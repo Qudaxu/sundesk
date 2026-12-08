@@ -9,8 +9,8 @@ public enum MacQualityPreset: String, Codable, CaseIterable, Sendable {
 
     public var displayTitle: String {
         switch self {
-        case .office: return "办公 / 写代码（文字超清晰）"
-        case .smooth: return "影音 / 省流量（更流畅）"
+        case .office: return SunDeckL10n.t("Work & Code (Razor-Sharp Text)", zh: "办公 / 写代码（文字超清晰）")
+        case .smooth: return SunDeckL10n.t("Media & Low Bandwidth (Smoother)", zh: "影音 / 省流量（更流畅）")
         }
     }
 }
@@ -123,9 +123,9 @@ public enum SunshineConfigError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .backupNotFound(let path):
-            return "未找到备份文件：\(path)"
+            return SunDeckL10n.t("Backup file not found: \(path)", zh: "未找到备份文件：\(path)")
         case .atomicWriteFailed(let reason):
-            return "Sunshine 配置原子写入失败：\(reason)"
+            return SunDeckL10n.t("Failed to atomically write Sunshine config: \(reason)", zh: "Sunshine 配置原子写入失败：\(reason)")
         }
     }
 }
@@ -432,7 +432,7 @@ public final class SunshineConfigManager: @unchecked Sendable {
             for entry in legacyDevices {
                 if let certs = entry["certs"] as? [Any], !certs.isEmpty {
                     let uuid = entry["uniqueid"] as? String
-                    let name = (entry["name"] as? String) ?? "Moonlight 设备"
+                    let name = (entry["name"] as? String) ?? SunDeckL10n.t("Moonlight Device", zh: "Moonlight 设备")
                     let device = SunshineRecognizedDevice(uuid: uuid, name: name)
                     if seenIds.insert(device.id).inserted {
                         devices.append(device)
@@ -486,7 +486,10 @@ public final class SunshineConfigManager: @unchecked Sendable {
         }
 
         guard let binary = sunshineBinaryPath, !binary.isEmpty else {
-            return .failed("未找到 Sunshine 可执行文件路径，无法初始化本地凭据。")
+            return .failed(SunDeckL10n.t(
+                "Sunshine executable not found; unable to initialize local credentials.",
+                zh: "未找到 Sunshine 可执行文件路径，无法初始化本地凭据。"
+            ))
         }
 
         let executable = binary.hasSuffix(".app")
@@ -504,7 +507,10 @@ public final class SunshineConfigManager: @unchecked Sendable {
                 logger?.warn("sunshine.creds_init_failed", "sunshine --creds exited non-zero.", fields: [
                     "exit_code": .int(Int(res.exitCode))
                 ])
-                return .failed("初始化 Sunshine 凭据失败（退出码 \(res.exitCode)）。")
+                return .failed(SunDeckL10n.t(
+                    "Failed to initialize Sunshine credentials (exit code \(res.exitCode)).",
+                    zh: "初始化 Sunshine 凭据失败（退出码 \(res.exitCode)）。"
+                ))
             }
             try credentialStore.saveCredentials(generated)
             logger?.info("sunshine.creds_initialized", "Initialized local Sunshine credentials and stored in Keychain.")
@@ -683,7 +689,10 @@ public final class SunshineConfigManager: @unchecked Sendable {
         }
         guard let data = existingRaw.data(using: .utf8),
               let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return (false, "现有 global_prep_cmd 不是合法 JSON 数组；应用预设时将重写该键。")
+            return (false, SunDeckL10n.t(
+                "Existing global_prep_cmd is not a valid JSON array; applying the preset will rewrite it.",
+                zh: "现有 global_prep_cmd 不是合法 JSON 数组；应用预设时将重写该键。"
+            ))
         }
 
         let target = targetGlobalPrepEntry

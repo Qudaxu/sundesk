@@ -12,11 +12,11 @@ public enum MacKeymapMode: String, Codable, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .uuOffice:
-            return "UU 办公习惯模式"
+            return SunDeckL10n.t("Windows Shortcuts (Ctrl ↔ ⌘)", zh: "Windows 办公快捷键 (Ctrl ↔ ⌘)")
         case .macPhysical:
-            return "Mac 物理键位对齐"
+            return SunDeckL10n.t("Mac Physical Layout", zh: "Mac 物理键位对齐")
         case .bypass:
-            return "直通模式 (Bypass)"
+            return SunDeckL10n.t("Direct Passthrough", zh: "直通模式 (Bypass)")
         }
     }
 

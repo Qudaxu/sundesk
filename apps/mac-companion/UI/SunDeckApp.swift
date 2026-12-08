@@ -17,6 +17,7 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var lastError: String?
     @Published var fileDropDockEnabled: Bool = UserDefaults.standard.object(forKey: "SunDeckMacFileDropDockEnabled") as? Bool ?? true
     @Published var appearancePreference: SunDeckAppearancePreference = SunDeckAppearancePreference.load()
+    @Published var languagePreference: SunDeckLanguagePreference = SunDeckLanguagePreference.load()
     @Published var launchAtLoginEnabled: Bool = (SMAppService.mainApp.status == .enabled)
     @Published private(set) var onboardingCompleted: Bool = UserDefaults.standard.bool(forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
 
@@ -83,6 +84,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private(set) var sunshineAPIClient = SunshineAPIClient()
     private var settingsWindowController: SettingsWindowController?
     private var onboardingWindowController: OnboardingWindowController?
+    private var quickPinWindowController: SunshinePinApprovalWindowController?
     private var fileDropDockController: MacFileDropDockController?
     private var signalSources: [DispatchSourceSignal] = []
     private var trialCheckTimer: DispatchSourceTimer?
@@ -216,6 +218,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.sunshineAPIClient = SunshineAPIClient(logger: logger)
         self.settingsWindowController = SettingsWindowController()
         self.onboardingWindowController = OnboardingWindowController()
+        self.quickPinWindowController = SunshinePinApprovalWindowController()
         self.fileDropDockController = MacFileDropDockController(
             onSendFiles: { [weak self] urls in
                 self?.sendFilesToWindows(urls)
@@ -373,9 +376,22 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         openSettingsWindow(tab: .pairing)
     }
 
+    func openQuickPinApprovalWindow() {
+        quickPinWindowController?.show(model: model, delegate: self)
+    }
+
     func setAppearancePreference(_ preference: SunDeckAppearancePreference) {
         model.appearancePreference = preference
         preference.saveAndApply()
+    }
+
+    func setLanguagePreference(_ preference: SunDeckLanguagePreference) {
+        preference.save()
+        model.languagePreference = preference
+        let resolved = preference.resolve()
+        settingsWindowController?.updateTitle(language: resolved)
+        onboardingWindowController?.updateTitle(language: resolved)
+        quickPinWindowController?.updateTitle(language: resolved)
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -444,7 +460,11 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     func chooseAndSendFilesToWindows() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.title = "选择要发送到 Windows 的文件"
+        panel.title = SunDeckL10n.t(
+            "Choose Files to Send to Windows",
+            zh: "选择要发送到 Windows 的文件",
+            language: model.languagePreference.resolve()
+        )
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true

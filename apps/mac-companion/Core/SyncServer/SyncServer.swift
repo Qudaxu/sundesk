@@ -590,7 +590,10 @@ public final class SyncServer: @unchecked Sendable {
         guard lic.capabilities.fileDownload else {
             let err = IPCErrorResponse(
                 code: .licenseProRequired,
-                message: "Mac → Windows 文件发送在严格授权模式下需要 SunDeck Pro。"
+                message: SunDeckL10n.t(
+                    "Sending files from Mac to Windows requires an active trial or SunDeck license.",
+                    zh: "Mac → Windows 文件发送需要有效试用或 SunDeck 授权。"
+                )
             )
             completion?(.failure(err))
             return
@@ -602,7 +605,10 @@ public final class SyncServer: @unchecked Sendable {
         guard hasActiveWS else {
             let err = IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "当前没有已连接的 Windows 客户端。"
+                message: SunDeckL10n.t(
+                    "No Windows companion is currently connected.",
+                    zh: "当前没有已连接的 Windows 客户端。"
+                )
             )
             completion?(.failure(err))
             return
@@ -980,7 +986,7 @@ public final class SyncServer: @unchecked Sendable {
         // Avoid calling UNUserNotificationCenter inside headless `swift test` bundles without Bundle ID.
         guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
-        content.title = "SunDeck 已接收文件"
+        content.title = SunDeckL10n.t("SunDeck Received a File", zh: "SunDeck 已接收文件")
         content.body = record.savedName
         let request = UNNotificationRequest(
             identifier: "sundeck-file-\(record.id)",

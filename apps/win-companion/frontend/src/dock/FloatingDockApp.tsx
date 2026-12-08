@@ -12,17 +12,19 @@ import { KeymapPanel } from './KeymapPanel';
 import { SessionPanel } from './SessionPanel';
 import { ToastNotify } from './ToastNotify';
 import { hasDroppedDirectory } from './dockHelpers';
+import { useLanguage } from '../i18n';
 
-const items = [
-  { id: 'display', label: '显示屏幕', icon: Monitor },
-  { id: 'quality', label: '画质', icon: SlidersHorizontal },
-  { id: 'keymap', label: '键位', icon: Keyboard },
-  { id: 'files', label: '文件与剪贴板', icon: Clipboard },
-  { id: 'session', label: '会话', icon: Settings },
+const itemDefs = [
+  { id: 'display', en: 'Display', zh: '显示屏幕', icon: Monitor },
+  { id: 'quality', en: 'Quality', zh: '画质', icon: SlidersHorizontal },
+  { id: 'keymap', en: 'Keymap', zh: '键位', icon: Keyboard },
+  { id: 'files', en: 'Files & Clipboard', zh: '文件与剪贴板', icon: Clipboard },
+  { id: 'session', en: 'Session', zh: '会话', icon: Settings },
 ] as const;
-type Panel = (typeof items)[number]['id'];
+type Panel = (typeof itemDefs)[number]['id'];
 
 export default function FloatingDockApp() {
+  const { t } = useLanguage();
   const [state, setState] = useState(browserPreviewState);
   const [revealed, setRevealed] = useState(false);
   const [open, setOpen] = useState(false);
@@ -189,8 +191,8 @@ export default function FloatingDockApp() {
         </div>
       )}
       {open && (
-        <div data-dock-hit aria-label="SunDeck 控制坞菜单" className="sd-dock-surface w-[180px] shrink-0 space-y-0.5 rounded-[10px] p-1.5 text-[12px]">
-          {items.map(({ id, label, icon: Icon }) => (
+        <div data-dock-hit aria-label={t('SunDeck Dock Menu', 'SunDeck 控制坞菜单')} className="sd-dock-surface w-[184px] shrink-0 space-y-0.5 rounded-[10px] p-1.5 text-[12px]">
+          {itemDefs.map(({ id, en, zh, icon: Icon }) => (
             <button
               key={id}
               type="button"
@@ -204,16 +206,16 @@ export default function FloatingDockApp() {
             >
               <ChevronLeft size={12} className="shrink-0 text-[var(--sd-text-secondary)]" />
               <Icon size={15} className="shrink-0" />
-              <span className="flex-1 truncate text-left">{label}</span>
+              <span className="flex-1 truncate text-left">{t(en, zh)}</span>
               {id === 'display' && resolution && <span className="text-[10px] tabular-nums">{resolution}</span>}
             </button>
           ))}
           <div className="my-1 border-t border-[var(--sd-border-subtle)]" />
           <button type="button" className="sd-dock-menu-item" onPointerEnter={() => window.clearTimeout(hoverTimer.current)} onClick={() => { close(); switchToWindows(); }}>
-            <AppWindow size={15} /> 返回控制端
+            <AppWindow size={15} /> {t('Return to Windows', '返回控制端')}
           </button>
           <button type="button" className="sd-dock-menu-item text-[var(--sd-danger)]" onPointerEnter={() => window.clearTimeout(hoverTimer.current)} onClick={() => { close(); disconnectRemote(); }}>
-            <Power size={15} /> 结束串流
+            <Power size={15} /> {t('End Stream', '结束串流')}
           </button>
         </div>
       )}

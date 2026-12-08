@@ -128,7 +128,10 @@ public struct DefaultHTTPFetcher: HTTPFetching {
             throw NSError(
                 domain: "com.sundeck.installer",
                 code: status,
-                userInfo: [NSLocalizedDescriptionKey: "下载官方安装包失败（HTTP \(status)）。"]
+                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
+                    "Failed to download official installer (HTTP \(status)).",
+                    zh: "下载官方安装包失败（HTTP \(status)）。"
+                )]
             )
         }
         let fm = FileManager.default
@@ -313,7 +316,10 @@ public final class DependencyInstaller: @unchecked Sendable {
             return .alreadyInstalled
         }
 
-        statusCallback?("正在获取官方 Sunshine 最新版本信息…")
+        statusCallback?(SunDeckL10n.t(
+            "Checking latest official Sunshine release…",
+            zh: "正在获取官方 Sunshine 最新版本信息…"
+        ))
         do {
             let (data, status) = try await httpFetcher.fetchData(
                 from: Self.sunshineReleasesAPI,
@@ -322,9 +328,15 @@ public final class DependencyInstaller: @unchecked Sendable {
             if (200..<300).contains(status),
                let asset = Self.selectOfficialSunshineAsset(from: data, arch: arch) {
                 let targetURL = tempDirectory.appendingPathComponent(asset.name, isDirectory: false)
-                statusCallback?("正在下载官方原版安装程序（\(asset.name)）…")
+                statusCallback?(SunDeckL10n.t(
+                    "Downloading official Sunshine installer (\(asset.name))…",
+                    zh: "正在下载官方原版安装程序（\(asset.name)）…"
+                ))
                 try await httpFetcher.downloadFile(from: asset.downloadURL, to: targetURL)
-                statusCallback?("正在打开官方安装程序，请按提示完成安装…")
+                statusCallback?(SunDeckL10n.t(
+                    "Opening official installer. Follow the prompts to finish installing…",
+                    zh: "正在打开官方安装程序，请按提示完成安装…"
+                ))
                 if opener(targetURL) {
                     logger?.info("setup.sunshine_installer_launched", "Launched official Sunshine installer.", fields: [
                         "asset": .string(asset.name)
@@ -337,7 +349,10 @@ public final class DependencyInstaller: @unchecked Sendable {
         }
 
         if let brewPath = detectBrewPath() {
-            statusCallback?("正在通过官方 Homebrew 安装 Sunshine…")
+            statusCallback?(SunDeckL10n.t(
+                "Installing official Sunshine via Homebrew…",
+                zh: "正在通过官方 Homebrew 安装 Sunshine…"
+            ))
             do {
                 let tapRes = try await commandRunner.run(
                     executablePath: brewPath,
@@ -363,7 +378,10 @@ public final class DependencyInstaller: @unchecked Sendable {
         _ = opener(Self.sunshineReleasesWeb)
         return .fallbackToBrowser(
             url: Self.sunshineReleasesWeb,
-            reason: "已为您打开官方下载页，请下载安装后返回向导自动继续。"
+            reason: SunDeckL10n.t(
+                "Opened the official download page. Return here after installation to continue automatically.",
+                zh: "已为您打开官方下载页，请下载安装后返回向导自动继续。"
+            )
         )
     }
 
@@ -431,7 +449,10 @@ public final class DependencyInstaller: @unchecked Sendable {
             return .alreadyInstalled
         }
 
-        statusCallback?("正在下载官方 Tailscale 安装程序…")
+        statusCallback?(SunDeckL10n.t(
+            "Downloading official Tailscale installer…",
+            zh: "正在下载官方 Tailscale 安装程序…"
+        ))
         let pkgURL = tempDirectory.appendingPathComponent("Tailscale-latest-macos.pkg", isDirectory: false)
         do {
             try await httpFetcher.downloadFile(from: Self.tailscalePkgURL, to: pkgURL)
@@ -446,7 +467,10 @@ public final class DependencyInstaller: @unchecked Sendable {
         _ = opener(Self.tailscaleMacDownloadWeb)
         return .fallbackToBrowser(
             url: Self.tailscaleMacDownloadWeb,
-            reason: "已为您打开官方 Tailscale 下载页，安装并登录后向导将自动继续。"
+            reason: SunDeckL10n.t(
+                "Opened the official Tailscale download page. Return here after signing in to continue automatically.",
+                zh: "已为您打开官方 Tailscale 下载页，安装并登录后向导将自动继续。"
+            )
         )
     }
 }

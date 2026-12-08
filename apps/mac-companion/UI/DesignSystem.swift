@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import SunDeckCore
 import SwiftUI
 
 enum SunDeckAppearancePreference: String, CaseIterable, Identifiable {
@@ -14,9 +15,9 @@ enum SunDeckAppearancePreference: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .system: return "跟随系统"
-        case .light: return "浅色"
-        case .dark: return "深色"
+        case .system: return SunDeckL10n.t("System", zh: "跟随系统")
+        case .light: return SunDeckL10n.t("Light", zh: "浅色")
+        case .dark: return SunDeckL10n.t("Dark", zh: "深色")
         }
     }
 

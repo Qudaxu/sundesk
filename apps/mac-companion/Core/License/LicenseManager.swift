@@ -337,15 +337,26 @@ public struct LicenseStatusSnapshot: Equatable, Sendable {
         switch validationState {
         case .valid(let payload):
             if payload.tier == .pro {
-                return payload.isPerpetual ? "永久离线授权已激活" : "限时离线授权已激活"
+                return payload.isPerpetual
+                    ? SunDeckL10n.t("Lifetime offline license active", zh: "永久离线授权已激活")
+                    : SunDeckL10n.t("Time-limited offline license active", zh: "限时离线授权已激活")
             }
             return trialSummaryText
         case .expired:
-            return "离线授权已过期（请重新激活永久授权码）"
+            return SunDeckL10n.t(
+                "Offline license expired (activate a lifetime license key to continue)",
+                zh: "离线授权已过期（请重新激活永久授权码）"
+            )
         case .invalidSignature:
-            return "签名校验失败（\(trialSummaryText)）"
+            return SunDeckL10n.t(
+                "Invalid signature (\(trialSummaryText))",
+                zh: "签名校验失败（\(trialSummaryText)）"
+            )
         case .malformed(let reason):
-            return "授权格式无效：\(reason)"
+            return SunDeckL10n.t(
+                "Invalid license format: \(reason)",
+                zh: "授权格式无效：\(reason)"
+            )
         case .unlicensed:
             return trialSummaryText
         }
@@ -354,13 +365,22 @@ public struct LicenseStatusSnapshot: Equatable, Sendable {
     private var trialSummaryText: String {
         switch trialState {
         case .licensed:
-            return "永久离线授权已激活"
+            return SunDeckL10n.t("Lifetime offline license active", zh: "永久离线授权已激活")
         case .active(let daysRemaining, _):
-            return "7 天全功能试用中（剩余 \(daysRemaining) 天）"
+            return SunDeckL10n.t(
+                "7-day full trial active (\(daysRemaining)d left)",
+                zh: "7 天全功能试用中（剩余 \(daysRemaining) 天）"
+            )
         case .reminder(let daysRemaining, _):
-            return "试用即将到期（剩余 \(daysRemaining) 天）"
+            return SunDeckL10n.t(
+                "Trial ending soon (\(daysRemaining)d left)",
+                zh: "试用即将到期（剩余 \(daysRemaining) 天）"
+            )
         case .expired:
-            return "7 天试用已结束 · 活跃功能已暂停（可随时激活永久码或还原 Sunshine 配置）"
+            return SunDeckL10n.t(
+                "7-day trial ended · Active features paused (unlock lifetime or restore Sunshine backup anytime)",
+                zh: "7 天试用已结束 · 活跃功能已暂停（可随时激活永久码或还原 Sunshine 配置）"
+            )
         }
     }
 
@@ -484,7 +504,10 @@ public final class LicenseManager: @unchecked Sendable {
                 try persistKeyAtomically(trimmed)
             } catch {
                 logger?.error("license.persist_failed", "Failed to save license key: \(error.localizedDescription)")
-                return .rejected(.malformed("本地保存授权文件失败：\(error.localizedDescription)"))
+                return .rejected(.malformed(SunDeckL10n.t(
+                    "Failed to save local license file: \(error.localizedDescription)",
+                    zh: "本地保存授权文件失败：\(error.localizedDescription)"
+                )))
             }
 
             lock.lock()

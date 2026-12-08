@@ -55,7 +55,7 @@ public struct KeychainSunshineCredentialStore: SunshineCredentialStoring {
             throw NSError(
                 domain: "com.sundeck.sunshine",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Sunshine 凭据不能为空。"]
+                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t("Sunshine credentials cannot be empty.", zh: "Sunshine 凭据不能为空。")]
             )
         }
 
@@ -78,7 +78,7 @@ public struct KeychainSunshineCredentialStore: SunshineCredentialStoring {
             throw NSError(
                 domain: "com.sundeck.sunshine",
                 code: Int(status),
-                userInfo: [NSLocalizedDescriptionKey: "写入钥匙串失败（OSStatus \(status)）。"]
+                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t("Failed to write to Keychain (OSStatus \(status)).", zh: "写入钥匙串失败（OSStatus \(status)）。")]
             )
         }
     }
@@ -93,7 +93,7 @@ public struct KeychainSunshineCredentialStore: SunshineCredentialStoring {
             throw NSError(
                 domain: "com.sundeck.sunshine",
                 code: Int(status),
-                userInfo: [NSLocalizedDescriptionKey: "删除钥匙串凭据失败（OSStatus \(status)）。"]
+                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t("Failed to delete Keychain credentials (OSStatus \(status)).", zh: "删除钥匙串凭据失败（OSStatus \(status)）。")]
             )
         }
     }
@@ -190,14 +190,20 @@ public final class SunshineAPIClient: @unchecked Sendable {
         guard let creds = credentials ?? credentialStore.loadCredentials() else {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "未在钥匙串找到 Sunshine 本地凭据，请手动重启远程画面服务。"
+                message: SunDeckL10n.t(
+                    "Local Sunshine credentials not found in Keychain. Please restart Sunshine manually.",
+                    zh: "未在钥匙串找到 Sunshine 本地凭据，请手动重启远程画面服务。"
+                )
             ))
         }
         guard let url = URL(string: "/api/restart", relativeTo: baseURL),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "无效的 Sunshine 本地 API 地址或凭据。"
+                message: SunDeckL10n.t(
+                    "Invalid Sunshine local API URL or credentials.",
+                    zh: "无效的 Sunshine 本地 API 地址或凭据。"
+                )
             ))
         }
 
@@ -216,13 +222,19 @@ public final class SunshineAPIClient: @unchecked Sendable {
             if statusCode == 401 || statusCode == 403 {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                    message: SunDeckL10n.t(
+                        "Local Sunshine admin credentials were rejected. Please re-authorize.",
+                        zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"
+                    ),
                     retryable: false
                 ))
             }
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "Sunshine 本地重启接口返回状态码 \(statusCode)。",
+                message: SunDeckL10n.t(
+                    "Sunshine local restart endpoint returned status \(statusCode).",
+                    zh: "Sunshine 本地重启接口返回状态码 \(statusCode)。"
+                ),
                 retryable: true
             ))
         } catch {
@@ -242,7 +254,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 case .unauthorized:
                     return .failure(IPCErrorResponse(
                         code: .controlApplyFailed,
-                        message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                        message: SunDeckL10n.t(
+                        "Local Sunshine admin credentials were rejected. Please re-authorize.",
+                        zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"
+                    ),
                         retryable: false
                     ))
                 case .unconfigured, .unreachable:
@@ -251,7 +266,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
             }
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "连接本机 Sunshine 服务失败，请确认其正在运行。",
+                message: SunDeckL10n.t(
+                    "Could not connect to local Sunshine service. Please confirm it is running.",
+                    zh: "连接本机 Sunshine 服务失败，请确认其正在运行。"
+                ),
                 retryable: true
             ))
         }
@@ -262,7 +280,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
               let authData = "\(credentials.username):\(credentials.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "无效的 Sunshine API 地址或凭据。"
+                message: SunDeckL10n.t(
+                    "Invalid Sunshine API URL or credentials.",
+                    zh: "无效的 Sunshine API 地址或凭据。"
+                )
             ))
         }
 
@@ -278,14 +299,20 @@ public final class SunshineAPIClient: @unchecked Sendable {
             if statusCode == 401 || statusCode == 403 {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                    message: SunDeckL10n.t(
+                        "Local Sunshine admin credentials were rejected. Please re-authorize.",
+                        zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"
+                    ),
                     retryable: false
                 ))
             }
             guard (200..<300).contains(statusCode) else {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "Sunshine 待配对请求查询返回状态码 \(statusCode)。",
+                    message: SunDeckL10n.t(
+                        "Sunshine pending pairing query returned status \(statusCode).",
+                        zh: "Sunshine 待配对请求查询返回状态码 \(statusCode)。"
+                    ),
                     retryable: true
                 ))
             }
@@ -295,7 +322,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 guard let id = requests.last?["id"] as? String, !id.isEmpty else {
                     return .failure(IPCErrorResponse(
                         code: .controlApplyFailed,
-                        message: "Sunshine 当前没有待审批的配对请求，请重试。",
+                        message: SunDeckL10n.t(
+                            "No pending pairing request found in Sunshine. Start pairing in Moonlight first, then try again.",
+                            zh: "Sunshine 当前没有待审批的配对请求，请先在 Moonlight 中发起配对后重试。"
+                        ),
                         retryable: true
                     ))
                 }
@@ -304,7 +334,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
             guard let object = root as? [String: Any] else {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "Sunshine 待配对请求响应格式无效。",
+                    message: SunDeckL10n.t(
+                        "Invalid Sunshine pending pairing response format.",
+                        zh: "Sunshine 待配对请求响应格式无效。"
+                    ),
                     retryable: true
                 ))
             }
@@ -322,7 +355,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
         } catch {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "无法读取 Sunshine 待配对请求。",
+                message: SunDeckL10n.t(
+                    "Unable to read pending Sunshine pairing requests.",
+                    zh: "无法读取 Sunshine 待配对请求。"
+                ),
                 retryable: true
             ))
         }
@@ -336,20 +372,29 @@ public final class SunshineAPIClient: @unchecked Sendable {
         guard pin.count == 4, pin.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "Moonlight 配对码必须为 4 位数字。"
+                message: SunDeckL10n.t(
+                    "Moonlight PIN must be exactly 4 digits.",
+                    zh: "Moonlight 配对码必须为 4 位数字。"
+                )
             ))
         }
         let trimmedName = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, trimmedName.count <= 128 else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "设备名称长度无效。"
+                message: SunDeckL10n.t(
+                    "Invalid device name length.",
+                    zh: "设备名称长度无效。"
+                )
             ))
         }
         guard let creds = credentials ?? credentialStore.loadCredentials() else {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "Mac 端尚未保存 Sunshine 本地管理凭据，无法自动代提交配对码。",
+                message: SunDeckL10n.t(
+                    "Local Sunshine admin credentials are not saved on this Mac. Save them in Onboarding or Settings first.",
+                    zh: "Mac 端尚未保存 Sunshine 本地管理凭据，无法自动代提交配对码。"
+                ),
                 retryable: false
             ))
         }
@@ -357,7 +402,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "无效的 Sunshine API 地址。"
+                message: SunDeckL10n.t(
+                    "Invalid Sunshine API URL.",
+                    zh: "无效的 Sunshine API 地址。"
+                )
             ))
         }
 
@@ -387,7 +435,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
                    let ok = obj["status"] as? Bool, !ok {
                     return .failure(IPCErrorResponse(
                         code: .authPinInvalid,
-                        message: "Sunshine 未接受该 4 位配对码，请重试。",
+                        message: SunDeckL10n.t(
+                            "Sunshine rejected this 4-digit PIN. Please check Moonlight and try again.",
+                            zh: "Sunshine 未接受该 4 位配对码，请重试。"
+                        ),
                         retryable: true
                     ))
                 }
@@ -399,19 +450,28 @@ public final class SunshineAPIClient: @unchecked Sendable {
             if statusCode == 401 || statusCode == 403 {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "本机 Sunshine 管理凭据校验未通过，请重新授权。",
+                    message: SunDeckL10n.t(
+                        "Local Sunshine admin credentials were rejected. Please re-authorize.",
+                        zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"
+                    ),
                     retryable: false
                 ))
             }
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "Sunshine 配对接口返回状态码 \(statusCode)。",
+                message: SunDeckL10n.t(
+                    "Sunshine pairing endpoint returned status \(statusCode).",
+                    zh: "Sunshine 配对接口返回状态码 \(statusCode)。"
+                ),
                 retryable: true
             ))
         } catch {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "无法连接到本机 Sunshine 服务。",
+                message: SunDeckL10n.t(
+                    "Unable to connect to local Sunshine service.",
+                    zh: "无法连接到本机 Sunshine 服务。"
+                ),
                 retryable: true
             ))
         }
@@ -423,7 +483,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
         guard let creds = credentials ?? credentialStore.loadCredentials() else {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "未保存 Sunshine 本地管理凭据。",
+                message: SunDeckL10n.t(
+                    "Local Sunshine admin credentials are not saved.",
+                    zh: "未保存 Sunshine 本地管理凭据。"
+                ),
                 retryable: false
             ))
         }
@@ -431,7 +494,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
-                message: "无效的 Sunshine API 地址。"
+                message: SunDeckL10n.t(
+                    "Invalid Sunshine API URL.",
+                    zh: "无效的 Sunshine API 地址。"
+                )
             ))
         }
 
@@ -444,14 +510,20 @@ public final class SunshineAPIClient: @unchecked Sendable {
             if statusCode == 401 || statusCode == 403 {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "本机 Sunshine 管理凭据校验未通过。",
+                    message: SunDeckL10n.t(
+                        "Local Sunshine admin credentials were rejected.",
+                        zh: "本机 Sunshine 管理凭据校验未通过。"
+                    ),
                     retryable: false
                 ))
             }
             guard (200..<300).contains(statusCode) else {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "Sunshine 设备列表接口返回状态码 \(statusCode)。",
+                    message: SunDeckL10n.t(
+                        "Sunshine client list endpoint returned status \(statusCode).",
+                        zh: "Sunshine 设备列表接口返回状态码 \(statusCode)。"
+                    ),
                     retryable: true
                 ))
             }
@@ -459,7 +531,92 @@ public final class SunshineAPIClient: @unchecked Sendable {
         } catch {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "无法连接到本机 Sunshine 服务。",
+                message: SunDeckL10n.t(
+                    "Unable to connect to local Sunshine service.",
+                    zh: "无法连接到本机 Sunshine 服务。"
+                ),
+                retryable: true
+            ))
+        }
+    }
+
+    public func unpairClient(
+        uuid: String,
+        credentials: SunshineCredentials? = nil
+    ) async -> Result<Void, IPCErrorResponse> {
+        let trimmedUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUUID.isEmpty else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: SunDeckL10n.t("Missing Sunshine client UUID.", zh: "缺少 Sunshine 设备 UUID。")
+            ))
+        }
+        guard let creds = credentials ?? credentialStore.loadCredentials() else {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: SunDeckL10n.t(
+                    "Local Sunshine admin credentials are not saved.",
+                    zh: "未保存 Sunshine 本地管理凭据。"
+                ),
+                retryable: false
+            ))
+        }
+        guard let url = URL(string: "/api/clients/unpair", relativeTo: baseURL),
+              let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: SunDeckL10n.t("Invalid Sunshine API URL.", zh: "无效的 Sunshine API 地址。")
+            ))
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 4.0)
+        request.httpMethod = "POST"
+        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["uuid": trimmedUUID])
+
+        do {
+            let (data, statusCode) = try await transport.send(request)
+            if (200..<300).contains(statusCode) {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let ok = obj["status"] as? Bool, !ok {
+                    return .failure(IPCErrorResponse(
+                        code: .controlApplyFailed,
+                        message: SunDeckL10n.t(
+                            "Sunshine rejected the unpair request.",
+                            zh: "Sunshine 未接受取消配对请求。"
+                        ),
+                        retryable: true
+                    ))
+                }
+                logger?.info("sunshine.api_client_unpaired", "Unpaired Moonlight client via local Sunshine REST API.")
+                return .success(())
+            }
+            if statusCode == 401 || statusCode == 403 {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: SunDeckL10n.t(
+                        "Local Sunshine admin credentials were rejected. Please re-authorize.",
+                        zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"
+                    ),
+                    retryable: false
+                ))
+            }
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: SunDeckL10n.t(
+                    "Sunshine unpair endpoint returned status \(statusCode).",
+                    zh: "Sunshine 取消配对接口返回状态码 \(statusCode)。"
+                ),
+                retryable: true
+            ))
+        } catch {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: SunDeckL10n.t(
+                    "Unable to connect to local Sunshine service.",
+                    zh: "无法连接到本机 Sunshine 服务。"
+                ),
                 retryable: true
             ))
         }
@@ -471,7 +628,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
         guard let root = try? JSONSerialization.jsonObject(with: data) else {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "Sunshine 设备列表响应格式无效。",
+                message: SunDeckL10n.t(
+                    "Invalid Sunshine client list response format.",
+                    zh: "Sunshine 设备列表响应格式无效。"
+                ),
                 retryable: true
             ))
         }
@@ -483,7 +643,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
             if let ok = obj["status"] as? Bool, !ok {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
-                    message: "Sunshine 未返回有效设备列表。",
+                    message: SunDeckL10n.t(
+                        "Sunshine did not return a valid client list.",
+                        zh: "Sunshine 未返回有效设备列表。"
+                    ),
                     retryable: true
                 ))
             }
@@ -504,7 +667,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
         } else {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
-                message: "Sunshine 设备列表响应结构无效。",
+                message: SunDeckL10n.t(
+                    "Invalid Sunshine client list response structure.",
+                    zh: "Sunshine 设备列表响应结构无效。"
+                ),
                 retryable: true
             ))
         }

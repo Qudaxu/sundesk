@@ -3,16 +3,11 @@ import { AlertTriangle, Lock } from 'lucide-react';
 import type { KeymapMode, SundeckState } from '../bridge';
 import { openSettingsWindow, sendRemoteControlUpdate } from '../bridge';
 import { friendlyTransferError } from './dockHelpers';
+import { useLanguage } from '../i18n';
 
 interface KeymapPanelProps {
   state: SundeckState;
 }
-
-const MODES: { mode: KeymapMode; title: string; subtitle: string }[] = [
-  { mode: 'uu_office', title: 'Windows 办公', subtitle: 'Ctrl+C/V 直接复制粘贴，Alt+Tab 切应用' },
-  { mode: 'mac_physical', title: 'Mac 键盘手感', subtitle: 'Alt 作为 Command，贴近 Mac 物理布局' },
-  { mode: 'bypass', title: '原始直通', subtitle: '不做转换，适合游戏或排查按键' },
-];
 
 function MiniSwitch({
   checked,
@@ -43,7 +38,25 @@ function MiniSwitch({
 }
 
 export function KeymapPanel({ state }: KeymapPanelProps) {
+  const { lang, t } = useLanguage();
   const [localProHint, setLocalProHint] = useState(false);
+  const modes: { mode: KeymapMode; title: string; subtitle: string }[] = [
+    {
+      mode: 'uu_office',
+      title: t('Windows Shortcuts (Ctrl ↔ ⌘)', 'Windows 办公快捷键 (Ctrl ↔ ⌘)'),
+      subtitle: t('Use Ctrl+C/V to copy & paste and Alt+Tab to switch apps', 'Ctrl+C/V 直接复制粘贴，Alt+Tab 切应用'),
+    },
+    {
+      mode: 'mac_physical',
+      title: t('Mac Physical Layout', 'Mac 键盘手感'),
+      subtitle: t('Map Alt to Command to match a physical Mac keyboard', 'Alt 作为 Command，贴近 Mac 物理布局'),
+    },
+    {
+      mode: 'bypass',
+      title: t('Direct Passthrough', '原始直通'),
+      subtitle: t('No key remapping — best for games or troubleshooting', '不做转换，适合游戏或排查按键'),
+    },
+  ];
   const remote = state.remote_state;
   const currentMode = remote?.keymap_mode ?? 'uu_office';
   const officeAllowed = remote?.capabilities.uu_office_keymap ?? state.license.capabilities.uu_office_keymap;
@@ -70,12 +83,12 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
           style={{ background: 'rgba(217, 119, 6, 0.12)', color: 'var(--sd-warning)' }}
         >
           <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
-          <span>Mac 端尚未开启键盘顺手权限，设置将在授权后生效</span>
+          <span>{t('Accessibility permission not granted on Mac yet — changes apply once enabled.', 'Mac 端尚未开启键盘顺手权限，设置将在授权后生效')}</span>
         </div>
       )}
 
       <div className="space-y-1">
-        {MODES.map((item) => {
+        {modes.map((item) => {
           const active = currentMode === item.mode;
           const locked = !officeAllowed && item.mode === 'uu_office';
           return (
@@ -109,30 +122,30 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
       <div className="mt-3 space-y-2.5 pt-2.5" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
         <div className="flex items-center justify-between gap-3">
           <div>
-            <div className="font-medium">暂停键位转换</div>
-            <div className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>快捷键 Ctrl+Alt+P</div>
+            <div className="font-medium">{t('Pause Keymap Remapping', '暂停键位转换')}</div>
+            <div className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>{t('Shortcut Ctrl+Alt+P', '快捷键 Ctrl+Alt+P')}</div>
           </div>
           <MiniSwitch
             checked={remote?.keymap_paused ?? false}
-            label="暂停键位转换"
+            label={t('Pause Keymap Remapping', '暂停键位转换')}
             onChange={(next) => sendRemoteControlUpdate({ keymap_paused: next })}
           />
         </div>
 
         <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-          <div className="font-medium">防止远程鼠标光标消失</div>
+          <div className="font-medium">{t('Prevent Remote Cursor Hiding', '防止远程鼠标光标消失')}</div>
           <MiniSwitch
             checked={remote?.cursor_guard_enabled ?? true}
-            label="防止远程鼠标光标消失"
+            label={t('Prevent Remote Cursor Hiding', '防止远程鼠标光标消失')}
             onChange={(next) => sendRemoteControlUpdate({ cursor_guard_enabled: next })}
           />
         </div>
 
         <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-          <div className="font-medium">终端应用自动保留原始 Ctrl</div>
+          <div className="font-medium">{t('Keep Raw Ctrl in Terminals', '终端应用自动保留原始 Ctrl')}</div>
           <MiniSwitch
             checked={remote?.terminal_bypass_enabled ?? true}
-            label="终端应用自动保留原始 Ctrl"
+            label={t('Keep Raw Ctrl in Terminals', '终端应用自动保留原始 Ctrl')}
             onChange={(next) => sendRemoteControlUpdate({ terminal_bypass_enabled: next })}
           />
         </div>
@@ -145,8 +158,8 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
         >
           <span className="truncate">
             {hasKeymapError
-              ? friendlyTransferError(feedback?.code, feedback?.message)
-              : '试用已到期，请激活 SunDeck 永久授权'}
+              ? friendlyTransferError(feedback?.code, feedback?.message, lang)
+              : t('Trial ended — activate your SunDeck lifetime license.', '试用已到期，请激活 SunDeck 永久授权')}
           </span>
           {(localProHint || feedback?.code === 'LICENSE_PRO_REQUIRED') && (
             <button
@@ -154,7 +167,7 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
               onClick={openSettingsWindow}
               className="shrink-0 font-medium underline underline-offset-2"
             >
-              去激活
+              {t('Activate', '去激活')}
             </button>
           )}
         </div>

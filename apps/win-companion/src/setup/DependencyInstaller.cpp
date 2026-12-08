@@ -1,5 +1,7 @@
 #include "setup/DependencyInstaller.hpp"
 
+#include "ui/WinI18n.hpp"
+
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
@@ -234,7 +236,8 @@ bool TryDownloadOfficialMoonlightInstaller(std::filesystem::path& outInstallerPa
 
 DependencyInstallOutcome DependencyInstaller::InstallMoonlight() {
     if (sundeck::win::DetectMoonlightExecutable().has_value()) {
-        return {InstallOutcomeKind::AlreadyInstalled, "已检测到官方 Moonlight", ""};
+        return {InstallOutcomeKind::AlreadyInstalled,
+                win::i18n::U8Str("Official Moonlight detected", "已检测到官方 Moonlight"), ""};
     }
 
     const auto wingetRes = RunHiddenCommand(
@@ -243,7 +246,8 @@ DependencyInstallOutcome DependencyInstaller::InstallMoonlight() {
         180000);
     if (wingetRes.launched && wingetRes.exit_code == 0 &&
         sundeck::win::DetectMoonlightExecutable().has_value()) {
-        return {InstallOutcomeKind::WingetInstalled, "已通过 winget 安装官方 Moonlight", ""};
+        return {InstallOutcomeKind::WingetInstalled,
+                win::i18n::U8Str("Installed official Moonlight via winget", "已通过 winget 安装官方 Moonlight"), ""};
     }
 
     std::filesystem::path installerPath;
@@ -252,13 +256,17 @@ DependencyInstallOutcome DependencyInstaller::InstallMoonlight() {
                                            nullptr, nullptr, SW_SHOWNORMAL);
         if (reinterpret_cast<INT_PTR>(hInst) > 32) {
             return {InstallOutcomeKind::InstallerLaunched,
-                    "已下载并启动官方 Moonlight 安装程序，请在弹出向导中完成安装。", ""};
+                    win::i18n::U8Str(
+                        "Downloaded and launched official Moonlight installer. Complete the wizard to continue.",
+                        "已下载并启动官方 Moonlight 安装程序，请在弹出向导中完成安装。"), ""};
         }
     }
 
     OpenExternalUrl(kMoonlightReleasesWeb);
     return {InstallOutcomeKind::FallbackBrowser,
-            "已为您打开官方下载页，请下载安装 Moonlight 后等待自动检测完成。",
+            win::i18n::U8Str(
+                "Opened the official Moonlight download page. Install it and return here to continue automatically.",
+                "已为您打开官方下载页，请下载安装 Moonlight 后等待自动检测完成。"),
             kMoonlightReleasesWeb};
 }
 
@@ -312,7 +320,8 @@ DependencyInstallOutcome DependencyInstaller::InstallOrLaunchTailscale() {
         if (std::filesystem::exists(guiExe)) {
             ::ShellExecuteW(nullptr, L"open", guiExe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
-        return {InstallOutcomeKind::AlreadyInstalled, "已启动 Tailscale，请登录同一账号", ""};
+        return {InstallOutcomeKind::AlreadyInstalled,
+                win::i18n::U8Str("Tailscale launched — sign in to the same account as your Mac", "已启动 Tailscale，请登录同一账号"), ""};
     }
 
     const auto wingetRes = RunHiddenCommand(
@@ -326,12 +335,15 @@ DependencyInstallOutcome DependencyInstaller::InstallOrLaunchTailscale() {
                 ::ShellExecuteW(nullptr, L"open", guiExe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
         }
-        return {InstallOutcomeKind::WingetInstalled, "已安装 Tailscale，请登录账号后等待自动扫描", ""};
+        return {InstallOutcomeKind::WingetInstalled,
+                win::i18n::U8Str("Tailscale installed — sign in to scan your Mac automatically", "已安装 Tailscale，请登录账号后等待自动扫描"), ""};
     }
 
     OpenExternalUrl(kTailscaleDownloadWeb);
     return {InstallOutcomeKind::FallbackBrowser,
-            "已为您打开 Tailscale 官方下载页，安装并登录同一账号后将自动继续。",
+            win::i18n::U8Str(
+                "Opened the official Tailscale download page. Install and sign in to continue automatically.",
+                "已为您打开 Tailscale 官方下载页，安装并登录同一账号后将自动继续。"),
             kTailscaleDownloadWeb};
 }
 

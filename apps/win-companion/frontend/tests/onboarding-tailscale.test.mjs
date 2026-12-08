@@ -14,52 +14,104 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { OnboardingWizard } = await vite.ssrLoadModule('/src/onboarding/OnboardingWizard.tsx');
+const { KeymapPanel } = await vite.ssrLoadModule('/src/dock/KeymapPanel.tsx');
+const { keymapModeTitle } = await vite.ssrLoadModule('/src/dock/dockHelpers.ts');
 const { browserPreviewState } = await vite.ssrLoadModule('/src/bridge.ts');
+const { setLanguageOverrideForTests, detectSystemLanguage } = await vite.ssrLoadModule('/src/i18n.ts');
 
-function renderWizard(tailscaleState, patch = {}) {
-  const state = {
-    ...browserPreviewState,
-    paired: true,
-    sync_state: 'connected',
-    connection_route: 'lan',
-    ...patch,
-    setup_status: {
-      ...browserPreviewState.setup_status,
-      sunshine_reachable: true,
-      tailscale_install_status: 'ready',
-      tailscale_three_state: tailscaleState,
-      tailscale_matched_name: '验收 Mac',
-      tailscale_matched_host: '100.64.0.2',
-      ...patch.setup_status,
-    },
-  };
-  return renderToStaticMarkup(createElement(OnboardingWizard, { state }));
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+function renderWizard(tailscaleState, patch = {}, lang = 'en') {
+  setLanguageOverrideForTests(lang);
+  try {
+    const state = {
+      ...browserPreviewState,
+      paired: true,
+      sync_state: 'connected',
+      connection_route: 'lan',
+      ...patch,
+      setup_status: {
+        ...browserPreviewState.setup_status,
+        sunshine_reachable: true,
+        tailscale_install_status: 'ready',
+        tailscale_three_state: tailscaleState,
+        tailscale_matched_name: lang === 'zh' ? '验收 Mac' : 'Studio Mac',
+        tailscale_matched_host: '100.64.0.2',
+        ...patch.setup_status,
+      },
+    };
+    return renderToStaticMarkup(createElement(OnboardingWizard, { state }));
+  } finally {
+    setLanguageOverrideForTests(null);
+  }
 }
 
-test('already-paired Mac with SunDeck offline shows the Tailscale result and preserves the fallback', () => {
-  const html = renderWizard('mac_offline', { sync_state: 'reconnecting' });
-  assert.match(html, /验收 Mac 已安装 Tailscale，但尚未运行 SunDeck/);
-  assert.match(html, /已保存配对/);
-  assert.match(html, /重新扫描/);
+test('already-paired Mac with SunDeck offline shows the Tailscale result and preserves the fallback (EN & ZH)', () => {
+  const enHtml = renderWizard('mac_offline', { sync_state: 'reconnecting' }, 'en');
+  assert.match(enHtml, /Studio Mac is on Tailscale, but SunDeck isn&#x27;t running or reachable yet/);
+  assert.match(enHtml, /Pairing is saved/);
+  assert.match(enHtml, /Rescan/);
+  assert.equal(CJK_RE.test(enHtml), false, 'English UI must not leak Chinese characters');
+
+  const zhHtml = renderWizard('mac_offline', { sync_state: 'reconnecting' }, 'zh');
+  assert.match(zhHtml, /验收 Mac 已安装 Tailscale，但尚未运行 SunDeck/);
+  assert.match(zhHtml, /已保存配对/);
+  assert.match(zhHtml, /重新扫描/);
 });
 
-test('a LAN-ready Mac does not hide the empty Tailscale account result', () => {
-  const html = renderWizard('no_mac');
-  assert.match(html, /当前 Tailscale 账号下无 Mac/);
-  assert.match(html, /一切准备就绪/);
-  assert.match(html, /重新扫描/);
+test('a LAN-ready Mac does not hide the empty Tailscale account result (EN & ZH)', () => {
+  const enHtml = renderWizard('no_mac', {}, 'en');
+  assert.match(enHtml, /No Mac found on this Tailscale account/);
+  assert.match(enHtml, /All Set!/);
+  assert.match(enHtml, /Rescan/);
+  assert.equal(CJK_RE.test(enHtml), false, 'English UI must not leak Chinese characters');
+
+  const zhHtml = renderWizard('no_mac', {}, 'zh');
+  assert.match(zhHtml, /当前 Tailscale 账号下无 Mac/);
+  assert.match(zhHtml, /一切准备就绪/);
+  assert.match(zhHtml, /重新扫描/);
 });
 
-test('an online Tailscale Mac remains selectable for first-time pairing', () => {
-  const html = renderWizard('found_online', { paired: false });
-  assert.match(html, /验收 Mac 上的 SunDeck 可通过 Tailscale 连接/);
-  assert.match(html, /完成配对/);
+test('an online Tailscale Mac remains selectable for first-time pairing (EN & ZH)', () => {
+  const enHtml = renderWizard('found_online', { paired: false }, 'en');
+  assert.match(enHtml, /SunDeck on Studio Mac is reachable over Tailscale/);
+  assert.match(enHtml, /Pair/);
+  assert.equal(CJK_RE.test(enHtml), false, 'English UI must not leak Chinese characters');
+
+  const zhHtml = renderWizard('found_online', { paired: false }, 'zh');
+  assert.match(zhHtml, /验收 Mac 上的 SunDeck 可通过 Tailscale 连接/);
+  assert.match(zhHtml, /完成配对/);
 });
 
-test('address pairing stays available with a discovered Mac and with no discovery result', () => {
-  const discovered = { server_name: '验收 Mac', host: '192.168.3.72', port: 48100, fp_prefix: '' };
-  for (const hosts of [[], [discovered]]) {
-    const html = renderWizard('no_mac', { paired: false, setup_status: { discovered_lan_macs: hosts } });
+test('address pairing stays available with a discovered Mac and with no discovery result (EN & ZH)', () => {
+  const discoveredEn = { server_name: 'Studio Mac', host: '192.168.3.72', port: 48100, fp_prefix: '' };
+  for (const hosts of [[], [discoveredEn]]) {
+    const html = renderWizard('no_mac', { paired: false, setup_status: { discovered_lan_macs: hosts } }, 'en');
+    assert.match(html, /Other pairing options.*Enter address manually.*Paste one-click pairing link/);
+    assert.equal(CJK_RE.test(html), false, 'English UI must not leak Chinese characters');
+  }
+
+  const discoveredZh = { server_name: '验收 Mac', host: '192.168.3.72', port: 48100, fp_prefix: '' };
+  for (const hosts of [[], [discoveredZh]]) {
+    const html = renderWizard('no_mac', { paired: false, setup_status: { discovered_lan_macs: hosts } }, 'zh');
     assert.match(html, /其他配对方式.*手动输入地址.*粘贴一键配对口令/);
   }
+});
+
+test('language detection defaults to English and KeymapPanel uses Windows Shortcuts without UU branding', () => {
+  assert.equal(detectSystemLanguage(['en-US']), 'en');
+  assert.equal(detectSystemLanguage(['ja-JP']), 'en');
+  assert.equal(detectSystemLanguage([]), 'en');
+  assert.equal(detectSystemLanguage(['zh-CN']), 'zh');
+  assert.equal(detectSystemLanguage(['zh-TW']), 'zh');
+
+  assert.equal(keymapModeTitle('uu_office', 'en'), 'Windows Shortcuts (Ctrl ↔ ⌘)');
+  assert.equal(keymapModeTitle('uu_office', 'zh'), 'Windows 办公快捷键 (Ctrl ↔ ⌘)');
+
+  setLanguageOverrideForTests('en');
+  const enKeymapHtml = renderToStaticMarkup(createElement(KeymapPanel, { state: browserPreviewState }));
+  setLanguageOverrideForTests(null);
+  assert.match(enKeymapHtml, /Windows Shortcuts \(Ctrl ↔ ⌘\)/);
+  assert.equal(CJK_RE.test(enKeymapHtml), false, 'English KeymapPanel must not leak Chinese');
+  assert.equal(/\bUU\b/i.test(enKeymapHtml), false, 'UI must not contain UU branding');
 });

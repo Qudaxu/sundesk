@@ -1,5 +1,7 @@
 #include "ui/ExplorerSelection.hpp"
 
+#include "ui/WinI18n.hpp"
+
 #include <filesystem>
 
 #include "hook/MoonlightDetector.hpp"
@@ -112,12 +114,22 @@ std::vector<std::wstring> ChooseFilesWithDialogImpl(
 }  // namespace
 
 std::vector<std::wstring> ChooseFilesWithDialog(HWND owner) {
-    return ChooseFilesWithDialogImpl(owner, L"发送文件到 Mac", L"发送", true, nullptr);
+    return ChooseFilesWithDialogImpl(
+        owner,
+        i18n::W(L"Send Files to Mac", L"发送文件到 Mac"),
+        i18n::W(L"Send", L"发送"),
+        true,
+        nullptr);
 }
 
 std::wstring ChooseMoonlightExecutableWithDialog(HWND owner) {
-    const COMDLG_FILTERSPEC filter{L"Moonlight 客户端", L"Moonlight.exe"};
-    auto files = ChooseFilesWithDialogImpl(owner, L"选择 Moonlight.exe", nullptr, false, &filter);
+    const COMDLG_FILTERSPEC filter{i18n::W(L"Moonlight Client", L"Moonlight 客户端"), L"Moonlight.exe"};
+    auto files = ChooseFilesWithDialogImpl(
+        owner,
+        i18n::W(L"Select Moonlight.exe", L"选择 Moonlight.exe"),
+        nullptr,
+        false,
+        &filter);
     if (files.empty() || !IsMoonlightExecutablePath(files.front())) return {};
     return files.front();
 }

@@ -5,6 +5,7 @@ import {
   openSettingsWindow, reconnectRemoteStream, sendRemoteControlUpdate, setQualityPreset,
 } from '../bridge';
 import { friendlyTransferError, scaleModeLabel } from './dockHelpers';
+import { useLanguage } from '../i18n';
 
 interface DisplayPanelProps {
   state: SundeckState;
@@ -14,6 +15,7 @@ interface DisplayPanelProps {
 const DEFAULT_SCALE_MODES: DisplayScaleMode[] = ['auto', 'hidpi_2x', 'hidpi_1_5x', 'native_1x'];
 
 export function DisplayPanel({ state, section }: DisplayPanelProps) {
+  const { lang, t } = useLanguage();
   const [localProHint, setLocalProHint] = useState(false);
   const remote = state.remote_state;
   const vd = remote?.virtual_display;
@@ -32,10 +34,13 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
       feedback.code === 'LICENSE_PRO_REQUIRED');
 
   const summaryText = vd?.active
-    ? `虚拟屏 ${vd.logical_width ?? '—'}×${vd.logical_height ?? '—'} · ${scaleModeLabel(currentMode)} · ${vd.refresh_rate ?? 60}Hz`
+    ? t(
+        `Virtual Display ${vd.logical_width ?? '—'}×${vd.logical_height ?? '—'} · ${scaleModeLabel(currentMode, lang)} · ${vd.refresh_rate ?? 60}Hz`,
+        `虚拟屏 ${vd.logical_width ?? '—'}×${vd.logical_height ?? '—'} · ${scaleModeLabel(currentMode, lang)} · ${vd.refresh_rate ?? 60}Hz`,
+      )
     : vd?.is_standby
-      ? 'Mac 虚拟屏待机中，连接画面后即可调节'
-      : '当前使用 Mac 物理屏';
+      ? t('Mac virtual display in standby — active when streaming', 'Mac 虚拟屏待机中，连接画面后即可调节')
+      : t('Using physical Mac display', '当前使用 Mac 物理屏');
 
   const handleSelectMode = (mode: DisplayScaleMode) => {
     const locked = !dynamicAllowed && mode !== 'native_1x';
@@ -61,8 +66,8 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
 
       <div className="pt-3">
         <div className="mb-2 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-          <span>Mac HiDPI 清晰度缩放（实时生效）</span>
-          <span>当前：{scaleModeLabel(currentMode)}</span>
+          <span>{t('Mac HiDPI Scaling (Live)', 'Mac HiDPI 清晰度缩放（实时生效）')}</span>
+          <span>{t('Current:', '当前：')}{scaleModeLabel(currentMode, lang)}</span>
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">
@@ -82,7 +87,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
                   opacity: locked && !active ? 0.78 : 1,
                 }}
               >
-                <span>{scaleModeLabel(mode)}</span>
+                <span>{scaleModeLabel(mode, lang)}</span>
                 {locked && <Lock size={11} strokeWidth={1.75} style={{ opacity: 0.85 }} />}
               </button>
             );
@@ -92,20 +97,20 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
 
       {section === 'quality' && <div>
         <div className="mb-2 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-          <span>画质场景预设</span>
-          <span>{state.quality_preset === 'office' ? '办公清晰' : '影音流畅'}</span>
+          <span>{t('Stream Quality Preset', '画质场景预设')}</span>
+          <span>{state.quality_preset === 'office' ? t('Crisp Text', '办公清晰') : t('Smooth Media', '影音流畅')}</span>
         </div>
         <div className="mt-2 flex gap-1.5">
           <button type="button" className="sd-dock-menu-item" aria-pressed={state.refresh_policy === 'auto_high'}
-            onClick={() => setQualityPreset(state.quality_preset, 'auto_high')}>自动高刷</button>
+            onClick={() => setQualityPreset(state.quality_preset, 'auto_high')}>{t('Auto High Hz', '自动高刷')}</button>
           <button type="button" className="sd-dock-menu-item" aria-pressed={state.refresh_policy === 'lock_60'}
-            onClick={() => setQualityPreset(state.quality_preset, 'lock_60')}>锁定 60 Hz</button>
+            onClick={() => setQualityPreset(state.quality_preset, 'lock_60')}>{t('Lock 60 Hz', '锁定 60 Hz')}</button>
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">
           {([
-            { id: 'office', label: '办公清晰', desc: '文字锐利' },
-            { id: 'smooth', label: '影音流畅', desc: '更省流量' },
+            { id: 'office', label: t('Crisp Text', '办公清晰'), desc: t('4:4:4 sharp text', '文字锐利') },
+            { id: 'smooth', label: t('Smooth Media', '影音流畅'), desc: t('Lower bandwidth', '更省流量') },
           ] as const).map((item) => {
             const active = state.quality_preset === item.id;
             return (
@@ -128,7 +133,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
 
         {state.quality_preset === 'office' && state.setup_status.yuv444_degraded_to_420 && (
           <p className="mt-2 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-            当前显卡自动采用流畅高清模式以保证低延迟。
+            {t('Your GPU automatically uses low-latency HD mode for smooth decoding.', '当前显卡自动采用流畅高清模式以保证低延迟。')}
           </p>
         )}
 
@@ -137,7 +142,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
             className="mt-2.5 flex items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
             style={{ background: 'var(--sd-bg-subtle)', color: 'var(--sd-text-primary)' }}
           >
-            <span className="truncate">已保存，重新连接画面后生效</span>
+            <span className="truncate">{t('Saved — reconnect stream to apply', '已保存，重新连接画面后生效')}</span>
             <button
               type="button"
               disabled={state.setup_status.stream_launching}
@@ -145,7 +150,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
               className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 font-medium text-white disabled:opacity-50"
               style={{ background: 'var(--sd-accent)' }}
             >
-              <RefreshCw size={10} />立即重连
+              <RefreshCw size={10} />{t('Reconnect', '立即重连')}
             </button>
           </div>
         )}
@@ -158,8 +163,8 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
         >
           <span className="truncate">
             {displayFeedback
-              ? friendlyTransferError(feedback?.code, feedback?.message)
-              : '试用已到期，请激活 SunDeck 永久授权'}
+              ? friendlyTransferError(feedback?.code, feedback?.message, lang)
+              : t('Trial ended — activate your SunDeck lifetime license.', '试用已到期，请激活 SunDeck 永久授权')}
           </span>
           {(localProHint || feedback?.code === 'LICENSE_PRO_REQUIRED') && (
             <button
@@ -167,7 +172,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
               onClick={openSettingsWindow}
               className="shrink-0 font-medium underline underline-offset-2"
             >
-              去激活
+              {t('Activate', '去激活')}
             </button>
           )}
         </div>

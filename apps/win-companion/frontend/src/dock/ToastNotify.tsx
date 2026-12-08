@@ -2,6 +2,7 @@ import { ArrowDown, AlertCircle, CheckCircle2, FolderOpen, X } from 'lucide-reac
 import type { DownloadItem } from '../bridge';
 import { cancelDownload, openInboxFolder, openReceivedFile } from '../bridge';
 import { formatBytes, friendlyTransferError } from './dockHelpers';
+import { useLanguage } from '../i18n';
 
 interface ToastNotifyProps {
   item: DownloadItem;
@@ -18,6 +19,7 @@ export function ToastNotify({
   onOpenFilesPanel,
   onDismiss,
 }: ToastNotifyProps) {
+  const { lang, t } = useLanguage();
   const isDownloading = item.state === 'downloading';
   const isComplete = item.state === 'complete';
   const isError = item.state === 'error';
@@ -58,7 +60,11 @@ export function ToastNotify({
       <div className="min-w-0 flex-1">
         <div className="flex items-center justify-between gap-2 text-[12px] font-medium leading-[16px]">
           <span className="truncate">
-            {isComplete ? `已收到「${displayName}」` : isError ? displayName : `正在接收「${displayName}」`}
+            {isComplete
+              ? t(`Received "${displayName}"`, `已收到「${displayName}」`)
+              : isError
+                ? displayName
+                : t(`Receiving "${displayName}"`, `正在接收「${displayName}」`)}
           </span>
           {isDownloading && (
             <span className="tabular-nums shrink-0 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
@@ -80,8 +86,8 @@ export function ToastNotify({
         ) : (
           <p className="mt-0.5 truncate text-[11px] leading-[15px]" style={{ color: 'var(--sd-text-secondary)' }}>
             {isError
-              ? friendlyTransferError(item.code, item.error)
-              : `${formatBytes(item.total_bytes)} · 已存至 SunDeckInbox`}
+              ? friendlyTransferError(item.code, item.error, lang)
+              : t(`${formatBytes(item.total_bytes)} · Saved to SunDeckInbox`, `${formatBytes(item.total_bytes)} · 已存至 SunDeckInbox`)}
           </p>
         )}
       </div>
@@ -98,13 +104,13 @@ export function ToastNotify({
             }}
           >
             <FolderOpen size={12} strokeWidth={1.75} />
-            打开文件夹
+            {t('Open Folder', '打开文件夹')}
           </button>
         )}
         {isDownloading ? (
           <button
             type="button"
-            title="取消接收"
+            title={t('Cancel Download', '取消接收')}
             onClick={() => cancelDownload(item.id)}
             className="flex size-6 items-center justify-center rounded-[6px] transition-colors hover:opacity-80"
             style={{ color: 'var(--sd-text-secondary)' }}
@@ -114,7 +120,7 @@ export function ToastNotify({
         ) : (
           <button
             type="button"
-            title="关闭通知"
+            title={t('Dismiss', '关闭通知')}
             onClick={onDismiss}
             className="flex size-6 items-center justify-center rounded-[6px] transition-colors hover:opacity-80"
             style={{ color: 'var(--sd-text-tertiary)' }}
