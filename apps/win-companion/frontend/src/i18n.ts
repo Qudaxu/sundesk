@@ -5,6 +5,16 @@ export type ResolvedLanguage = 'en' | 'zh';
 
 export const LANGUAGE_STORAGE_KEY = 'sundeck_language_preference';
 
+export function formatMacDisplayName(name: string, lang: ResolvedLanguage): string {
+  if (lang !== 'en') return name;
+
+  // macOS can generate computer names from an owner's name and the Mac model.
+  return name.replace(
+    /^(\S.*?)\s*的\s*((?:Mac (?:mini|Studio|Pro)|MacBook(?: Air| Pro)?|iMac(?: Pro)?)(?: \(\d+\))?)$/i,
+    "$1's $2",
+  );
+}
+
 let testLanguageOverride: ResolvedLanguage | null = null;
 const listeners = new Set<() => void>();
 

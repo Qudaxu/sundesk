@@ -7,7 +7,7 @@ import {
   setClipboardPaused,
   switchToWindows,
 } from '../bridge';
-import { useLanguage } from '../i18n';
+import { formatMacDisplayName, useLanguage } from '../i18n';
 import { LanReturnBanner } from '../LanReturnBanner';
 
 interface SessionPanelProps {
@@ -44,7 +44,7 @@ function SessionSwitch({
 }
 
 export function SessionPanel({ state, showSessionActions = true }: SessionPanelProps) {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const connected = state.sync_state === 'connected';
   const remote = state.remote_state;
   const preventSleep = remote?.prevent_sleep_enabled ?? false;
@@ -60,7 +60,7 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
   return (
     <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
       <div className="pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
-        <div className="font-medium">{state.server_name || t('Mac Host', 'Mac 主机')}</div>
+        <div className="font-medium">{formatMacDisplayName(state.server_name, lang) || t('Mac Host', 'Mac 主机')}</div>
         <div className="tabular-nums mt-0.5 flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
           <span
             className="size-1.5 rounded-full"

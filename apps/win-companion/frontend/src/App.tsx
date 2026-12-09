@@ -52,7 +52,7 @@ import { containsDraggedFiles, hasDroppedDirectory } from './dock/dockHelpers';
 import { OnboardingWizard } from './onboarding/OnboardingWizard';
 import { PairedDevices } from './PairedDevices';
 import { LanReturnBanner } from './LanReturnBanner';
-import { useLanguage, type LanguagePreference } from './i18n';
+import { formatMacDisplayName, useLanguage, type LanguagePreference } from './i18n';
 
 type ThemePreference = 'system' | 'light' | 'dark';
 type ActiveView = 'home' | 'settings' | 'license';
@@ -141,7 +141,7 @@ function Switch({
 }
 
 export default function App() {
-  const { preference: langPreference, setPreference: setLangPreference, t } = useLanguage();
+  const { lang, preference: langPreference, setPreference: setLangPreference, t } = useLanguage();
   const inWebView = useMemo(isInsideWebView, []);
   const [state, setState] = useState<SundeckState>(inWebView ? emptyState : browserPreviewState);
   const [view, setView] = useState<ActiveView>('home');
@@ -273,10 +273,11 @@ export default function App() {
     );
   }
 
+  const macDisplayName = formatMacDisplayName(state.server_name, lang);
   const statusText = !state.paired
     ? t('Not Paired', '等待配对')
     : connected
-      ? t(`${state.server_name || 'Mac'} Online`, `${state.server_name || 'Mac'} 在线`)
+      ? t(`${macDisplayName || 'Mac'} Online`, `${macDisplayName || 'Mac'} 在线`)
       : state.sync_state === 'reconnecting'
         ? t('Reconnecting', '重连中')
         : t('Offline', '离线');
@@ -902,7 +903,7 @@ export default function App() {
           {state.paired ? (
             <>
               <h1 className="text-[18px] font-semibold tracking-tight">
-                {state.server_name || t('My Mac', '我的 Mac')}
+                {macDisplayName || t('My Mac', '我的 Mac')}
               </h1>
               <p
                 className="tabular-nums mt-1 text-[12.5px]"

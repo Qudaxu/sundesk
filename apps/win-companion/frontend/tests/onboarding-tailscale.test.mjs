@@ -13,6 +13,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
+const { default: App } = await vite.ssrLoadModule('/src/App.tsx');
 const { OnboardingWizard } = await vite.ssrLoadModule('/src/onboarding/OnboardingWizard.tsx');
 const { KeymapPanel } = await vite.ssrLoadModule('/src/dock/KeymapPanel.tsx');
 const { SessionPanel } = await vite.ssrLoadModule('/src/dock/SessionPanel.tsx');
@@ -117,6 +118,35 @@ test('language detection defaults to English and KeymapPanel uses Windows Shortc
   assert.match(enKeymapHtml, /Windows Shortcuts \(Ctrl ↔ ⌘\)/);
   assert.equal(CJK_RE.test(enKeymapHtml), false, 'English KeymapPanel must not leak Chinese');
   assert.equal(/\bUU\b/i.test(enKeymapHtml), false, 'UI must not contain UU branding');
+});
+
+test('the dashboard and dock localize Chinese possessives in Mac model names', () => {
+  const originalName = browserPreviewState.server_name;
+  const originalWindow = globalThis.window;
+  try {
+    globalThis.window = {};
+    browserPreviewState.server_name = 'Alex的Mac mini';
+    setLanguageOverrideForTests('en');
+    const dashboard = renderToStaticMarkup(createElement(App));
+    assert.match(dashboard, /<h1[^>]*>Alex&#x27;s Mac mini<\/h1>/);
+    assert.doesNotMatch(dashboard, /Alex的Mac mini/);
+    assert.match(
+      renderToStaticMarkup(createElement(SessionPanel, { state: browserPreviewState })),
+      /Alex&#x27;s Mac mini/,
+    );
+
+    browserPreviewState.server_name = 'Alex的工作站';
+    assert.match(renderToStaticMarkup(createElement(App)), /<h1[^>]*>Alex的工作站<\/h1>/);
+
+    browserPreviewState.server_name = 'Alex的Mac mini';
+    setLanguageOverrideForTests('zh');
+    assert.match(renderToStaticMarkup(createElement(App)), /<h1[^>]*>Alex的Mac mini<\/h1>/);
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    browserPreviewState.server_name = originalName;
+    setLanguageOverrideForTests(null);
+  }
 });
 
 test('LAN-return banner and dock SessionPanel render bilingual Direct HD switch prompt cleanly', () => {
