@@ -104,6 +104,7 @@ test('language detection defaults to English and KeymapPanel uses Windows Shortc
   assert.equal(detectSystemLanguage(['en-US']), 'en');
   assert.equal(detectSystemLanguage(['ja-JP']), 'en');
   assert.equal(detectSystemLanguage([]), 'en');
+  assert.equal(detectSystemLanguage([], 'zh-TW'), 'zh');
   assert.equal(detectSystemLanguage(['zh-CN']), 'zh');
   assert.equal(detectSystemLanguage(['zh-TW']), 'zh');
 

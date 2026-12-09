@@ -13,7 +13,7 @@ export function detectSystemLanguage(
   fallbackLang?: string,
 ): ResolvedLanguage {
   const candidates: string[] = [];
-  if (languages && languages.length > 0) {
+  if (languages !== undefined) {
     candidates.push(...languages);
   } else if (typeof navigator !== 'undefined') {
     if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {

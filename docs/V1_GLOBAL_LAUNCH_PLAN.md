@@ -234,12 +234,11 @@ flowchart LR
   - [x] 将本总纲落盘归档至 `docs/V1_GLOBAL_LAUNCH_PLAN.md`
   - [x] 完成 **Step 1**：修复 Windows `0xc0000409` 崩溃隐患 + 落地 7 天离线试用模型与双端单测（`0a51c12` / `bb762de`：Mac `106/106 + 3/3` · Win 前端 `4/4` · Schema `11/11` · Win 实测完成）
   - [x] 完成 **Step 2**：前 3 分钟防流失 UX（Onboarding Step 4 双路径分流 + 内置 4 位 PIN 审批、设置页统一 Moonlight/伴侣设备列表与一键移除、菜单栏实时物理/逻辑 HiDPI 规格行与第 5–7 天温和倒计时）+ 全端地道 EN/ZH 双语本地化（英文第一优先级、消除 UI “UU” 品牌词；Mac `112/112 + 3/3` · Win 前端 `5/5` · Schema `11/11` · 实机验收通过）
-  - [x] 启动 **Step 3**：Moonlight 6.2 双向漫游（`/serverinfo` `<uniqueid>` 匹配 `hosts\<idx>\uuid` 注册表精准更新/v2 安全备份回滚 + 主控台/悬浮坞双语返家直连提示）+ 轻量 IPv6/弱网防崩（Tailscale `CurAddr`/`Relay` 三级路由、`packetsize=1024/0`、Mac `ping_timeout=30000` 与官方新版 Sunshine 诊断提示；Mac `114/114 + 3/3` · Win 前端 `6/6` · Schema `11/11` 已绿，Windows MSVC CMake/CTest 待在 Windows 宿主验证）
+  - [x] **Step 3 自动化验收**（2026-12-09）。Windows MSVC 19.51 x64 Release（`/W4 /utf-8 /permissive-`）构建成功，Catch2 CTest `76/76`，覆盖路由分级、`packetsize`、UUID 匹配和隔离 HKCU 下的备份回滚。Windows 前端类型检查、生产构建与测试 `6/6` 通过，Ed25519 公钥同步通过，11 份冻结 Schema 零改动。Mac `114/114 + 3/3` 沿用此前验收结果。
+  - [ ] **Step 3 Windows + Mac + Moonlight 6.2 真机验收**。Windows 已安装 Moonlight 6.2.0，LAN 上 Sunshine `/serverinfo` 返回 200，`<uniqueid>` 与现有 `hosts\<idx>\uuid` 大小写无关匹配。Windows Tailscale 检查时处于 `Stopped`，本轮无法切换热点。完成以下跨网闭环后再勾选。
+    - [ ] 在 LAN、手机热点（确认 Tailscale 经 DERP）、回到 LAN 三阶段，由 SunDeck 启动或重连 Moonlight。核对 `packetsize` 依次为 `0 → 1024 → 0`，用 Moonlight 日志确认最后实际使用 LAN IP。
+    - [ ] 对匹配的索引按名称读取 `uuid`、`localaddress`、`manualaddress`、`remoteaddress`、`ipv6address`，核对地址更新和回滚。在 `%LOCALAPPDATA%\SunDeck\moonlight_reg_backup.json` 核对 v2 备份保留漫游前地址且无 `srvcert`。实机注册表仅按名称查询上述字段，禁止递归导出、读取 `srvcert` 或覆写 `apps`。
+    - [ ] 在仍有远程会话时切回 LAN，分别确认主控台与悬浮坞能显示 `Back on local network · Switch to Direct HD` / `已回到局域网 · 切换局域网直连高清`，并分别验证点击后通过 LAN 重连。
 - **运营侧（可与 Step 1 并行）**：
   - [ ] 申请 **Apple Developer Program（$99/年）**（审核通常 1–3 天）
   - [ ] 注册 **Lemon Squeezy**（或 **Creem**）个人账号及 **Cloudflare / Resend** 免费账号
-  - [ ] 在 Windows 终端采集 Moonlight 注册表 `hosts` 键名结构（供 Step 3 精准更新缓存）：
-    ```powershell
-    reg query "HKCU\Software\Moonlight Game Streaming Project\Moonlight\hosts" /s
-    ```
-    *(提交时移除证书字段，仅保留 `localaddress` / `manualaddress` / `ipv6address` / `uniqueid` 键名与类型)*
