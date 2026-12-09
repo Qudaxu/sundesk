@@ -234,7 +234,7 @@ flowchart LR
   - [x] 将本总纲落盘归档至 `docs/V1_GLOBAL_LAUNCH_PLAN.md`
   - [x] 完成 **Step 1**：修复 Windows `0xc0000409` 崩溃隐患 + 落地 7 天离线试用模型与双端单测（`0a51c12` / `bb762de`：Mac `106/106 + 3/3` · Win 前端 `4/4` · Schema `11/11` · Win 实测完成）
   - [x] 完成 **Step 2**：前 3 分钟防流失 UX（Onboarding Step 4 双路径分流 + 内置 4 位 PIN 审批、设置页统一 Moonlight/伴侣设备列表与一键移除、菜单栏实时物理/逻辑 HiDPI 规格行与第 5–7 天温和倒计时）+ 全端地道 EN/ZH 双语本地化（英文第一优先级、消除 UI “UU” 品牌词；Mac `112/112 + 3/3` · Win 前端 `5/5` · Schema `11/11` · 实机验收通过）
-  - [ ] 启动 **Step 3**：Moonlight 6.2 双向漫游（`/serverinfo` `<uniqueid>` 注册表精准更新 + 返家直连提示）+ 轻量 IPv6/弱网防崩（Tailscale `CurAddr`/`Relay` 分级、`packetsize=1024`、`ping_timeout`）
+  - [x] 启动 **Step 3**：Moonlight 6.2 双向漫游（`/serverinfo` `<uniqueid>` 匹配 `hosts\<idx>\uuid` 注册表精准更新/v2 安全备份回滚 + 主控台/悬浮坞双语返家直连提示）+ 轻量 IPv6/弱网防崩（Tailscale `CurAddr`/`Relay` 三级路由、`packetsize=1024/0`、Mac `ping_timeout=30000` 与官方新版 Sunshine 诊断提示；Mac `114/114 + 3/3` · Win 前端 `6/6` · Schema `11/11` 已绿，Windows MSVC CMake/CTest 待在 Windows 宿主验证）
 - **运营侧（可与 Step 1 并行）**：
   - [ ] 申请 **Apple Developer Program（$99/年）**（审核通常 1–3 天）
   - [ ] 注册 **Lemon Squeezy**（或 **Creem**）个人账号及 **Cloudflare / Resend** 免费账号

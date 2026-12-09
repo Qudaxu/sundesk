@@ -51,6 +51,7 @@ import {
 import { containsDraggedFiles, hasDroppedDirectory } from './dock/dockHelpers';
 import { OnboardingWizard } from './onboarding/OnboardingWizard';
 import { PairedDevices } from './PairedDevices';
+import { LanReturnBanner } from './LanReturnBanner';
 import { useLanguage, type LanguagePreference } from './i18n';
 
 type ThemePreference = 'system' | 'light' | 'dark';
@@ -291,6 +292,14 @@ export default function App() {
       ? t(`Auto ${state.monitor_refresh_hz >= 120 ? '120Hz' : `${state.monitor_refresh_hz}Hz`}`, `自动 ${state.monitor_refresh_hz >= 120 ? '120Hz' : `${state.monitor_refresh_hz}Hz`}`)
       : t('Lock 60Hz', '锁定 60Hz')
   }`;
+
+  const routeLabel = state.connection_route === 'lan' || state.route_tier === 'lan'
+    ? t('Direct LAN', '局域网直连')
+    : state.route_tier === 'derp_relay'
+      ? t('Relay (Weak-Net)', '中继弱网加速')
+      : state.route_tier === 'direct_p2p'
+        ? t('Direct P2P', '跨网直连 P2P')
+        : t('Remote Tunnel', '远程加速');
 
   const licenseShortLabel = isPro
     ? state.license.perpetual
@@ -900,7 +909,7 @@ export default function App() {
                 style={{ color: 'var(--sd-text-secondary)' }}
               >
                 {connected
-                  ? `${state.connection_route === 'lan' ? t('Direct LAN', '局域网直连') : t('Remote Tunnel', '远程加速')}${
+                  ? `${routeLabel}${
                       state.rtt_ms !== null ? t(` · ${state.rtt_ms} ms`, ` · 延迟 ${state.rtt_ms} ms`) : ''
                     }`
                   : t('Waiting for Mac to come online', '等待 Mac 上线')}
@@ -934,6 +943,12 @@ export default function App() {
                   </button>
                 )}
               </div>
+
+              {state.setup_status.lan_return_available && (
+                <div className="mt-3">
+                  <LanReturnBanner launching={state.setup_status.stream_launching} />
+                </div>
+              )}
 
               <div className="mt-2.5 flex items-center gap-2">
                 <button

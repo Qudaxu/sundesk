@@ -12,6 +12,7 @@ import { KeymapPanel } from './KeymapPanel';
 import { SessionPanel } from './SessionPanel';
 import { ToastNotify } from './ToastNotify';
 import { hasDroppedDirectory } from './dockHelpers';
+import { LanReturnBanner } from '../LanReturnBanner';
 import { useLanguage } from '../i18n';
 
 const itemDefs = [
@@ -34,6 +35,7 @@ export default function FloatingDockApp() {
   const [unread, setUnread] = useState(false);
   const [folderNotice, setFolderNotice] = useState(false);
   const [proDropNotice, setProDropNotice] = useState(false);
+  const [lanBannerDismissed, setLanBannerDismissed] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
   const hideTimer = useRef<number | undefined>(undefined);
@@ -102,7 +104,20 @@ export default function FloatingDockApp() {
     return () => window.clearTimeout(timer);
   }, [open, revealed, state.downloads, toast, visibleSession]);
 
+  useEffect(() => {
+    if (!state.setup_status.lan_return_available) {
+      setLanBannerDismissed(false);
+    }
+  }, [state.setup_status.lan_return_available]);
+
   const showToast = visibleSession && !open && !revealed && toast !== null;
+  const showLanBanner =
+    visibleSession &&
+    !open &&
+    !revealed &&
+    !showToast &&
+    Boolean(state.setup_status.lan_return_available) &&
+    !lanBannerDismissed;
   // Different submenus share a single window footprint so resizing their
   // visible content cannot move the primary menu on shorter monitors.
   const submenuWidth = Math.max(120, Math.min(328, (state.dock_monitor_width ?? window.screen.width) - 232));
@@ -119,7 +134,7 @@ export default function FloatingDockApp() {
         return { right: outer.right - rect.right, top: rect.top - outer.top,
           width: rect.width, height: rect.height };
       });
-      dockResize(open ? (panel ? 'panel' : 'expanded') : showToast ? 'toast' : 'collapsed',
+      dockResize(open ? (panel ? 'panel' : 'expanded') : (showToast || showLanBanner) ? 'toast' : 'collapsed',
         outer.width, outer.height, areas);
     };
     measure();
@@ -127,7 +142,7 @@ export default function FloatingDockApp() {
     observer.observe(element);
     hitElements.forEach((child) => observer.observe(child));
     return () => observer.disconnect();
-  }, [open, panel, revealed, showToast, visibleSession, submenuWidth, submenuHeight]);
+  }, [open, panel, revealed, showToast, showLanBanner, visibleSession, submenuWidth, submenuHeight]);
 
   const openPanel = (next: Panel) => {
     window.clearTimeout(hoverTimer.current);
@@ -225,6 +240,15 @@ export default function FloatingDockApp() {
             onMouseLeave={() => setToastHovered(false)}
             onOpenFilesPanel={() => { setToast(null); setRevealed(true); setOpen(true); openPanel('files'); }}
             onDismiss={() => setToast(null)} />
+        </div>
+      )}
+      {showLanBanner && (
+        <div data-dock-hit className="mr-1.5">
+          <LanReturnBanner
+            compact
+            launching={state.setup_status.stream_launching}
+            onDismiss={() => setLanBannerDismissed(true)}
+          />
         </div>
       )}
       <CollapsedStrip

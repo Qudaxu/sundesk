@@ -121,6 +121,12 @@ struct AppContext {
     bool vsyncOverride = false;
     bool framePacingOverride = false;
     std::string connectionRoute = "unknown";
+    std::string routeTier = "unknown";
+    std::string tailscaleRelay;
+    std::string activeStreamRoute;
+    bool lanReturnAvailable = false;
+    std::uint32_t moonlightPacketSize = 0;
+    std::optional<sundeck::setup::TailscaleSnapshot> lastTailscaleSnapshot;
     nlohmann::json networkProfile = nullptr;
     sundeck::setup::MonitorMetrics monitorMetrics{};
     sundeck::setup::GpuDecodeCapability gpuCapability{};
@@ -293,6 +299,8 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"vsync_override", vsyncOverride},
             {"frame_pacing_override", framePacingOverride},
             {"connection_route", connectionRoute},
+            {"route_tier", routeTier},
+            {"tailscale_relay", tailscaleRelay},
             {"network_profile", networkProfile},
             {"monitor_refresh_hz", monitorMetrics.refresh_hz},
             {"gpu_capability", {{"hevc_hw_decode", gpuCapability.hevc_hw_decode},
@@ -317,6 +325,9 @@ nlohmann::json AppContext::BuildStateJson() const {
                 {"tailscale_install_message", tailscaleInstallMessage},
                 {"stream_launching", streamLaunching},
                 {"stream_status_message", streamStatusMessage},
+                {"lan_return_available", lanReturnAvailable},
+                {"active_stream_route", activeStreamRoute},
+                {"packetsize", moonlightPacketSize},
                 {"discovered_lan_macs", [&] {
                     nlohmann::json arr = nlohmann::json::array();
                     for (const auto& mac : discoveredLanMacs) {
@@ -595,17 +606,36 @@ sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx) 
     };
 }
 
+void RefreshLanReturnState(AppContext& ctx) {
+    ctx.lanReturnAvailable =
+        ctx.paired &&
+        (ctx.moonlightRunning || ctx.moonlightStreaming) &&
+        ctx.activeStreamRoute == "remote" &&
+        ctx.connectionRoute == "lan";
+}
+
+sundeck::setup::RouteTier CurrentRouteTier(const AppContext& ctx) {
+    if (ctx.connectionRoute == "lan" ||
+        (ctx.connectionRoute == "unknown" &&
+         (ctx.host.empty() || sundeck::setup::IsLanIPv4Address(ctx.host)))) {
+        return sundeck::setup::RouteTier::Lan;
+    }
+    if (ctx.routeTier == "derp_relay") {
+        return sundeck::setup::RouteTier::DerpRelay;
+    }
+    return sundeck::setup::RouteTier::DirectP2P;
+}
+
 bool ApplyMoonlightPresetSync(AppContext& ctx, bool markPendingReconnect) {
     try {
         auto cfg = sundeck::setup::MoonlightConfigurator::Default();
-        const bool isLan = (ctx.connectionRoute == "lan") ||
-                           (ctx.connectionRoute == "unknown" &&
-                            (ctx.host.empty() || sundeck::setup::IsLanIPv4Address(ctx.host)));
+        const auto tier = CurrentRouteTier(ctx);
         const auto res = cfg.ApplyPreset(ctx.monitorMetrics, CurrentPresetOptions(ctx),
-                                         ctx.gpuCapability, isLan);
+                                         ctx.gpuCapability, tier);
         ctx.moonlightBackupExists = cfg.HasBackup();
         ctx.moonlightPresetApplied = true;
         ctx.moonlightPresetDegraded420 = res.settings.yuv444_degraded_to_420;
+        ctx.moonlightPacketSize = static_cast<std::uint32_t>(res.settings.packet_size);
         ctx.moonlightOptimized = true;
         if (markPendingReconnect && ctx.moonlightRunning) {
             ctx.reconnectPending = true;
@@ -731,6 +761,15 @@ void ScanMacsAndTailscale(AppContext& ctx) {
                 }
                 ctx.tailscaleMatchedHost = eval.matched_host.value_or("");
                 ctx.tailscaleMatchedName = eval.matched_name.value_or("");
+                ctx.lastTailscaleSnapshot = snap;
+                if (ctx.connectionRoute == "remote") {
+                    const auto tier = sundeck::setup::ClassifyEndpointTier(ctx.host, ctx.lastTailscaleSnapshot);
+                    ctx.routeTier = sundeck::setup::RouteTierToString(tier);
+                    ctx.tailscaleRelay.clear();
+                    if (const auto peer = sundeck::setup::FindTailscalePeerByIp(snap, ctx.host)) {
+                        ctx.tailscaleRelay = peer->relay;
+                    }
+                }
                 if (snap.logged_in) {
                     ctx.tailscaleInstallStatus = "ready";
                 }
@@ -812,25 +851,65 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
         using sundeck::setup::MoonlightConfigurator;
         std::optional<sundeck::setup::ApplyPresetResult> applyRes;
         std::optional<sundeck::setup::EndpointCandidate> endpoint;
+        std::optional<sundeck::setup::TailscaleSnapshot> tailscaleSnap;
+        std::optional<sundeck::setup::HostRoamingUpdateResult> roamingRes;
+        std::string matchedUniqueId;
         std::string launchErr;
         bool launched = false;
 
         try {
             if (const auto credentials = ctx.sync->CurrentCredentialsCopy()) {
-                endpoint = sundeck::setup::SelectStreamEndpoint(*credentials, [](const auto& candidate) {
-                    const int timeout = candidate.route == "lan" ? kLanSunshineProbeMs : kRemoteSunshineProbeMs;
-                    return MoonlightConfigurator::ProbeSunshine(candidate.host, timeout);
-                });
+                for (const auto& candidate : sundeck::setup::OrderEndpointCandidates(*credentials)) {
+                    if (candidate.tier != sundeck::setup::RouteTier::Lan) continue;
+                    const auto probe = MoonlightConfigurator::ProbeSunshineServerInfo(
+                        candidate.host, kLanSunshineProbeMs);
+                    if (probe.reachable) {
+                        endpoint = candidate;
+                        matchedUniqueId = probe.unique_id;
+                        break;
+                    }
+                }
+                if (!endpoint) {
+                    tailscaleSnap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
+                    endpoint = sundeck::setup::SelectStreamEndpoint(
+                        *credentials, tailscaleSnap,
+                        [&matchedUniqueId](const auto& candidate) {
+                            const int timeout = candidate.route == "lan"
+                                ? kLanSunshineProbeMs
+                                : kRemoteSunshineProbeMs;
+                            const auto probe = MoonlightConfigurator::ProbeSunshineServerInfo(
+                                candidate.host, timeout);
+                            if (probe.reachable) {
+                                matchedUniqueId = probe.unique_id;
+                                return true;
+                            }
+                            return false;
+                        });
+                }
             }
             if (endpoint) {
-                const bool isLan = endpoint->route == "lan";
+                const bool isLan = (endpoint->tier == sundeck::setup::RouteTier::Lan);
                 auto cfg = MoonlightConfigurator::Default();
-                applyRes = cfg.ApplyPreset(monitor, opts, gpu, isLan);
+                applyRes = cfg.ApplyPreset(monitor, opts, gpu, endpoint->tier);
+                if (!matchedUniqueId.empty()) {
+                    roamingRes = cfg.UpdateHostAddressByUuid(matchedUniqueId, endpoint->host, isLan);
+                    sundeck::log::Log()->info(
+                        "Moonlight host roaming check route={} tier={} packetsize={} matched={} updated={}",
+                        endpoint->route,
+                        sundeck::setup::RouteTierToString(endpoint->tier),
+                        applyRes->settings.packet_size,
+                        roamingRes->matched,
+                        roamingRes->updated);
+                }
                 const auto pairRes = MoonlightConfigurator::PairMoonlightWithSunshine(
                     exePath, endpoint->host, isLan,
                     [&ctx](const std::string& pin, std::string& errOut) {
                         return ctx.sync->SubmitSunshinePin(pin, errOut);
                     });
+                if (pairRes.ok && !pairRes.already_paired && !matchedUniqueId.empty() &&
+                    (!roamingRes || !roamingRes->matched)) {
+                    roamingRes = cfg.UpdateHostAddressByUuid(matchedUniqueId, endpoint->host, isLan);
+                }
                 if (!pairRes.ok) {
                     launchErr = pairRes.message;
                 } else if (isReconnect) {
@@ -852,18 +931,32 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
             launchErr = sundeck::win::i18n::U8Str("Unexpected error while launching remote stream.", "连接远程桌面时发生未知异常。");
         }
 
-        PostMainTask(ctx, [&ctx, launched, launchErr, applyRes] {
+        PostMainTask(ctx, [&ctx, launched, launchErr, applyRes, endpoint, tailscaleSnap] {
             ctx.streamLaunching = false;
+            if (tailscaleSnap) {
+                ctx.lastTailscaleSnapshot = *tailscaleSnap;
+            }
+            if (endpoint) {
+                ctx.routeTier = sundeck::setup::RouteTierToString(endpoint->tier);
+                ctx.tailscaleRelay = endpoint->tailscale_relay;
+            }
             if (applyRes) {
                 ctx.moonlightBackupExists = MoonlightConfigurator::Default().HasBackup();
                 ctx.moonlightPresetApplied = true;
                 ctx.moonlightPresetDegraded420 = applyRes->settings.yuv444_degraded_to_420;
+                ctx.moonlightPacketSize = static_cast<std::uint32_t>(applyRes->settings.packet_size);
                 ctx.moonlightOptimized = true;
             }
             if (launched) {
                 ctx.reconnectPending = false;
+                if (endpoint) {
+                    ctx.activeStreamRoute = endpoint->route;
+                    ctx.connectionRoute = endpoint->route;
+                }
+                RefreshLanReturnState(ctx);
                 ctx.streamStatusMessage = sundeck::win::i18n::U8Str("Moonlight stream launched", "已启动 Moonlight 远程桌面");
             } else {
+                RefreshLanReturnState(ctx);
                 ctx.streamStatusMessage = launchErr;
                 ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
                 ctx.lastError = launchErr;
@@ -1139,6 +1232,16 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
                 ctx.networkProfile = JsonValueOrNull(event, "network_profile");
             }
             ctx.connectionRoute = sundeck::setup::IsLanIPv4Address(ctx.host) ? "lan" : "remote";
+            ctx.routeTier = sundeck::setup::RouteTierToString(
+                sundeck::setup::ClassifyEndpointTier(ctx.host, ctx.lastTailscaleSnapshot));
+            ctx.tailscaleRelay.clear();
+            if (ctx.lastTailscaleSnapshot && ctx.connectionRoute == "remote") {
+                if (const auto peer = sundeck::setup::FindTailscalePeerByIp(*ctx.lastTailscaleSnapshot, ctx.host)) {
+                    ctx.tailscaleRelay = peer->relay;
+                }
+            }
+            ctx.activeStreamRoute.clear();
+            ctx.lanReturnAvailable = false;
             ctx.lastError.clear();
             ctx.lastErrorCode.clear();
         } else {
@@ -1148,6 +1251,10 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.clientId.clear();
             ctx.networkProfile = nullptr;
             ctx.connectionRoute = "unknown";
+            ctx.routeTier = "unknown";
+            ctx.tailscaleRelay.clear();
+            ctx.activeStreamRoute.clear();
+            ctx.lanReturnAvailable = false;
             ctx.remoteState = nullptr;
             ctx.rttMs.reset();
         }
@@ -1158,6 +1265,20 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         if (nextHost != ctx.host) ctx.onboardingSunshineReachable.reset();
         ctx.host = nextHost;
         ctx.connectionRoute = JsonString(event, "route", ctx.connectionRoute);
+        if (ctx.connectionRoute == "lan") {
+            ctx.routeTier = "lan";
+            ctx.tailscaleRelay.clear();
+        } else {
+            ctx.routeTier = sundeck::setup::RouteTierToString(
+                sundeck::setup::ClassifyEndpointTier(ctx.host, ctx.lastTailscaleSnapshot));
+            ctx.tailscaleRelay.clear();
+            if (ctx.lastTailscaleSnapshot) {
+                if (const auto peer = sundeck::setup::FindTailscalePeerByIp(*ctx.lastTailscaleSnapshot, ctx.host)) {
+                    ctx.tailscaleRelay = peer->relay;
+                }
+            }
+        }
+        RefreshLanReturnState(ctx);
     } else if (type == "sync_state") {
         ctx.syncState = JsonString(event, "state", "disconnected");
         if (ctx.syncState != "connected") ctx.rttMs.reset();
@@ -1399,6 +1520,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         ctx->dock->SetMonitorAndTopOffset(moonlightInfo->monitor, ctx->dockTopOffset);
                     }
 
+                    const bool prevLanReturn = ctx->lanReturnAvailable;
                     const bool changed = monitorChanged || (running != ctx->moonlightRunning) ||
                                          (streaming != ctx->moonlightStreaming) ||
                                          (minimized != ctx->moonlightMinimized) ||
@@ -1407,8 +1529,15 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     ctx->moonlightMinimized = minimized;
                     ctx->moonlightFocused = focused;
                     ctx->moonlightStreaming = streaming;
+                    if (!running && !streaming) {
+                        ctx->activeStreamRoute.clear();
+                    } else if (ctx->activeStreamRoute.empty() &&
+                               (ctx->connectionRoute == "lan" || ctx->connectionRoute == "remote")) {
+                        ctx->activeStreamRoute = ctx->connectionRoute;
+                    }
+                    RefreshLanReturnState(*ctx);
                     SyncDockVisibility(*ctx);
-                    if (changed) {
+                    if (changed || prevLanReturn != ctx->lanReturnAvailable) {
                         RefreshUi(*ctx);
                     }
                 } else if (wParam == kDiscoveryTimer) {

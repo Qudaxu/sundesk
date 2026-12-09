@@ -94,3 +94,10 @@ TEST_CASE("Basic auth and JSON password fields are redacted") {
     REQUIRE(out.find("Basic [REDACTED]") != std::string::npos);
     REQUIRE(out.find(R"("password":"[REDACTED]")") != std::string::npos);
 }
+
+TEST_CASE("PEM certificate blocks such as Moonlight srvcert are redacted") {
+    const std::string cert = "srvcert=@ByteArray(-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEF\n-----END CERTIFICATE-----)";
+    const auto out = red::Redact(cert);
+    REQUIRE(out.find("MIIBIjAN") == std::string::npos);
+    REQUIRE(out.find("-----BEGIN CERTIFICATE-----[REDACTED]-----END CERTIFICATE-----") != std::string::npos);
+}

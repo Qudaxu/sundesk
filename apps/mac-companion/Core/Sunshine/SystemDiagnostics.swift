@@ -180,6 +180,8 @@ public struct SunshineInstallDiagnostics: Equatable, Sendable {
     public let appsJSONExists: Bool
     public let launchAgentPlistExists: Bool
     public let legacyAppSupportConfigPath: String?
+    public let detectedVersion: String?
+    public let updateHint: SunshineUpdateHint?
 
     public var isRunning: Bool { !runningPIDs.isEmpty }
 
@@ -194,7 +196,9 @@ public struct SunshineInstallDiagnostics: Equatable, Sendable {
         appsJSONPath: String,
         appsJSONExists: Bool,
         launchAgentPlistExists: Bool,
-        legacyAppSupportConfigPath: String? = nil
+        legacyAppSupportConfigPath: String? = nil,
+        detectedVersion: String? = nil,
+        updateHint: SunshineUpdateHint? = nil
     ) {
         self.installed = installed
         self.binaryPath = binaryPath
@@ -207,6 +211,8 @@ public struct SunshineInstallDiagnostics: Equatable, Sendable {
         self.appsJSONExists = appsJSONExists
         self.launchAgentPlistExists = launchAgentPlistExists
         self.legacyAppSupportConfigPath = legacyAppSupportConfigPath
+        self.detectedVersion = detectedVersion
+        self.updateHint = updateHint
     }
 }
 
@@ -485,10 +491,19 @@ public enum SystemDiagnostics {
 
         let primaryExists = fileManager.fileExists(atPath: configURL.path)
         let legacyExists = !primaryExists && fileManager.fileExists(atPath: legacyConfig.path)
+        let installed = foundBinary != nil || appBundleExists || !pids.isEmpty
+        let resolvedBinaryPath = foundBinary ?? (appBundleExists ? "/Applications/Sunshine.app" : nil)
+        let detectedVersion = installed
+            ? SunshineVersionAdvisor.detectInstalledVersion(binaryPath: resolvedBinaryPath, fileManager: fileManager)
+            : nil
+        let updateHint = SunshineVersionAdvisor.evaluateUpdateHint(
+            installed: installed,
+            detectedVersion: detectedVersion
+        )
 
         return SunshineInstallDiagnostics(
-            installed: foundBinary != nil || appBundleExists || !pids.isEmpty,
-            binaryPath: foundBinary ?? (appBundleExists ? "/Applications/Sunshine.app" : nil),
+            installed: installed,
+            binaryPath: resolvedBinaryPath,
             runningPIDs: pids,
             configPath: configURL.path,
             configExists: primaryExists,
@@ -497,7 +512,9 @@ public enum SystemDiagnostics {
             appsJSONPath: resolvedAppsURL.path,
             appsJSONExists: fileManager.fileExists(atPath: resolvedAppsURL.path),
             launchAgentPlistExists: fileManager.fileExists(atPath: launchAgentPlist.path),
-            legacyAppSupportConfigPath: legacyExists ? legacyConfig.path : nil
+            legacyAppSupportConfigPath: legacyExists ? legacyConfig.path : nil,
+            detectedVersion: detectedVersion,
+            updateHint: updateHint
         )
     }
 

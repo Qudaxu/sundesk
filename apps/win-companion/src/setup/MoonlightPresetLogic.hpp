@@ -4,10 +4,16 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
+#include "setup/EndpointSelector.hpp"
+
 namespace sundeck::setup {
+
+inline constexpr std::uint16_t kDefaultSunshineHttpPort = 47989;
+inline constexpr int kTunnelPacketSizeBytes = 1024;
 
 enum class QualityPreset {
     Office,
@@ -52,6 +58,7 @@ struct MoonlightTargetSettings {
     bool yuv444 = false;
     int bitrate_kbps = 20000;
     bool yuv444_degraded_to_420 = false;
+    int packet_size = 0;
 };
 
 using RegistryValue = std::variant<std::string, std::uint32_t>;
@@ -74,13 +81,39 @@ struct RegistryChange {
     const GpuDecodeCapability& gpu,
     bool isLanConnection);
 
+[[nodiscard]] MoonlightTargetSettings ComputeMoonlightTargetSettings(
+    const MonitorMetrics& monitor,
+    const StreamPresetOptions& options,
+    const GpuDecodeCapability& gpu,
+    RouteTier routeTier);
+
 [[nodiscard]] RegistrySnapshot TargetRegistryValues(const MoonlightTargetSettings& settings);
 [[nodiscard]] std::vector<RegistryChange> ComputeRegistryDiff(
     const RegistrySnapshot& existing,
     const RegistrySnapshot& target);
 
+struct RegistryBackupDocument {
+    RegistrySnapshot entries;
+    std::map<std::string, RegistrySnapshot> host_entries;
+};
+
 [[nodiscard]] std::string SerializeRegistryBackupJson(const RegistrySnapshot& snapshot);
 [[nodiscard]] RegistrySnapshot DeserializeRegistryBackupJson(std::string_view jsonText);
+[[nodiscard]] std::string SerializeRegistryBackupDocument(const RegistryBackupDocument& doc);
+[[nodiscard]] RegistryBackupDocument DeserializeRegistryBackupDocument(std::string_view jsonText);
+
+[[nodiscard]] std::optional<std::string> ParseSunshineServerInfoUniqueId(std::string_view xml);
+[[nodiscard]] std::string NormalizeUuidForMatch(std::string_view uuid);
+[[nodiscard]] std::string FormatWinHttpHost(std::string_view host);
+[[nodiscard]] const std::vector<std::string>& AllowedHostRoamingKeys();
+[[nodiscard]] RegistrySnapshot FilterSafeHostBackupValues(const RegistrySnapshot& rawValues);
+[[nodiscard]] RegistrySnapshot ComputeHostRoamingPatch(
+    const std::string& host,
+    bool isLan,
+    std::uint16_t port = kDefaultSunshineHttpPort);
+[[nodiscard]] std::optional<std::string> FindMatchingHostSubkey(
+    const std::map<std::string, RegistrySnapshot>& hostSnapshots,
+    std::string_view uniqueId);
 
 [[nodiscard]] bool IsSafeCliHost(std::string_view host);
 [[nodiscard]] bool IsSafeCliAppName(std::string_view appName);

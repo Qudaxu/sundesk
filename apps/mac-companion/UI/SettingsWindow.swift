@@ -1015,6 +1015,7 @@ private struct AdvancedDiagnosticsSettingsView: View {
     let delegate: SunDeckAppDelegate
 
     @State private var showNetworkDetails = false
+    @State private var showSunshineDiagnostics = false
     @State private var showMaintenance = false
     @State private var actionFeedback: String?
 
@@ -1084,6 +1085,61 @@ private struct AdvancedDiagnosticsSettingsView: View {
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
+                            }
+                        }
+                    }
+                    .padding(.top, 10)
+                }
+                .font(.system(size: 13, weight: .medium))
+                .padding(14)
+
+                SDDivider()
+
+                DisclosureGroup(t("Sunshine Diagnostics & Version", zh: "Sunshine 运行诊断与版本"), isExpanded: $showSunshineDiagnostics) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(t("Installed Version", zh: "当前版本"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(model.diagnostics.sunshine.detectedVersion ?? (model.diagnostics.sunshine.installed
+                                ? t("Detected (version unknown)", zh: "已安装（版本未知）")
+                                : t("Not installed", zh: "未安装")))
+                                .font(.system(size: 11.5, design: .monospaced))
+                        }
+
+                        HStack {
+                            Text("ping_timeout")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(model.diagnostics.configAudit.currentPingTimeout.map { "\($0) ms" }
+                                ?? t("Not set (apply preset for \(SunshineConfigManager.recommendedPingTimeoutMs) ms)", zh: "未设置（应用预设将写入 \(SunshineConfigManager.recommendedPingTimeoutMs) ms）"))
+                                .font(.system(size: 11.5, design: .monospaced))
+                        }
+
+                        if let hint = SunshineVersionAdvisor.evaluateUpdateHint(
+                            installed: model.diagnostics.sunshine.installed,
+                            detectedVersion: model.diagnostics.sunshine.detectedVersion,
+                            language: lang
+                        ) {
+                            switch hint {
+                            case .upToDate(let version):
+                                Text(t(
+                                    "Official Sunshine v\(version) is up to date for IPv6 and weak-network streaming.",
+                                    zh: "官方 Sunshine v\(version) 已适配 IPv6 与弱网抗断流。"
+                                ))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SDTheme.success)
+                            case .updateRecommended(_, let message, let releaseURL),
+                                 .checkRecommended(let message, let releaseURL):
+                                Text(message)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                Button(t("Open Official Sunshine Releases", zh: "打开官方 Sunshine 发布页")) {
+                                    NSWorkspace.shared.open(releaseURL)
+                                }
+                                .controlSize(.small)
                             }
                         }
                     }

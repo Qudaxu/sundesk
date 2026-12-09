@@ -8,6 +8,27 @@
 namespace sundeck::setup {
 namespace {
 
+std::string TrimAscii(std::string_view raw) {
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) {
+        raw.remove_suffix(1);
+    }
+    return std::string(raw);
+}
+
+std::string NormalizeIpForMatch(std::string_view raw) {
+    auto cleaned = TrimAscii(raw);
+    if (cleaned.size() >= 2 && cleaned.front() == '[' && cleaned.back() == ']') {
+        cleaned = cleaned.substr(1, cleaned.size() - 2);
+    }
+    for (char& ch : cleaned) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return cleaned;
+}
+
 bool IsMacOSString(std::string_view os) {
     std::string lower;
     lower.reserve(os.size());
@@ -70,6 +91,15 @@ TailscaleSnapshot ParseTailscaleStatusJson(std::string_view jsonText) {
             if (peerJson.contains("Online") && peerJson.at("Online").is_boolean()) {
                 peer.online = peerJson.at("Online").get<bool>();
             }
+            if (peerJson.contains("Active") && peerJson.at("Active").is_boolean()) {
+                peer.active = peerJson.at("Active").get<bool>();
+            }
+            if (peerJson.contains("CurAddr") && peerJson.at("CurAddr").is_string()) {
+                peer.cur_addr = TrimAscii(peerJson.at("CurAddr").get<std::string>());
+            }
+            if (peerJson.contains("Relay") && peerJson.at("Relay").is_string()) {
+                peer.relay = TrimAscii(peerJson.at("Relay").get<std::string>());
+            }
             peer.tailscale_ips = ExtractStringList(peerJson, "TailscaleIPs");
             if (!peer.tailscale_ips.empty()) {
                 snap.mac_peers.push_back(std::move(peer));
@@ -107,6 +137,21 @@ TailscaleMacEvaluation EvaluateTailscaleThreeState(
     }
     eval.state = TailscaleThreeState::NoMacInTailnet;
     return eval;
+}
+
+std::optional<TailscalePeer> FindTailscalePeerByIp(
+    const TailscaleSnapshot& snapshot,
+    std::string_view ip) {
+    const auto target = NormalizeIpForMatch(ip);
+    if (target.empty()) return std::nullopt;
+    for (const auto& peer : snapshot.mac_peers) {
+        for (const auto& candidate : peer.tailscale_ips) {
+            if (NormalizeIpForMatch(candidate) == target) {
+                return peer;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace sundeck::setup

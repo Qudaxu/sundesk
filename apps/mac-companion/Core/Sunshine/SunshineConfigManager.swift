@@ -40,6 +40,110 @@ public enum SunDeckMacPreferences {
     }
 }
 
+public enum SunshineUpdateHint: Equatable, Sendable {
+    case upToDate(version: String)
+    case updateRecommended(detectedVersion: String, message: String, releaseURL: URL)
+    case checkRecommended(message: String, releaseURL: URL)
+}
+
+public enum SunshineVersionAdvisor {
+    public static let officialReleasesURL = URL(string: "https://github.com/LizardByte/Sunshine/releases/latest")!
+    public static let recommendedMinimumCalVerMajor = 2025
+
+    public static func parseVersionFromCellarPath(_ path: String) -> String? {
+        let components = path.split(separator: "/").map(String.init)
+        guard let cellarIdx = components.firstIndex(of: "Cellar"),
+              cellarIdx + 2 < components.count,
+              components[cellarIdx + 1].caseInsensitiveCompare("sunshine") == .orderedSame else {
+            return nil
+        }
+        let version = components[cellarIdx + 2].trimmingCharacters(in: .whitespacesAndNewlines)
+        return version.isEmpty ? nil : version
+    }
+
+    public static func detectInstalledVersion(
+        binaryPath: String?,
+        fileManager: FileManager = .default
+    ) -> String? {
+        var plistCandidates: [URL] = []
+        if let binaryPath, !binaryPath.isEmpty {
+            if let appRange = binaryPath.range(of: ".app") {
+                let appBundlePath = String(binaryPath[..<appRange.upperBound])
+                plistCandidates.append(
+                    URL(fileURLWithPath: appBundlePath, isDirectory: true)
+                        .appendingPathComponent("Contents/Info.plist", isDirectory: false)
+                )
+            }
+            let resolved = URL(fileURLWithPath: binaryPath).resolvingSymlinksInPath().path
+            if let cellarVersion = parseVersionFromCellarPath(resolved) {
+                return cellarVersion
+            }
+            if let cellarVersion = parseVersionFromCellarPath(binaryPath) {
+                return cellarVersion
+            }
+        }
+
+        let defaultAppPlist = URL(fileURLWithPath: "/Applications/Sunshine.app/Contents/Info.plist", isDirectory: false)
+        if !plistCandidates.contains(defaultAppPlist) {
+            plistCandidates.append(defaultAppPlist)
+        }
+
+        for plistURL in plistCandidates where fileManager.fileExists(atPath: plistURL.path) {
+            if let data = try? Data(contentsOf: plistURL),
+               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                if let shortVer = (dict["CFBundleShortVersionString"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !shortVer.isEmpty {
+                    return shortVer
+                }
+                if let bundleVer = (dict["CFBundleVersion"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !bundleVer.isEmpty {
+                    return bundleVer
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func evaluateUpdateHint(
+        installed: Bool,
+        detectedVersion: String?,
+        language: SunDeckResolvedLanguage? = nil
+    ) -> SunshineUpdateHint? {
+        guard installed else { return nil }
+        let trimmed = detectedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            let normalized = trimmed.hasPrefix("v") || trimmed.hasPrefix("V")
+                ? String(trimmed.dropFirst())
+                : trimmed
+            if let firstPart = normalized.split(separator: ".").first,
+               let major = Int(firstPart) {
+                if major >= recommendedMinimumCalVerMajor {
+                    return .upToDate(version: normalized)
+                }
+                return .updateRecommended(
+                    detectedVersion: normalized,
+                    message: SunDeckL10n.t(
+                        "Detected official Sunshine v\(normalized). Upgrading to the latest official LizardByte Sunshine release (2025+) improves IPv6 and weak-network stability.",
+                        zh: "检测到当前官方 Sunshine 为 v\(normalized)，建议升级到官方 LizardByte 最新版（2025+）以获得更好的 IPv6 与弱网抗断流表现。",
+                        language: language
+                    ),
+                    releaseURL: officialReleasesURL
+                )
+            }
+        }
+        return .checkRecommended(
+            message: SunDeckL10n.t(
+                "Using official Sunshine. Check LizardByte's official releases page if you experience IPv6 or weak-network disconnects.",
+                zh: "当前使用官方 Sunshine。如遇 IPv6 或弱网断流，建议前往官方发布页核对更新至最新正式版。",
+                language: language
+            ),
+            releaseURL: officialReleasesURL
+        )
+    }
+}
+
 public enum SunshineCredentialInitResult: Equatable, Sendable {
     case alreadyConfigured
     case initialized(username: String)
@@ -72,6 +176,7 @@ public struct SunshineConfigAudit: Equatable, Sendable {
     public let appsExcludingGlobalPrep: [String]
     public let recognizedDevices: [SunshineRecognizedDevice]
     public let parseWarning: String?
+    public let currentPingTimeout: String?
 
     public init(
         configExists: Bool,
@@ -81,7 +186,8 @@ public struct SunshineConfigAudit: Equatable, Sendable {
         presetItems: [SunshineConfigPresetItem],
         appsExcludingGlobalPrep: [String],
         recognizedDevices: [SunshineRecognizedDevice] = [],
-        parseWarning: String? = nil
+        parseWarning: String? = nil,
+        currentPingTimeout: String? = nil
     ) {
         self.configExists = configExists
         self.backupExists = backupExists
@@ -91,6 +197,7 @@ public struct SunshineConfigAudit: Equatable, Sendable {
         self.appsExcludingGlobalPrep = appsExcludingGlobalPrep
         self.recognizedDevices = recognizedDevices
         self.parseWarning = parseWarning
+        self.currentPingTimeout = currentPingTimeout
     }
 }
 
@@ -135,6 +242,18 @@ public enum SunshineConfigError: Error, LocalizedError, Sendable {
 /// Enforces atomic backup (`sunshine.conf.bak`) + same-directory temp write + `fsync` + `rename(2)`.
 public final class SunshineConfigManager: @unchecked Sendable {
     public static let defaultCLIPath = "/Applications/SunDeck.app/Contents/MacOS/sundeck-cli"
+    public static let recommendedPingTimeoutMs = 30000
+    public static let maxCustomPingTimeoutMs = 300000
+
+    public static func resolveTargetPingTimeout(existingRaw: String?) -> String {
+        if let raw = existingRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int(raw),
+           parsed >= recommendedPingTimeoutMs,
+           parsed <= maxCustomPingTimeoutMs {
+            return String(parsed)
+        }
+        return String(recommendedPingTimeoutMs)
+    }
 
     public let configURL: URL
     public let appsJSONURL: URL
@@ -191,8 +310,13 @@ public final class SunshineConfigManager: @unchecked Sendable {
     }
 
     /// Official Sunshine macOS office/smooth preset keys verified against LizardByte docs.
-    public func desiredSettings(preset: MacQualityPreset, existingPrepRaw: String?) -> [(key: String, value: String)] {
+    public func desiredSettings(
+        preset: MacQualityPreset,
+        existingPrepRaw: String?,
+        existingPingTimeoutRaw: String? = nil
+    ) -> [(key: String, value: String)] {
         let mergedPrep = mergeGlobalPrepCmd(existingRaw: existingPrepRaw)
+        let targetPingTimeout = Self.resolveTargetPingTimeout(existingRaw: existingPingTimeoutRaw)
         switch preset {
         case .office:
             return [
@@ -202,6 +326,7 @@ public final class SunshineConfigManager: @unchecked Sendable {
                 ("vt_software", "auto"),
                 ("vt_realtime", "enabled"),
                 ("hevc_mode", "3"),
+                ("ping_timeout", targetPingTimeout),
                 ("global_prep_cmd", mergedPrep.jsonString)
             ]
         case .smooth:
@@ -212,14 +337,22 @@ public final class SunshineConfigManager: @unchecked Sendable {
                 ("vt_software", "auto"),
                 ("vt_realtime", "enabled"),
                 ("hevc_mode", "3"),
+                ("ping_timeout", targetPingTimeout),
                 ("global_prep_cmd", mergedPrep.jsonString)
             ]
         }
     }
 
     /// Official Sunshine macOS office preset keys verified against LizardByte docs.
-    public func desiredOfficeSettings(existingPrepRaw: String?) -> [(key: String, value: String)] {
-        desiredSettings(preset: .office, existingPrepRaw: existingPrepRaw)
+    public func desiredOfficeSettings(
+        existingPrepRaw: String?,
+        existingPingTimeoutRaw: String? = nil
+    ) -> [(key: String, value: String)] {
+        desiredSettings(
+            preset: .office,
+            existingPrepRaw: existingPrepRaw,
+            existingPingTimeoutRaw: existingPingTimeoutRaw
+        )
     }
 
     public func auditCurrentConfig() -> SunshineConfigAudit {
@@ -230,8 +363,12 @@ public final class SunshineConfigManager: @unchecked Sendable {
         let rawContent = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
         let parsedMap = parseKeyValues(from: rawContent)
         let existingPrepRaw = parsedMap["global_prep_cmd"]
+        let existingPingTimeoutRaw = parsedMap["ping_timeout"]
         let prepInspection = inspectGlobalPrepCmd(existingRaw: existingPrepRaw)
-        let desired = desiredOfficeSettings(existingPrepRaw: existingPrepRaw)
+        let desired = desiredOfficeSettings(
+            existingPrepRaw: existingPrepRaw,
+            existingPingTimeoutRaw: existingPingTimeoutRaw
+        )
 
         let items = desired.map { pair in
             let current = parsedMap[pair.key]
@@ -258,7 +395,8 @@ public final class SunshineConfigManager: @unchecked Sendable {
             presetItems: items,
             appsExcludingGlobalPrep: excludedApps,
             recognizedDevices: recognizedDevices,
-            parseWarning: prepInspection.parseWarning
+            parseWarning: prepInspection.parseWarning,
+            currentPingTimeout: existingPingTimeoutRaw
         )
     }
 
@@ -627,7 +765,11 @@ public final class SunshineConfigManager: @unchecked Sendable {
         preset: MacQualityPreset = .office
     ) -> (content: String, changedKeys: [String]) {
         let existingMap = parseKeyValues(from: originalContent)
-        let desired = desiredSettings(preset: preset, existingPrepRaw: existingMap["global_prep_cmd"])
+        let desired = desiredSettings(
+            preset: preset,
+            existingPrepRaw: existingMap["global_prep_cmd"],
+            existingPingTimeoutRaw: existingMap["ping_timeout"]
+        )
         let desiredDict = Dictionary(uniqueKeysWithValues: desired.map { ($0.key, $0.value) })
 
         let lineEnding = originalContent.contains("\r\n") ? "\r\n" : "\n"

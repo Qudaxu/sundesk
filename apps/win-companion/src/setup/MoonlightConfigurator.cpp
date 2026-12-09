@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -179,15 +180,24 @@ MoonlightListResult RunMoonlightList(const std::filesystem::path& moonlightExe,
     return result;
 }
 
-}  // namespace
+std::wstring JoinSubkey(const std::wstring& root, std::string_view relativeSubkey) {
+    const auto rel = Utf8ToWide(relativeSubkey);
+    if (rel.empty()) return root;
+    if (root.empty()) return rel;
+    return root + L"\\" + rel;
+}
 
-Win32HkcuRegistryStore::Win32HkcuRegistryStore(std::wstring subkey)
-    : subkey_(std::move(subkey)) {}
+bool IsDigitsOnly(std::string_view text) {
+    if (text.empty()) return false;
+    return std::all_of(text.begin(), text.end(), [](unsigned char c) {
+        return std::isdigit(c) != 0;
+    });
+}
 
-RegistrySnapshot Win32HkcuRegistryStore::ReadAll() const {
+RegistrySnapshot ReadAllFromSubkey(const std::wstring& subkey) {
     RegistrySnapshot snap;
     HKEY key = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
         return snap;
     }
 
@@ -210,7 +220,7 @@ RegistrySnapshot Win32HkcuRegistryStore::ReadAll() const {
                 DWORD val = 0;
                 std::memcpy(&val, dataBuf.data(), sizeof(DWORD));
                 snap[keyName] = static_cast<std::uint32_t>(val);
-            } else if (type == REG_SZ && dataLen >= sizeof(wchar_t)) {
+            } else if (type == REG_SZ) {
                 const std::size_t wcount = dataLen / sizeof(wchar_t);
                 std::wstring_view wsv(reinterpret_cast<const wchar_t*>(dataBuf.data()), wcount);
                 while (!wsv.empty() && wsv.back() == L'\0') wsv.remove_suffix(1);
@@ -222,9 +232,9 @@ RegistrySnapshot Win32HkcuRegistryStore::ReadAll() const {
     return snap;
 }
 
-void Win32HkcuRegistryStore::WriteAll(const RegistrySnapshot& values) {
+void WriteValuesToSubkey(const std::wstring& subkey, const RegistrySnapshot& values) {
     HKEY key = nullptr;
-    const LSTATUS st = ::RegCreateKeyExW(HKEY_CURRENT_USER, subkey_.c_str(), 0, nullptr,
+    const LSTATUS st = ::RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr,
                                          REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &key, nullptr);
     if (st != ERROR_SUCCESS) {
         throw std::runtime_error("failed to open/create Moonlight registry key");
@@ -246,9 +256,9 @@ void Win32HkcuRegistryStore::WriteAll(const RegistrySnapshot& values) {
     ::RegCloseKey(key);
 }
 
-void Win32HkcuRegistryStore::DeleteKeys(const std::vector<std::string>& keys) {
+void DeleteValuesFromSubkey(const std::wstring& subkey, const std::vector<std::string>& keys) {
     HKEY key = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_.c_str(), 0, KEY_WRITE, &key) != ERROR_SUCCESS) {
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_WRITE, &key) != ERROR_SUCCESS) {
         return;
     }
     for (const auto& name : keys) {
@@ -256,6 +266,106 @@ void Win32HkcuRegistryStore::DeleteKeys(const std::vector<std::string>& keys) {
         ::RegDeleteValueW(key, wname.c_str());
     }
     ::RegCloseKey(key);
+}
+
+}  // namespace
+
+Win32HkcuRegistryStore::Win32HkcuRegistryStore(std::wstring subkey)
+    : subkey_(std::move(subkey)) {}
+
+RegistrySnapshot Win32HkcuRegistryStore::ReadAll() const {
+    return ReadAllFromSubkey(subkey_);
+}
+
+void Win32HkcuRegistryStore::WriteAll(const RegistrySnapshot& values) {
+    WriteValuesToSubkey(subkey_, values);
+}
+
+void Win32HkcuRegistryStore::DeleteKeys(const std::vector<std::string>& keys) {
+    DeleteValuesFromSubkey(subkey_, keys);
+}
+
+std::vector<std::string> Win32HkcuRegistryStore::ListSubkeys(
+    const std::string& relativeSubkey) const {
+    std::vector<std::string> names;
+    const auto fullSubkey = JoinSubkey(subkey_, relativeSubkey);
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, fullSubkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return names;
+    }
+
+    DWORD subkeyCount = 0;
+    DWORD maxSubkeyLen = 0;
+    if (::RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &subkeyCount, &maxSubkeyLen,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        std::vector<wchar_t> nameBuf(static_cast<std::size_t>(maxSubkeyLen) + 2, L'\0');
+        for (DWORD i = 0; i < subkeyCount; ++i) {
+            DWORD nameLen = static_cast<DWORD>(nameBuf.size());
+            if (::RegEnumKeyExW(key, i, nameBuf.data(), &nameLen, nullptr,
+                                nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                names.push_back(WideToUtf8(std::wstring_view(nameBuf.data(), nameLen)));
+            }
+        }
+    }
+    ::RegCloseKey(key);
+    return names;
+}
+
+RegistrySnapshot Win32HkcuRegistryStore::ReadSubkeyValues(
+    const std::string& relativeSubkey,
+    const std::vector<std::string>& valueNames) const {
+    RegistrySnapshot snap;
+    const auto fullSubkey = JoinSubkey(subkey_, relativeSubkey);
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, fullSubkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return snap;
+    }
+
+    for (const auto& name : valueNames) {
+        const auto wname = Utf8ToWide(name);
+        DWORD type = 0;
+        DWORD dataLen = 0;
+        if (::RegQueryValueExW(key, wname.c_str(), nullptr, &type, nullptr, &dataLen) != ERROR_SUCCESS) {
+            continue;
+        }
+        if (type == REG_DWORD) {
+            if (dataLen < sizeof(DWORD)) continue;
+            DWORD val = 0;
+            DWORD readLen = sizeof(val);
+            if (::RegQueryValueExW(key, wname.c_str(), nullptr, &type,
+                                   reinterpret_cast<BYTE*>(&val), &readLen) == ERROR_SUCCESS) {
+                snap[name] = static_cast<std::uint32_t>(val);
+            }
+        } else if (type == REG_SZ) {
+            if (dataLen == 0) {
+                snap[name] = std::string{};
+                continue;
+            }
+            std::vector<BYTE> buf(static_cast<std::size_t>(dataLen) + sizeof(wchar_t), 0);
+            DWORD readLen = dataLen;
+            if (::RegQueryValueExW(key, wname.c_str(), nullptr, &type,
+                                   buf.data(), &readLen) == ERROR_SUCCESS) {
+                const std::size_t wcount = readLen / sizeof(wchar_t);
+                std::wstring_view wsv(reinterpret_cast<const wchar_t*>(buf.data()), wcount);
+                while (!wsv.empty() && wsv.back() == L'\0') wsv.remove_suffix(1);
+                snap[name] = WideToUtf8(wsv);
+            }
+        }
+    }
+    ::RegCloseKey(key);
+    return snap;
+}
+
+void Win32HkcuRegistryStore::WriteSubkeyValues(
+    const std::string& relativeSubkey,
+    const RegistrySnapshot& values) {
+    WriteValuesToSubkey(JoinSubkey(subkey_, relativeSubkey), values);
+}
+
+void Win32HkcuRegistryStore::DeleteSubkeyValues(
+    const std::string& relativeSubkey,
+    const std::vector<std::string>& valueNames) {
+    DeleteValuesFromSubkey(JoinSubkey(subkey_, relativeSubkey), valueNames);
 }
 
 MoonlightConfigurator::MoonlightConfigurator(std::unique_ptr<IRegistryStore> registryStore,
@@ -289,7 +399,9 @@ bool MoonlightConfigurator::HasBackup() const {
 bool MoonlightConfigurator::EnsureBackupExists() {
     if (HasBackup()) return false;
     const auto snapshot = registryStore_->ReadAll();
-    AtomicWriteString(backupFilePath_, SerializeRegistryBackupJson(snapshot));
+    RegistryBackupDocument doc;
+    doc.entries = snapshot;
+    AtomicWriteString(backupFilePath_, SerializeRegistryBackupDocument(doc));
     return true;
 }
 
@@ -297,9 +409,20 @@ ApplyPresetResult MoonlightConfigurator::ApplyPreset(const MonitorMetrics& monit
                                                      const StreamPresetOptions& options,
                                                      const GpuDecodeCapability& gpu,
                                                      bool isLanConnection) {
+    return ApplyPreset(
+        monitor,
+        options,
+        gpu,
+        isLanConnection ? RouteTier::Lan : RouteTier::DirectP2P);
+}
+
+ApplyPresetResult MoonlightConfigurator::ApplyPreset(const MonitorMetrics& monitor,
+                                                     const StreamPresetOptions& options,
+                                                     const GpuDecodeCapability& gpu,
+                                                     RouteTier routeTier) {
     ApplyPresetResult res;
     res.backup_created = EnsureBackupExists();
-    res.settings = ComputeMoonlightTargetSettings(monitor, options, gpu, isLanConnection);
+    res.settings = ComputeMoonlightTargetSettings(monitor, options, gpu, routeTier);
     const auto existing = registryStore_->ReadAll();
     const auto target = TargetRegistryValues(res.settings);
     const auto diff = ComputeRegistryDiff(existing, target);
@@ -310,32 +433,122 @@ ApplyPresetResult MoonlightConfigurator::ApplyPreset(const MonitorMetrics& monit
     return res;
 }
 
+HostRoamingUpdateResult MoonlightConfigurator::UpdateHostAddressByUuid(
+    const std::string& uniqueId,
+    const std::string& host,
+    bool isLan,
+    std::uint16_t port) {
+    HostRoamingUpdateResult result;
+    if (NormalizeUuidForMatch(uniqueId).empty()) {
+        return result;
+    }
+
+    auto childNames = registryStore_->ListSubkeys("hosts");
+    std::vector<std::string> numericNames;
+    for (const auto& name : childNames) {
+        if (IsDigitsOnly(name)) {
+            numericNames.push_back(name);
+        }
+    }
+    std::sort(numericNames.begin(), numericNames.end(), [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return a.size() < b.size();
+        return a < b;
+    });
+
+    std::vector<std::string> queryNames;
+    queryNames.push_back("uuid");
+    for (const auto& allowedKey : AllowedHostRoamingKeys()) {
+        queryNames.push_back(allowedKey);
+    }
+
+    std::map<std::string, RegistrySnapshot> hostSnapshots;
+    for (const auto& idx : numericNames) {
+        const std::string relSubkey = "hosts\\" + idx;
+        hostSnapshots.emplace(relSubkey, registryStore_->ReadSubkeyValues(relSubkey, queryNames));
+    }
+
+    const auto matchedSubkey = FindMatchingHostSubkey(hostSnapshots, uniqueId);
+    if (!matchedSubkey) {
+        return result;
+    }
+
+    result.matched = true;
+    result.matched_subkey = *matchedSubkey;
+
+    const auto& existingHost = hostSnapshots.at(*matchedSubkey);
+    const auto patch = ComputeHostRoamingPatch(host, isLan, port);
+    const auto diff = ComputeRegistryDiff(existingHost, patch);
+    result.changed_count = diff.size();
+    if (diff.empty()) {
+        return result;
+    }
+
+    (void)EnsureBackupExists();
+    RegistryBackupDocument doc;
+    if (std::ifstream in(backupFilePath_, std::ios::binary); in) {
+        const std::string jsonText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!jsonText.empty()) {
+            doc = DeserializeRegistryBackupDocument(jsonText);
+        }
+    } else {
+        doc.entries = registryStore_->ReadAll();
+    }
+
+    if (!doc.host_entries.contains(*matchedSubkey)) {
+        doc.host_entries[*matchedSubkey] = FilterSafeHostBackupValues(existingHost);
+        AtomicWriteString(backupFilePath_, SerializeRegistryBackupDocument(doc));
+        result.backup_updated = true;
+    }
+
+    registryStore_->WriteSubkeyValues(*matchedSubkey, patch);
+    result.updated = true;
+    return result;
+}
+
 bool MoonlightConfigurator::RestoreBackup() {
     if (!HasBackup()) return false;
     std::ifstream in(backupFilePath_, std::ios::binary);
     if (!in) return false;
     const std::string jsonText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const auto backup = DeserializeRegistryBackupJson(jsonText);
+    const auto doc = DeserializeRegistryBackupDocument(jsonText);
 
     const auto current = registryStore_->ReadAll();
     const auto probeTarget = TargetRegistryValues(MoonlightTargetSettings{});
     std::vector<std::string> keysToDelete;
     for (const auto& entry : current) {
-        if (!backup.contains(entry.first) && probeTarget.contains(entry.first)) {
+        if (!doc.entries.contains(entry.first) && probeTarget.contains(entry.first)) {
             keysToDelete.push_back(entry.first);
         }
     }
     if (!keysToDelete.empty()) {
         registryStore_->DeleteKeys(keysToDelete);
     }
-    if (!backup.empty()) {
-        registryStore_->WriteAll(backup);
+    if (!doc.entries.empty()) {
+        registryStore_->WriteAll(doc.entries);
+    }
+
+    for (const auto& [subkey, originalHostValues] : doc.host_entries) {
+        const auto safeBackup = FilterSafeHostBackupValues(originalHostValues);
+        const auto currentHost = registryStore_->ReadSubkeyValues(subkey, AllowedHostRoamingKeys());
+        std::vector<std::string> hostKeysToDelete;
+        for (const auto& allowedKey : AllowedHostRoamingKeys()) {
+            if (currentHost.contains(allowedKey) && !safeBackup.contains(allowedKey)) {
+                hostKeysToDelete.push_back(allowedKey);
+            }
+        }
+        if (!hostKeysToDelete.empty()) {
+            registryStore_->DeleteSubkeyValues(subkey, hostKeysToDelete);
+        }
+        if (!safeBackup.empty()) {
+            registryStore_->WriteSubkeyValues(subkey, safeBackup);
+        }
     }
     return true;
 }
 
-bool MoonlightConfigurator::ProbeSunshine(const std::string& host, int timeoutMs) {
-    if (!IsSafeCliHost(host)) return false;
+SunshineProbeResult MoonlightConfigurator::ProbeSunshineServerInfo(const std::string& host, int timeoutMs) {
+    SunshineProbeResult result;
+    if (!IsSafeCliHost(host)) return result;
 
     // A VPN or proxy can accept TCP while the actual Sunshine host is unreachable.
     using HttpHandle = std::unique_ptr<void, decltype(&::WinHttpCloseHandle)>;
@@ -344,13 +557,13 @@ bool MoonlightConfigurator::ProbeSunshine(const std::string& host, int timeoutMs
                        ::WinHttpCloseHandle);
     if (!session ||
         !::WinHttpSetTimeouts(session.get(), timeoutMs, timeoutMs, timeoutMs, timeoutMs)) {
-        return false;
+        return result;
     }
 
-    const auto server = Utf8ToWide(host);
-    HttpHandle connection(::WinHttpConnect(session.get(), server.c_str(), 47989, 0),
+    const auto server = Utf8ToWide(FormatWinHttpHost(host));
+    HttpHandle connection(::WinHttpConnect(session.get(), server.c_str(), kDefaultSunshineHttpPort, 0),
                           ::WinHttpCloseHandle);
-    if (!connection) return false;
+    if (!connection) return result;
 
     HttpHandle request(::WinHttpOpenRequest(connection.get(), L"GET", L"/serverinfo",
                                            nullptr, WINHTTP_NO_REFERER,
@@ -363,32 +576,40 @@ bool MoonlightConfigurator::ProbeSunshine(const std::string& host, int timeoutMs
         !::WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !::WinHttpReceiveResponse(request.get(), nullptr)) {
-        return false;
+        return result;
     }
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
     if (!::WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
                                WINHTTP_NO_HEADER_INDEX) || status != 200) {
-        return false;
+        return result;
     }
 
     std::string response;
     std::array<char, 1024> buffer{};
-    while (response.size() < 8192) {
+    while (response.size() < 16384) {
         DWORD read = 0;
         if (!::WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
                                &read) || read == 0) {
             break;
         }
         response.append(buffer.data(), read);
-        if (response.find("<root status_code=\"200\"") != std::string::npos &&
-            response.find("</uniqueid>") != std::string::npos &&
-            response.find("</appversion>") != std::string::npos) {
-            return true;
+        if (const auto uniqueId = ParseSunshineServerInfoUniqueId(response)) {
+            result.reachable = true;
+            result.unique_id = *uniqueId;
+            return result;
         }
     }
-    return false;
+    if (const auto uniqueId = ParseSunshineServerInfoUniqueId(response)) {
+        result.reachable = true;
+        result.unique_id = *uniqueId;
+    }
+    return result;
+}
+
+bool MoonlightConfigurator::ProbeSunshine(const std::string& host, int timeoutMs) {
+    return ProbeSunshineServerInfo(host, timeoutMs).reachable;
 }
 
 bool MoonlightConfigurator::LaunchMoonlightStream(

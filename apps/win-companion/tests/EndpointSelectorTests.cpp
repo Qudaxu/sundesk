@@ -74,3 +74,60 @@ TEST_CASE("Stream selection requires a Sunshine response and prefers a restored 
     tailscaleResponds = false;
     CHECK_FALSE(SelectStreamEndpoint(creds, probe));
 }
+
+TEST_CASE("EndpointSelector applies 3-tier LAN -> IPv6/P2P -> DERP Relay ordering") {
+    SyncCredentials creds;
+    creds.host = "100.100.1.9";
+    NetworkProfile profile;
+    profile.lan_hosts = {"192.168.3.72"};
+    profile.tailscale_host = "100.100.1.9";
+    profile.public_ipv6_hosts = {"[2409:8a00::1]"};
+    creds.network_profile = profile;
+
+    SECTION("DERP-relayed Tailscale drops behind public IPv6 P2P") {
+        TailscaleSnapshot snap;
+        snap.installed = true;
+        snap.logged_in = true;
+        TailscalePeer derpPeer;
+        derpPeer.host_name = "mac-mini";
+        derpPeer.os = "macOS";
+        derpPeer.tailscale_ips = {"100.100.1.9"};
+        derpPeer.cur_addr = "";
+        derpPeer.relay = "tok";
+        snap.mac_peers.push_back(derpPeer);
+
+        const auto ordered = OrderEndpointCandidates(creds, snap);
+        REQUIRE(ordered.size() == 3);
+        CHECK(ordered[0].host == "192.168.3.72");
+        CHECK(ordered[0].tier == RouteTier::Lan);
+        CHECK(ordered[1].host == "2409:8a00::1");
+        CHECK(ordered[1].tier == RouteTier::DirectP2P);
+        CHECK(ordered[2].host == "100.100.1.9");
+        CHECK(ordered[2].tier == RouteTier::DerpRelay);
+        CHECK(ordered[2].tailscale_relay == "tok");
+        CHECK(RouteTierToString(ordered[2].tier) == "derp_relay");
+    }
+
+    SECTION("Direct P2P Tailscale stays in Tier 2 before public IPv6") {
+        TailscaleSnapshot snap;
+        snap.installed = true;
+        snap.logged_in = true;
+        TailscalePeer p2pPeer;
+        p2pPeer.host_name = "mac-mini";
+        p2pPeer.os = "macOS";
+        p2pPeer.tailscale_ips = {"100.100.1.9"};
+        p2pPeer.cur_addr = "198.51.100.20:41641";
+        p2pPeer.relay = "tok";
+        snap.mac_peers.push_back(p2pPeer);
+
+        const auto ordered = OrderEndpointCandidates(creds, snap);
+        REQUIRE(ordered.size() == 3);
+        CHECK(ordered[1].host == "100.100.1.9");
+        CHECK(ordered[1].tier == RouteTier::DirectP2P);
+        CHECK(ordered[2].host == "2409:8a00::1");
+        CHECK(ordered[2].tier == RouteTier::DirectP2P);
+        CHECK(IsIPv6Address("[2409:8a00::1]"));
+        CHECK_FALSE(IsIPv6Address("192.168.3.72"));
+        CHECK(ClassifyEndpointTier("100.100.1.9", snap) == RouteTier::DirectP2P);
+    }
+}

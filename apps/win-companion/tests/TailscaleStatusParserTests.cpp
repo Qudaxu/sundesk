@@ -64,3 +64,50 @@ TEST_CASE("TailscaleStatusParser evaluates all three D6 states accurately") {
         CHECK_FALSE(badSnap.logged_in);
     }
 }
+
+TEST_CASE("TailscaleStatusParser distinguishes Direct P2P CurAddr vs DERP Relay and finds peers") {
+    const std::string json = R"({
+      "BackendState": "Running",
+      "Self": {"TailscaleIPs": ["100.100.1.10"]},
+      "Peer": {
+        "nodekey:p2p": {
+          "HostName": "mac-p2p",
+          "OS": "macOS",
+          "Online": true,
+          "Active": true,
+          "CurAddr": "203.0.113.10:41641",
+          "Relay": "hkg",
+          "TailscaleIPs": ["100.100.1.2", "fd7a:115c:a1e0::2"]
+        },
+        "nodekey:relay": {
+          "HostName": "mac-derp",
+          "OS": "darwin",
+          "Online": true,
+          "Active": false,
+          "CurAddr": "",
+          "Relay": "sin",
+          "TailscaleIPs": ["100.100.1.9"]
+        }
+      }
+    })";
+
+    const auto snap = ParseTailscaleStatusJson(json);
+    REQUIRE(snap.mac_peers.size() == 2);
+
+    const auto p2p = FindTailscalePeerByIp(snap, "100.100.1.2");
+    REQUIRE(p2p.has_value());
+    CHECK(p2p->IsDirectP2P());
+    CHECK_FALSE(p2p->IsDerpRelay());
+    CHECK(p2p->cur_addr == "203.0.113.10:41641");
+    CHECK(p2p->active);
+
+    const auto p2pV6 = FindTailscalePeerByIp(snap, "[FD7A:115C:A1E0::2]");
+    REQUIRE(p2pV6.has_value());
+    CHECK(p2pV6->host_name == "mac-p2p");
+
+    const auto relay = FindTailscalePeerByIp(snap, "100.100.1.9");
+    REQUIRE(relay.has_value());
+    CHECK_FALSE(relay->IsDirectP2P());
+    CHECK(relay->IsDerpRelay());
+    CHECK(relay->relay == "sin");
+}

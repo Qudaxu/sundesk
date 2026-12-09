@@ -39,15 +39,39 @@ bool ParseIPv4Octets(std::string_view ip, std::array<std::uint8_t, 4>& octets) {
 void AddUnique(std::vector<EndpointCandidate>& out,
                std::set<std::string>& seen,
                const std::string& host,
-               std::string_view route) {
+               std::string_view route,
+               RouteTier tier,
+               std::string tailscaleRelay = {}) {
     const auto clean = StripBrackets(host);
     if (clean.empty()) return;
     if (seen.insert(clean).second) {
-        out.push_back(EndpointCandidate{clean, std::string(route)});
+        out.push_back(EndpointCandidate{
+            clean,
+            std::string(route),
+            tier,
+            std::move(tailscaleRelay)
+        });
     }
 }
 
 }  // namespace
+
+std::string RouteTierToString(RouteTier tier) {
+    switch (tier) {
+        case RouteTier::Lan:
+            return "lan";
+        case RouteTier::DirectP2P:
+            return "direct_p2p";
+        case RouteTier::DerpRelay:
+            return "derp_relay";
+    }
+    return "direct_p2p";
+}
+
+bool IsIPv6Address(std::string_view host) {
+    const auto clean = StripBrackets(host);
+    return !clean.empty() && clean.find(':') != std::string_view::npos;
+}
 
 bool IsTailscaleAddress(std::string_view host) {
     const auto clean = StripBrackets(host);
@@ -74,40 +98,92 @@ bool IsLanIPv4Address(std::string_view host) {
     return false;
 }
 
+RouteTier ClassifyEndpointTier(
+    std::string_view host,
+    const std::optional<TailscaleSnapshot>& tailscaleSnapshot) {
+    if (IsLanIPv4Address(host)) {
+        return RouteTier::Lan;
+    }
+    if (IsTailscaleAddress(host) && tailscaleSnapshot.has_value()) {
+        if (const auto peer = FindTailscalePeerByIp(*tailscaleSnapshot, host);
+            peer.has_value() && peer->IsDerpRelay()) {
+            return RouteTier::DerpRelay;
+        }
+    }
+    return RouteTier::DirectP2P;
+}
+
 std::vector<EndpointCandidate> OrderEndpointCandidates(
     const sundeck::sync::SyncCredentials& credentials) {
+    return OrderEndpointCandidates(credentials, std::nullopt);
+}
+
+std::vector<EndpointCandidate> OrderEndpointCandidates(
+    const sundeck::sync::SyncCredentials& credentials,
+    const std::optional<TailscaleSnapshot>& tailscaleSnapshot) {
     std::vector<EndpointCandidate> out;
     std::set<std::string> seen;
 
     if (credentials.network_profile) {
         for (const auto& lan : credentials.network_profile->lan_hosts) {
-            AddUnique(out, seen, lan, "lan");
+            AddUnique(out, seen, lan, "lan", RouteTier::Lan);
         }
     }
 
     if (IsLanIPv4Address(credentials.host)) {
-        AddUnique(out, seen, credentials.host, "lan");
+        AddUnique(out, seen, credentials.host, "lan", RouteTier::Lan);
     }
 
     if (credentials.network_profile) {
-        if (credentials.network_profile->tailscale_host &&
-            !credentials.network_profile->tailscale_host->empty()) {
-            AddUnique(out, seen, *credentials.network_profile->tailscale_host, "remote");
+        const auto& tsHostOpt = credentials.network_profile->tailscale_host;
+        const bool hasTsHost = tsHostOpt.has_value() && !tsHostOpt->empty();
+        std::optional<TailscalePeer> tsPeer;
+        if (hasTsHost && tailscaleSnapshot.has_value()) {
+            tsPeer = FindTailscalePeerByIp(*tailscaleSnapshot, *tsHostOpt);
         }
-        for (const auto& v6 : credentials.network_profile->public_ipv6_hosts) {
-            AddUnique(out, seen, v6, "remote");
+        const bool tsIsDerp = tsPeer.has_value() && tsPeer->IsDerpRelay();
+        const std::string tsRelay = tsPeer.has_value() ? tsPeer->relay : std::string{};
+
+        if (tsIsDerp) {
+            for (const auto& v6 : credentials.network_profile->public_ipv6_hosts) {
+                AddUnique(out, seen, v6, "remote", RouteTier::DirectP2P);
+            }
+            if (hasTsHost) {
+                AddUnique(out, seen, *tsHostOpt, "remote", RouteTier::DerpRelay, tsRelay);
+            }
+        } else {
+            if (hasTsHost) {
+                AddUnique(out, seen, *tsHostOpt, "remote", RouteTier::DirectP2P, tsRelay);
+            }
+            for (const auto& v6 : credentials.network_profile->public_ipv6_hosts) {
+                AddUnique(out, seen, v6, "remote", RouteTier::DirectP2P);
+            }
         }
     }
 
-    const auto fallbackRoute = IsLanIPv4Address(credentials.host) ? "lan" : "remote";
-    AddUnique(out, seen, credentials.host, fallbackRoute);
+    const auto fallbackTier = ClassifyEndpointTier(credentials.host, tailscaleSnapshot);
+    const auto fallbackRoute = (fallbackTier == RouteTier::Lan) ? "lan" : "remote";
+    std::string fallbackRelay;
+    if (fallbackTier == RouteTier::DerpRelay && tailscaleSnapshot.has_value()) {
+        if (const auto peer = FindTailscalePeerByIp(*tailscaleSnapshot, credentials.host)) {
+            fallbackRelay = peer->relay;
+        }
+    }
+    AddUnique(out, seen, credentials.host, fallbackRoute, fallbackTier, std::move(fallbackRelay));
     return out;
 }
 
 std::optional<EndpointCandidate> SelectStreamEndpoint(
     const sundeck::sync::SyncCredentials& credentials,
     const std::function<bool(const EndpointCandidate&)>& sunshineResponds) {
-    for (const auto& candidate : OrderEndpointCandidates(credentials)) {
+    return SelectStreamEndpoint(credentials, std::nullopt, sunshineResponds);
+}
+
+std::optional<EndpointCandidate> SelectStreamEndpoint(
+    const sundeck::sync::SyncCredentials& credentials,
+    const std::optional<TailscaleSnapshot>& tailscaleSnapshot,
+    const std::function<bool(const EndpointCandidate&)>& sunshineResponds) {
+    for (const auto& candidate : OrderEndpointCandidates(credentials, tailscaleSnapshot)) {
         if (sunshineResponds(candidate)) return candidate;
     }
     return std::nullopt;

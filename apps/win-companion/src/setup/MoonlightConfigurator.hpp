@@ -20,6 +20,17 @@ public:
     [[nodiscard]] virtual RegistrySnapshot ReadAll() const = 0;
     virtual void WriteAll(const RegistrySnapshot& values) = 0;
     virtual void DeleteKeys(const std::vector<std::string>& keys) = 0;
+    [[nodiscard]] virtual std::vector<std::string> ListSubkeys(
+        const std::string& relativeSubkey) const = 0;
+    [[nodiscard]] virtual RegistrySnapshot ReadSubkeyValues(
+        const std::string& relativeSubkey,
+        const std::vector<std::string>& valueNames) const = 0;
+    virtual void WriteSubkeyValues(
+        const std::string& relativeSubkey,
+        const RegistrySnapshot& values) = 0;
+    virtual void DeleteSubkeyValues(
+        const std::string& relativeSubkey,
+        const std::vector<std::string>& valueNames) = 0;
 };
 
 class Win32HkcuRegistryStore final : public IRegistryStore {
@@ -29,9 +40,33 @@ public:
     [[nodiscard]] RegistrySnapshot ReadAll() const override;
     void WriteAll(const RegistrySnapshot& values) override;
     void DeleteKeys(const std::vector<std::string>& keys) override;
+    [[nodiscard]] std::vector<std::string> ListSubkeys(
+        const std::string& relativeSubkey) const override;
+    [[nodiscard]] RegistrySnapshot ReadSubkeyValues(
+        const std::string& relativeSubkey,
+        const std::vector<std::string>& valueNames) const override;
+    void WriteSubkeyValues(
+        const std::string& relativeSubkey,
+        const RegistrySnapshot& values) override;
+    void DeleteSubkeyValues(
+        const std::string& relativeSubkey,
+        const std::vector<std::string>& valueNames) override;
 
 private:
     std::wstring subkey_;
+};
+
+struct SunshineProbeResult {
+    bool reachable = false;
+    std::string unique_id;
+};
+
+struct HostRoamingUpdateResult {
+    bool matched = false;
+    bool updated = false;
+    bool backup_updated = false;
+    std::string matched_subkey;
+    std::size_t changed_count = 0;
 };
 
 struct ApplyPresetResult {
@@ -60,8 +95,20 @@ public:
                                   const StreamPresetOptions& options,
                                   const GpuDecodeCapability& gpu,
                                   bool isLanConnection);
+    ApplyPresetResult ApplyPreset(const MonitorMetrics& monitor,
+                                  const StreamPresetOptions& options,
+                                  const GpuDecodeCapability& gpu,
+                                  RouteTier routeTier);
+    HostRoamingUpdateResult UpdateHostAddressByUuid(
+        const std::string& uniqueId,
+        const std::string& host,
+        bool isLan,
+        std::uint16_t port = kDefaultSunshineHttpPort);
     bool RestoreBackup();
 
+    [[nodiscard]] static SunshineProbeResult ProbeSunshineServerInfo(
+        const std::string& host,
+        int timeoutMs);
     [[nodiscard]] static bool ProbeSunshine(const std::string& host, int timeoutMs);
     [[nodiscard]] static bool LaunchMoonlightStream(
         const std::filesystem::path& moonlightExe,

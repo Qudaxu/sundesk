@@ -8,6 +8,7 @@ import {
   switchToWindows,
 } from '../bridge';
 import { useLanguage } from '../i18n';
+import { LanReturnBanner } from '../LanReturnBanner';
 
 interface SessionPanelProps {
   state: SundeckState;
@@ -97,6 +98,11 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
       </div>
 
       <div className="space-y-1.5 pt-2.5" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
+        {state.setup_status.lan_return_available && (
+          <div className="pb-1">
+            <LanReturnBanner launching={state.setup_status.stream_launching} />
+          </div>
+        )}
         {showSessionActions && <button
           type="button"
           onClick={switchToWindows}

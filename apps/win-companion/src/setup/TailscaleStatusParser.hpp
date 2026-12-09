@@ -12,7 +12,13 @@ struct TailscalePeer {
     std::string dns_name;
     std::string os;
     std::vector<std::string> tailscale_ips;
+    std::string cur_addr;
+    std::string relay;
     bool online = false;
+    bool active = false;
+
+    [[nodiscard]] bool IsDirectP2P() const { return !cur_addr.empty(); }
+    [[nodiscard]] bool IsDerpRelay() const { return cur_addr.empty() && !relay.empty(); }
 };
 
 struct TailscaleSnapshot {
@@ -43,5 +49,9 @@ struct TailscaleMacEvaluation {
     const TailscaleSnapshot& snapshot,
     const std::optional<std::string>& reachableMacIp,
     const std::optional<std::string>& reachableMacName);
+
+[[nodiscard]] std::optional<TailscalePeer> FindTailscalePeerByIp(
+    const TailscaleSnapshot& snapshot,
+    std::string_view ip);
 
 }  // namespace sundeck::setup

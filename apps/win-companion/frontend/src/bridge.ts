@@ -139,6 +139,7 @@ export interface RemoteControlFeedback {
 export type QualityPreset = 'office' | 'smooth';
 export type RefreshPolicy = 'auto_high' | 'lock_60';
 export type ConnectionRoute = 'lan' | 'remote' | 'unknown';
+export type RouteTier = 'lan' | 'direct_p2p' | 'derp_relay' | 'unknown';
 export type TailscaleThreeState =
   | 'not_installed'
   | 'needs_login'
@@ -183,6 +184,9 @@ export interface SetupStatusSummary {
   tailscale_install_message: string;
   stream_launching: boolean;
   stream_status_message: string;
+  lan_return_available?: boolean;
+  active_stream_route?: 'lan' | 'remote' | '';
+  packetsize?: number;
   discovered_lan_macs: DiscoveredLanMac[];
 }
 
@@ -233,6 +237,8 @@ export interface SundeckState {
   vsync_override: boolean;
   frame_pacing_override: boolean;
   connection_route: ConnectionRoute;
+  route_tier?: RouteTier;
+  tailscale_relay?: string;
   network_profile: NetworkProfile | null;
   monitor_refresh_hz: number;
   gpu_capability: GpuCapabilitySummary;
@@ -447,6 +453,8 @@ export const browserPreviewState: SundeckState = {
   vsync_override: false,
   frame_pacing_override: false,
   connection_route: 'lan',
+  route_tier: 'lan',
+  tailscale_relay: '',
   network_profile: {
     remote_access_enabled: false,
     tailscale_host: null,
@@ -476,6 +484,9 @@ export const browserPreviewState: SundeckState = {
     tailscale_install_message: '',
     stream_launching: false,
     stream_status_message: '',
+    lan_return_available: false,
+    active_stream_route: '',
+    packetsize: 0,
     discovered_lan_macs: [],
   },
 };

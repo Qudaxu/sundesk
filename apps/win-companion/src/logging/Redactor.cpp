@@ -38,6 +38,13 @@ const std::regex& FingerprintPattern() {
     return pattern;
 }
 
+const std::regex& PemCertificatePattern() {
+    static const std::regex pattern(
+        R"((-----BEGIN [A-Z0-9 ]*CERTIFICATE-----)[\s\S]*?(-----END [A-Z0-9 ]*CERTIFICATE-----))",
+        std::regex_constants::optimize);
+    return pattern;
+}
+
 }  // namespace
 
 std::string Redact(std::string_view text) {
@@ -48,6 +55,7 @@ std::string Redact(std::string_view text) {
     output = std::regex_replace(output, PinPattern(), std::string("$1") + std::string(kRedacted));
     output = std::regex_replace(output, JsonSecretPattern(), std::string("$1") + std::string(kRedacted) + "$3");
     output = std::regex_replace(output, FingerprintPattern(), std::string("$1") + std::string(kRedacted));
+    output = std::regex_replace(output, PemCertificatePattern(), std::string("$1") + std::string(kRedacted) + "$2");
     return output;
 }
 

@@ -15,6 +15,8 @@ after(() => vite.close());
 
 const { OnboardingWizard } = await vite.ssrLoadModule('/src/onboarding/OnboardingWizard.tsx');
 const { KeymapPanel } = await vite.ssrLoadModule('/src/dock/KeymapPanel.tsx');
+const { SessionPanel } = await vite.ssrLoadModule('/src/dock/SessionPanel.tsx');
+const { LanReturnBanner } = await vite.ssrLoadModule('/src/LanReturnBanner.tsx');
 const { keymapModeTitle } = await vite.ssrLoadModule('/src/dock/dockHelpers.ts');
 const { browserPreviewState } = await vite.ssrLoadModule('/src/bridge.ts');
 const { setLanguageOverrideForTests, detectSystemLanguage } = await vite.ssrLoadModule('/src/i18n.ts');
@@ -114,4 +116,44 @@ test('language detection defaults to English and KeymapPanel uses Windows Shortc
   assert.match(enKeymapHtml, /Windows Shortcuts \(Ctrl ↔ ⌘\)/);
   assert.equal(CJK_RE.test(enKeymapHtml), false, 'English KeymapPanel must not leak Chinese');
   assert.equal(/\bUU\b/i.test(enKeymapHtml), false, 'UI must not contain UU branding');
+});
+
+test('LAN-return banner and dock SessionPanel render bilingual Direct HD switch prompt cleanly', () => {
+  const lanReturnState = {
+    ...browserPreviewState,
+    connection_route: 'lan',
+    route_tier: 'lan',
+    setup_status: {
+      ...browserPreviewState.setup_status,
+      lan_return_available: true,
+      active_stream_route: 'remote',
+    },
+  };
+
+  setLanguageOverrideForTests('en');
+  let enBannerHtml = '';
+  let enSessionHtml = '';
+  try {
+    enBannerHtml = renderToStaticMarkup(createElement(LanReturnBanner, { compact: true }));
+    enSessionHtml = renderToStaticMarkup(createElement(SessionPanel, { state: lanReturnState }));
+  } finally {
+    setLanguageOverrideForTests(null);
+  }
+  assert.match(enBannerHtml, /Back on local network · Switch to Direct HD/);
+  assert.match(enSessionHtml, /Back on local network · Switch to Direct HD/);
+  assert.equal(CJK_RE.test(enBannerHtml), false, 'English LanReturnBanner must not leak Chinese');
+  assert.equal(CJK_RE.test(enSessionHtml), false, 'English SessionPanel must not leak Chinese');
+  assert.equal(/\bUU\b/i.test(enSessionHtml), false, 'UI must not contain UU branding');
+
+  setLanguageOverrideForTests('zh');
+  let zhBannerHtml = '';
+  let zhSessionHtml = '';
+  try {
+    zhBannerHtml = renderToStaticMarkup(createElement(LanReturnBanner, { compact: true }));
+    zhSessionHtml = renderToStaticMarkup(createElement(SessionPanel, { state: lanReturnState }));
+  } finally {
+    setLanguageOverrideForTests(null);
+  }
+  assert.match(zhBannerHtml, /已回到局域网 · 切换局域网直连高清/);
+  assert.match(zhSessionHtml, /已回到局域网 · 切换局域网直连高清/);
 });
