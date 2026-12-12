@@ -126,11 +126,7 @@ export interface RemoteHostState {
 export interface RemoteControlChanges {
   keymap_mode?: KeymapMode;
   keymap_paused?: boolean;
-  cursor_guard_enabled?: boolean;
-  terminal_bypass_enabled?: boolean;
-  prevent_sleep_enabled?: boolean;
   display_scale_mode?: DisplayScaleMode;
-  clipboard_sync_enabled?: boolean;
 }
 
 export interface RemoteControlFeedback {
@@ -190,6 +186,10 @@ export interface SetupStatusSummary {
   stream_status_message: string;
   companion_session_status?: string;
   lan_return_available?: boolean;
+  picture_previously_confirmed?: boolean;
+  stream_target_hz?: number;
+  active_stream_target_hz?: number;
+  active_stream_route_tier?: RouteTier;
   active_stream_route?: 'lan' | 'remote' | '';
   packetsize?: number;
   discovered_lan_macs: DiscoveredLanMac[];
@@ -201,12 +201,17 @@ export interface SundeckState {
   paired_devices: { id: string; name: string }[];
   active_device_id: string;
   device_generation: number;
+  device_changing?: boolean;
+  file_transfers_ready?: boolean;
+  file_transfer_task_count?: number;
+  shared_folder_name?: string | null;
   pairing_result?: 'pairing' | 'saved' | 'failed' | '';
   legacy_licenses: LegacyLicenseRecord[];
   moonlight_streaming?: boolean;
   dock_monitor_width?: number;
   dock_monitor_height?: number;
   open_license_request?: number;
+  open_dashboard_request?: number;
   theme_preference?: 'system' | 'light' | 'dark' | null;
   paired: boolean;
   server_name: string;
@@ -230,6 +235,7 @@ export interface SundeckState {
   downloads: DownloadItem[];
   inbox_path: string;
   dock_enabled: boolean;
+  dock_visible?: boolean;
   dock_top_offset: number;
   remote_state: RemoteHostState | null;
   remote_control_feedback: RemoteControlFeedback | null;
@@ -276,6 +282,8 @@ export const selectDevice = (id: string): void => post({ type: 'select_device', 
 export const removeDevice = (id: string): void => post({ type: 'remove_device', id });
 export const setClipboardPaused = (paused: boolean): void =>
   post({ type: 'set_clipboard_paused', paused });
+export const openFileTransfers = (): void => post({ type: 'open_file_transfers' });
+export const openMoonlight = (): void => post({ type: 'open_moonlight' });
 export const chooseFiles = (): void => post({ type: 'choose_files' });
 export const setDockEnabled = (enabled: boolean): void =>
   post({ type: 'set_dock_enabled', enabled });
@@ -283,6 +291,7 @@ export const sendRemoteControlUpdate = (changes: RemoteControlChanges): void =>
   post({ type: 'remote_control_update', changes });
 export const refreshRemoteControlState = (): void =>
   post({ type: 'remote_control_refresh' });
+export const focusDock = (): void => post({ type: 'focus_dock' });
 export const switchToWindows = (): void => post({ type: 'switch_to_windows' });
 export const returnToRemote = (): void => post({ type: 'return_to_remote' });
 export const disconnectRemote = (): void => post({ type: 'disconnect_remote' });
@@ -361,6 +370,9 @@ export const browserPreviewState: SundeckState = {
   paired: true,
   paired_devices: [{ id: 'preview-mac', name: 'Mac mini' }],
   active_device_id: 'preview-mac',
+  file_transfers_ready: true,
+  file_transfer_task_count: 1,
+  shared_folder_name: 'Projects',
   device_generation: 0,
   server_name: 'Mac mini',
   host: '100.100.1.2',

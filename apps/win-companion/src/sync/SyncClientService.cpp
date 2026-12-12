@@ -91,6 +91,14 @@ public:
         asio::post(io_, [self] { self->Connect(); });
     }
 
+    void RetryConnection() {
+        if (connected_ || stopped_ || authFailed_) return;
+        retryTimer_.cancel();
+        connectTimer_.cancel();
+        resolver_.cancel();
+        Connect();
+    }
+
     void UpdateNetworkProfile(const NetworkProfile& profile) {
         auto self = shared_from_this();
         asio::post(io_, [self, profile] {
@@ -870,15 +878,15 @@ std::optional<SyncCredentials> SyncClientService::CurrentCredentialsCopy() {
     return Credentials();
 }
 
-bool SyncClientService::SubmitSunshinePin(const std::string& pin, std::string& errorOut) {
-    auto creds = Credentials();
-    if (!creds) {
-        errorOut = "尚未配对 Mac。";
+bool SyncClientService::SubmitSunshinePin(const SyncCredentials& target, std::uint64_t generation,
+                                         const std::string& pin, std::string& errorOut) {
+    if (generation != deviceGeneration_ || stopped_) {
+        errorOut = "The selected Mac changed. Retry the picture connection.";
         return false;
     }
     try {
         SyncHttpClient client;
-        const auto res = client.SubmitSunshinePin(*creds, pin, MachineName());
+        const auto res = client.SubmitSunshinePin(target, pin, MachineName());
         return res.ok;
     } catch (const std::exception& err) {
         errorOut = err.what();
@@ -1153,6 +1161,17 @@ void SyncClientService::BeginStreamIntent() {
         ApplySessionState({*streamIntent_, licenseConnected_ ? "pending" : "unknown",
                            licenseConnected_ ? std::nullopt : std::optional<std::string>("unknown")});
         if (licenseConnected_) SendJson(SessionIntent(*streamIntent_));
+    });
+}
+
+void SyncClientService::CancelStreamIntent() {
+    asio::post(io_, [this, generation = EventGeneration()] {
+        if (stopped_ || generation != deviceGeneration_ || !streamIntent_ ||
+            streamStatus_ == "confirmed" || streamStatus_ == "ended") return;
+        streamIntent_.reset();
+        streamStatus_.clear();
+        ++sessionRevision_;
+        Emit("companion_session", {{"status", ""}});
     });
 }
 
@@ -1745,6 +1764,24 @@ void SyncClientService::SubmitActivation(std::string serverId, std::uint64_t gen
                     : failure.empty() ? "尚未确认授权，请刷新状态。" : failure}});
             });
         }, /*countsAsActiveWork=*/false);
+    });
+}
+
+void SyncClientService::CheckConnection() {
+    asio::post(io_, [this, generation = EventGeneration()] {
+        if (stopped_ || generation != deviceGeneration_ || !Credentials()) return;
+        if (licenseConnected_) {
+            RefreshCompanionSession();
+            RefreshServerStatus();
+        } else {
+            std::shared_ptr<WebSocketSession> session;
+            {
+                std::lock_guard lock(sessionMutex_);
+                session = session_;
+            }
+            if (session) session->RetryConnection();
+            else CreateSession();
+        }
     });
 }
 

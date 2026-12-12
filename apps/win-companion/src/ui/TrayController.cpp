@@ -78,9 +78,8 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
                                  : i18n::W(L"Mac Sync Service Disconnected", L"Mac 同步服务未连接"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
-                  kTrayCmdReturnToRemote, i18n::W(L"Return to Mac Stream (&R)", L"返回远程桌面(&R)"));
+                  kTrayCmdReturnToRemote, i18n::W(L"Check Moonlight Picture (&R)", L"核对 Moonlight 画面(&R)"));
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, i18n::W(L"Open Dashboard (&S)...", L"打开主控台(&S)..."));
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, i18n::W(L"Send Files to Mac (&F)...", L"发送文件到 Mac(&F)..."));
     ::AppendMenuW(menu, MF_STRING | (data.dockEnabled ? MF_CHECKED : MF_UNCHECKED),
                   kTrayCmdToggleDock, i18n::W(L"Show Floating Dock (&D)", L"显示悬浮控制坞(&D)"));
     ::AppendMenuW(menu, MF_STRING | (data.clipboardPaused ? MF_CHECKED : MF_UNCHECKED),

@@ -83,6 +83,8 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var sunshineConfigManager: SunshineConfigManager?
     private(set) var dependencyInstaller = DependencyInstaller()
     private(set) var sunshineAPIClient = SunshineAPIClient()
+    private let hostHelpWindow = HostHelpWindow()
+    private let remoteHotkeyHUD = RemoteHotkeyHUD()
     private var settingsWindowController: SettingsWindowController?
     private var onboardingWindowController: OnboardingWindowController?
     private var quickPinWindowController: SunshinePinApprovalWindowController?
@@ -144,7 +146,6 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         licenseMgr.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let wasExpired = self.model.licenseState.trialState.isExpired
                 self.model.updateLicenseState(state)
                 self.inputInterceptor?.setUUOfficeAllowed(state.entitlements.uuOfficeKeymap)
                 self.inputInterceptor?.setTrialSuspended(!state.entitlements.keymapEnabled)
@@ -160,10 +161,19 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.syncServer?.broadcastHostState(reason: .licenseChanged)
 
-                if !wasExpired && state.trialState.isExpired,
-                   ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
-                    self.openSettingsWindow(tab: .license)
-                }
+            }
+        }
+
+        interceptor.onRemoteHotkey = { [weak self, weak manager] hotkey in
+            guard let display = manager?.currentState(), !display.isStandby,
+                  let displayId = display.activeDisplayId else { return }
+            Task { @MainActor [weak self, weak manager] in
+                guard let self, let currentDisplay = manager?.currentState(),
+                      currentDisplay.activeDisplayId == displayId,
+                      !currentDisplay.isStandby else { return }
+                self.remoteHotkeyHUD.show(
+                    hotkey, displayId: displayId, language: self.model.languagePreference.resolve()
+                )
             }
         }
 
@@ -181,6 +191,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 let hasActiveVirtualDisplay = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
                 if self.hadActiveVirtualDisplay && !hasActiveVirtualDisplay {
                     self.inputInterceptor?.flushSyntheticKeys(reason: "session_ended")
+                }
+                if !hasActiveVirtualDisplay || snapshot.activeDisplayId != self.model.displayState.activeDisplayId {
+                    self.remoteHotkeyHUD.dismiss()
                 }
                 self.hadActiveVirtualDisplay = hasActiveVirtualDisplay
                 self.model.updateDisplayState(snapshot)
@@ -253,11 +266,6 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         installTrialReevaluationObservers()
         refreshDiagnostics()
         maybeAutoPresentOnboarding()
-
-        if initialLicense.trialState.isExpired,
-           ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
-            openSettingsWindow(tab: .license)
-        }
 
         logger.info("app.launched", "SunDeck Mac Companion launched.", fields: [
             "version": .string(SunDeckVersion.current),
@@ -344,6 +352,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 model.updateSyncState(sync.currentSnapshot())
             }
         }
+    }
+
+    func openHostHelp(_ topic: HostHelpTopic) {
+        hostHelpWindow.show(topic, model: model)
     }
 
     func openSettingsWindow(tab: SettingsTab = .general) {
@@ -558,8 +570,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func openOnboardingWindow(initialStep: OnboardingStep = .intent) {
-        onboardingWindowController?.show(model: model, delegate: self, initialStep: initialStep)
+    func openOnboardingWindow(initialStep: OnboardingStep? = nil) {
+        onboardingWindowController?.show(
+            model: model, delegate: self, initialStep: initialStep ?? OnboardingWindowController.savedStep()
+        )
     }
 
     func openLicenseWindow() {
@@ -647,7 +661,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             disableAutoEnv: ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] == "1"
         )
         if shouldShow {
-            openOnboardingWindow(initialStep: .intent)
+            openOnboardingWindow()
         }
     }
 

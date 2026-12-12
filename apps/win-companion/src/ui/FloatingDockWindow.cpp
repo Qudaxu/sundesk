@@ -418,6 +418,13 @@ void FloatingDockWindow::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
     if (callbacks_.onCommand) callbacks_.onCommand(msg, files);
 }
 
+void FloatingDockWindow::FocusForInput() {
+    if (!hwnd_ || !controller_ || mode_ == DockMode::Hidden) return;
+    if (::SetForegroundWindow(hwnd_)) {
+        (void)controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+}
+
 void FloatingDockWindow::Destroy() {
     if (messageHooked_ && webview_) {
         webview_->remove_WebMessageReceived(messageToken_);

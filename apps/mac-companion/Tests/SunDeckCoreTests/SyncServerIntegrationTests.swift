@@ -133,6 +133,9 @@ final class SyncServerIntegrationTests: XCTestCase {
         let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: firstToken, clientId: firstId)
         defer { ws.close() }
         _ = try ws.receiveNextTextMessage(timeout: 3)
+        XCTAssertFalse(server.currentSnapshot().videoStatusUnverified)
+        XCTAssertNil(server.currentSnapshot().viewingClientId)
+        XCTAssertNil(server.currentSnapshot().clipboardClientId)
         try sendSessionIntent(ws, serverId: serverId, clientId: secondId, sessionId: sessionId)
         XCTAssertEqual(try readObject(ws)["type"] as? String, "error")
         try sendSessionIntent(ws, serverId: serverId, clientId: firstId, sessionId: sessionId)
@@ -142,6 +145,9 @@ final class SyncServerIntegrationTests: XCTestCase {
         let unknown = try readObject(ws)
         XCTAssertEqual(unknown["status"] as? String, "unknown")
         XCTAssertEqual(unknown["reason"] as? String, "unknown")
+        XCTAssertTrue(server.currentSnapshot().videoStatusUnverified)
+        XCTAssertNil(server.currentSnapshot().viewingClientId)
+        XCTAssertNil(server.currentSnapshot().clipboardClientId)
 
         let update: [String: Any] = [
             "type": "remote_control_request", "request_id": UUID().uuidString, "action": "update",
@@ -193,6 +199,9 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(recovered["session_id"] as? String, sessionId)
         XCTAssertTrue(server.currentSnapshot().remoteDataPaused)
         XCTAssertEqual(server.currentSnapshot().connectedClientCount, 1)
+        XCTAssertTrue(server.currentSnapshot().videoStatusUnverified)
+        XCTAssertNil(server.currentSnapshot().viewingClientId)
+        XCTAssertNil(server.currentSnapshot().clipboardClientId)
 
         let readback = try querySession(server, token: token, id: sessionId)
         XCTAssertEqual(readback.statusCode, 200)
@@ -268,6 +277,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertNil(pasteboard.text)
         try confirm(wsB, clientId: b, sessionId: UUID().uuidString, status: "unknown")
         try confirm(wsA, clientId: a, sessionId: sessionId, status: "confirmed")
+        XCTAssertEqual(server.currentSnapshot().viewingClientId, a)
+        XCTAssertEqual(server.currentSnapshot().clipboardClientId, a)
         XCTAssertEqual(try sendText("Spoofed identity", from: wsA, origin: b).error?.code, .sessionNotOwner)
         XCTAssertEqual(try sendText("Unknown owner", from: wsB, origin: b).error?.code, .sessionNotOwner)
         XCTAssertEqual(try sendText("A to Mac", from: wsA, origin: a).status, .applied)

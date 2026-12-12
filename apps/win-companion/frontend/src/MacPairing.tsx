@@ -77,15 +77,12 @@ export function MacPairing({ state }: { state: SundeckState }) {
         </button>
       ))}
 
-      <details className="rounded-lg bg-[var(--sd-bg-subtle)] px-3 py-2">
-        <summary className="cursor-pointer font-medium">{t('Other pairing options', '其他配对方式')}</summary>
-        <div className="mt-2 flex flex-wrap gap-2">
-          <button type="button" className={secondary} disabled={pending} aria-pressed={mode === 'address'}
-            onClick={() => { setMode('address'); setPin(''); }}>{t('Enter address manually', '手动输入地址')}</button>
-          <button type="button" className={secondary} disabled={pending} aria-pressed={mode === 'uri'}
-            onClick={() => setMode('uri')}>{t('Paste one-click pairing link', '粘贴一键配对口令')}</button>
-        </div>
-      </details>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={secondary} disabled={pending} aria-pressed={mode === 'uri'}
+          onClick={() => setMode('uri')}>{t('Paste one-click pairing link', '粘贴一键配对口令')}</button>
+        <button type="button" className={secondary} disabled={pending} aria-pressed={mode === 'address'}
+          onClick={() => { setMode('address'); setPin(''); }}>{t('Enter address manually', '手动输入地址')}</button>
+      </div>
 
       {(mode !== 'discovered' || candidates.length > 0) && (
         <form className="space-y-2" onSubmit={(event) => {
