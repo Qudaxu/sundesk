@@ -403,14 +403,28 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func sharedFolderStatus() -> SharedFolderStatus {
-        sharedFolder.status()
+        sharedFolder.status(currentRevisions: pairingManager.fileSharingRevisions())
     }
 
     public func setSharedFolder(_ folder: URL?, allowedClientIds: Set<String>) throws {
         let change = {
-            let current = Set(self.pairingManager.pairedClients().map { $0.id.lowercased() })
-            let selected = Set(allowedClientIds.map { $0.lowercased() }).intersection(current)
-            try self.sharedFolder.configure(folder, allowedClientIds: selected)
+            let selected = Set(allowedClientIds.map { $0.lowercased() })
+            let grants = self.pairingManager.fileSharingRevisions().filter { selected.contains($0.key) }
+            try self.sharedFolder.configure(folder, grants: grants)
+            self.invalidateFolderViews()
+        }
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            try change()
+        } else {
+            try queue.sync(execute: change)
+        }
+    }
+
+    public func setSharedFolderGrants(_ allowedClientIds: Set<String>) throws {
+        let change = {
+            let selected = Set(allowedClientIds.map { $0.lowercased() })
+            let grants = self.pairingManager.fileSharingRevisions().filter { selected.contains($0.key) }
+            try self.sharedFolder.updateGrants(grants)
             self.invalidateFolderViews()
         }
         if DispatchQueue.getSpecific(key: queueKey) != nil {
@@ -1917,6 +1931,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
             sendHTTPAndClose(HTTPResponseBuilder.error(SyncServer.remoteDataPausedError))
             return
         }
+        guard let revision = PairingManager.fileSharingRevision(authorizationHeader: head.headers["authorization"]) else {
+            sendHTTPAndClose(HTTPResponseBuilder.error(SharedFolderAccessError.forbidden.response))
+            return
+        }
+        let grant = SharedFolderAccess.Grant(clientId: client.id, pairingRevision: revision)
         let caps = server.currentLicenseInfo().capabilities
         guard caps.fileDownload || caps.fileUpload else {
             sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(code: .licenseProRequired,
@@ -1926,11 +1945,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
         do {
             if head.method == "GET", head.path == "/api/v1/fs/roots", body.isEmpty {
-                let roots = try server.sharedFolder.roots(for: client.id)
+                let roots = try server.sharedFolder.roots(for: grant)
                 sendHTTPAndClose(HTTPResponseBuilder.json(roots, statusCode: 200))
                 return
             }
-            guard head.method == "POST", body.count <= 64 * 1024,
+            guard head.method == "POST", body.count <= 1024 * 1024,
                   let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let root = fields["root_id"] as? String, SyncValidation.isValidUUID(root) else {
                 throw SharedFolderAccessError.invalid
@@ -1940,14 +1959,14 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 guard fields.count == 3, let path = fields["path"] as? String,
                       let hidden = fields["show_hidden"] as? NSNumber,
                       CFGetTypeID(hidden) == CFBooleanGetTypeID() else { throw SharedFolderAccessError.invalid }
-                let entries = try server.sharedFolder.list(rootId: root, clientId: client.id,
+                let entries = try server.sharedFolder.list(rootId: root, grant: grant,
                                                            path: path, showHidden: hidden.boolValue)
                 sendHTTPAndClose(HTTPResponseBuilder.json(entries, statusCode: 200))
             case "/api/v1/fs/stat-batch":
                 guard fields.count == 2, let paths = fields["paths"] as? [String] else {
                     throw SharedFolderAccessError.invalid
                 }
-                let entries = try server.sharedFolder.stat(rootId: root, clientId: client.id, paths: paths)
+                let entries = try server.sharedFolder.stat(rootId: root, grant: grant, paths: paths)
                 sendHTTPAndClose(HTTPResponseBuilder.json(entries, statusCode: 200))
             case "/api/v1/fs/mkdir":
                 guard caps.fileUpload else {
@@ -1956,7 +1975,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 guard fields.count == 2, let path = fields["path"] as? String else {
                     throw SharedFolderAccessError.invalid
                 }
-                let entry = try server.sharedFolder.mkdir(rootId: root, clientId: client.id, path: path)
+                let entry = try server.sharedFolder.mkdir(rootId: root, grant: grant, path: path)
                 sendHTTPAndClose(HTTPResponseBuilder.json(entry, statusCode: 201))
             default:
                 sendHTTPAndClose(HTTPResponseBuilder.error(

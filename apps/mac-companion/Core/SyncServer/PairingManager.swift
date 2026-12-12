@@ -131,6 +131,27 @@ public final class PairingManager: @unchecked Sendable {
             .sorted { $0.pairedAt > $1.pairedAt }
     }
 
+    func fileSharingRevisions() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var revisions: [String: String] = [:]
+        for client in clientsByTokenHash.values {
+            revisions[client.clientId.lowercased()] = Self.fileSharingRevision(tokenHash: client.tokenHashSHA256)
+        }
+        return revisions
+    }
+
+    static func fileSharingRevision(authorizationHeader: String?) -> String? {
+        guard let header = authorizationHeader else { return nil }
+        let parts = header.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else { return nil }
+        return fileSharingRevision(tokenHash: sha256Hex(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
+
+    private static func fileSharingRevision(tokenHash: String) -> String {
+        sha256Hex("SunDeck shared folder grant " + tokenHash)
+    }
+
     public func pair(
         request: PairRequest,
         remoteIP: String

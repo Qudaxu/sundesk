@@ -43,7 +43,12 @@ final class SharedFolderAccess: @unchecked Sendable {
         let path: String
         let device: Int32
         let inode: UInt64
-        var clients: Set<String>
+        let clients: [String: String]
+    }
+
+    struct Grant {
+        let clientId: String
+        let pairingRevision: String
     }
 
     struct Roots: Encodable {
@@ -67,14 +72,16 @@ final class SharedFolderAccess: @unchecked Sendable {
         }
     }
 
-    func status() -> SharedFolderStatus {
+    func status(currentRevisions: [String: String]) -> SharedFolderStatus {
         lock.lock()
         defer { lock.unlock() }
         return SharedFolderStatus(name: root.map { URL(fileURLWithPath: $0.path).lastPathComponent },
-                                  allowedClientIds: root?.clients ?? [])
+                                  allowedClientIds: Set(root?.clients.compactMap { id, revision in
+                                      currentRevisions[id] == revision ? id : nil
+                                  } ?? []))
     }
 
-    func configure(_ folder: URL?, allowedClientIds: Set<String>) throws {
+    func configure(_ folder: URL?, grants: [String: String]) throws {
         lock.lock()
         defer { lock.unlock() }
         guard let folder else {
@@ -95,7 +102,24 @@ final class SharedFolderAccess: @unchecked Sendable {
         }
         let value = Root(id: existing ?? UUID().uuidString.lowercased(), path: folder.path,
                          device: identity.st_dev, inode: identity.st_ino,
-                         clients: Set(allowedClientIds.map { $0.lowercased() }))
+                         clients: grants)
+        try persist(value)
+    }
+
+    func updateGrants(_ grants: [String: String]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let root else { throw SharedFolderAccessError.forbidden }
+        // Narrowing can always remove access, even if the folder has gone away.
+        if grants.contains(where: { root.clients[$0.key] != $0.value }) {
+            let descriptor = try Self.openRoot(root)
+            Darwin.close(descriptor)
+        }
+        try persist(Root(id: root.id, path: root.path, device: root.device,
+                         inode: root.inode, clients: grants))
+    }
+
+    private func persist(_ value: Root) throws {
         let encoded = try JSONEncoder().encode(value)
         try FileManager.default.createDirectory(at: storage.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
@@ -103,18 +127,18 @@ final class SharedFolderAccess: @unchecked Sendable {
         root = value
     }
 
-    func roots(for clientId: String) throws -> Roots {
+    func roots(for grant: Grant) throws -> Roots {
         lock.lock()
         defer { lock.unlock() }
-        guard let root, root.clients.contains(clientId.lowercased()) else { return Roots(roots: []) }
+        guard let root, root.clients[grant.clientId.lowercased()] == grant.pairingRevision else { return Roots(roots: []) }
         let descriptor = try Self.openRoot(root)
         Darwin.close(descriptor)
         return Roots(roots: [.init(root_id: root.id, name: URL(fileURLWithPath: root.path).lastPathComponent)])
     }
 
-    func list(rootId: String, clientId: String, path: String, showHidden: Bool) throws -> Entries {
+    func list(rootId: String, grant: Grant, path: String, showHidden: Bool) throws -> Entries {
         let parts = try Self.relativeComponents(path, allowEmpty: true)
-        return try withRoot(rootId: rootId, clientId: clientId) { rootFD, rootPath in
+        return try withRoot(rootId: rootId, grant: grant) { rootFD, rootPath in
             let folder = try Self.walkDirectory(rootFD, parts, prefix: rootPath)
             defer { Darwin.close(folder) }
             let duplicate = dup(folder)
@@ -144,29 +168,29 @@ final class SharedFolderAccess: @unchecked Sendable {
         }
     }
 
-    func stat(rootId: String, clientId: String, paths: [String]) throws -> Entries {
+    func stat(rootId: String, grant: Grant, paths: [String]) throws -> Entries {
         guard (1...128).contains(paths.count), Set(paths).count == paths.count else {
             throw SharedFolderAccessError.invalid
         }
         return Entries(entries: try paths.map { path in
-            try withParent(rootId: rootId, clientId: clientId, path: path) { parent, name in
+            try withParent(rootId: rootId, grant: grant, path: path) { parent, name in
                 try Self.entry(parent: parent, name: name, path: path)
             }
         })
     }
 
-    func mkdir(rootId: String, clientId: String, path: String) throws -> SharedFileEntry {
-        try withParent(rootId: rootId, clientId: clientId, path: path) { parent, name in
+    func mkdir(rootId: String, grant: Grant, path: String) throws -> SharedFileEntry {
+        try withParent(rootId: rootId, grant: grant, path: path) { parent, name in
             guard mkdirat(parent, name, 0o700) == 0 else { throw SharedFolderAccessError.operationFailed(errno) }
             return try Self.entry(parent: parent, name: name, path: path)
         }
     }
 
-    func withParent<T>(rootId: String, clientId: String, path: String,
+    func withParent<T>(rootId: String, grant: Grant, path: String,
                        _ operation: (Int32, String) throws -> T) throws -> T {
         let parts = try Self.relativeComponents(path)
         guard let name = parts.last else { throw SharedFolderAccessError.forbidden }
-        return try withRoot(rootId: rootId, clientId: clientId) { rootFD, rootPath in
+        return try withRoot(rootId: rootId, grant: grant) { rootFD, rootPath in
             guard !Self.isRestricted(rootPath + parts) else { throw SharedFolderAccessError.forbidden }
             let parent = try Self.walkDirectory(rootFD, Array(parts.dropLast()), prefix: rootPath)
             defer { Darwin.close(parent) }
@@ -174,10 +198,10 @@ final class SharedFolderAccess: @unchecked Sendable {
         }
     }
 
-    private func withRoot<T>(rootId: String, clientId: String, _ operation: (Int32, [String]) throws -> T) throws -> T {
+    private func withRoot<T>(rootId: String, grant: Grant, _ operation: (Int32, [String]) throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
-        guard let root, root.id == rootId.lowercased(), root.clients.contains(clientId.lowercased()) else {
+        guard let root, root.id == rootId.lowercased(), root.clients[grant.clientId.lowercased()] == grant.pairingRevision else {
             throw SharedFolderAccessError.forbidden
         }
         let descriptor = try Self.openRoot(root)
@@ -212,11 +236,14 @@ final class SharedFolderAccess: @unchecked Sendable {
         var absolute = prefix
         for name in parts {
             absolute.append(name)
-            let child = isRestricted(absolute) ? -1 : openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            let error = isRestricted(absolute) ? EACCES : errno
+            guard !isRestricted(absolute) else {
+                Darwin.close(descriptor)
+                throw SharedFolderAccessError.forbidden
+            }
+            let child = openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let error = errno
             Darwin.close(descriptor)
-            guard child >= 0 else { throw isRestricted(absolute)
-                ? SharedFolderAccessError.forbidden : SharedFolderAccessError.operationFailed(error) }
+            guard child >= 0 else { throw SharedFolderAccessError.operationFailed(error) }
             descriptor = child
         }
         return descriptor
