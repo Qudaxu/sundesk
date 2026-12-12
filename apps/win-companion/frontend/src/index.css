@@ -182,3 +182,13 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+:root {
+  --sd-accent-action: #1D4ED8;
+  --sd-accent-hover-action: #1E40AF;
+}
+
+:is(button, summary, input, select, a):focus-visible {
+  outline: 2px solid var(--sd-accent);
+  outline-offset: 2px;
+}

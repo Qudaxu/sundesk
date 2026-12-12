@@ -17,7 +17,6 @@ const { default: App } = await vite.ssrLoadModule('/src/App.tsx');
 const { OnboardingWizard } = await vite.ssrLoadModule('/src/onboarding/OnboardingWizard.tsx');
 const { KeymapPanel } = await vite.ssrLoadModule('/src/dock/KeymapPanel.tsx');
 const { SessionPanel } = await vite.ssrLoadModule('/src/dock/SessionPanel.tsx');
-const { LanReturnBanner } = await vite.ssrLoadModule('/src/LanReturnBanner.tsx');
 const { keymapModeTitle } = await vite.ssrLoadModule('/src/dock/dockHelpers.ts');
 const { browserPreviewState } = await vite.ssrLoadModule('/src/bridge.ts');
 const { setLanguageOverrideForTests, detectSystemLanguage } = await vite.ssrLoadModule('/src/i18n.ts');
@@ -65,13 +64,13 @@ test('already-paired Mac with SunDeck offline shows the Tailscale result and pre
 test('a LAN-ready Mac does not hide the empty Tailscale account result (EN & ZH)', () => {
   const enHtml = renderWizard('no_mac', {}, 'en');
   assert.match(enHtml, /No Mac found on this Tailscale account/);
-  assert.match(enHtml, /All Set!/);
+  assert.match(enHtml, /Verify the picture in Moonlight/);
   assert.match(enHtml, /Rescan/);
   assert.equal(CJK_RE.test(enHtml), false, 'English UI must not leak Chinese characters');
 
   const zhHtml = renderWizard('no_mac', {}, 'zh');
   assert.match(zhHtml, /当前 Tailscale 账号下无 Mac/);
-  assert.match(zhHtml, /一切准备就绪/);
+  assert.match(zhHtml, /在 Moonlight 中验证画面/);
   assert.match(zhHtml, /重新扫描/);
 });
 
@@ -90,14 +89,14 @@ test('address pairing stays available with a discovered Mac and with no discover
   const discoveredEn = { server_name: 'Studio Mac', host: '192.168.3.72', port: 48100, fp_prefix: '' };
   for (const hosts of [[], [discoveredEn]]) {
     const html = renderWizard('no_mac', { paired: false, setup_status: { discovered_lan_macs: hosts } }, 'en');
-    assert.match(html, /Other pairing options.*Enter address manually.*Paste one-click pairing link/);
+    assert.match(html, /Paste one-click pairing link.*Enter address manually/);
     assert.equal(CJK_RE.test(html), false, 'English UI must not leak Chinese characters');
   }
 
   const discoveredZh = { server_name: '验收 Mac', host: '192.168.3.72', port: 48100, fp_prefix: '' };
   for (const hosts of [[], [discoveredZh]]) {
     const html = renderWizard('no_mac', { paired: false, setup_status: { discovered_lan_macs: hosts } }, 'zh');
-    assert.match(html, /其他配对方式.*手动输入地址.*粘贴一键配对口令/);
+    assert.match(html, /粘贴一键配对口令.*手动输入地址/);
   }
 });
 
@@ -149,44 +148,32 @@ test('the dashboard and dock localize Chinese possessives in Mac model names', (
   }
 });
 
-test('LAN-return banner and dock SessionPanel render bilingual Direct HD switch prompt cleanly', () => {
-  const lanReturnState = {
+test('session panel shares the local clipboard switch and hides legacy controls', () => {
+  const state = {
     ...browserPreviewState,
-    connection_route: 'lan',
-    route_tier: 'lan',
-    setup_status: {
-      ...browserPreviewState.setup_status,
-      lan_return_available: true,
-      active_stream_route: 'remote',
-    },
+    clipboard_paused: true,
+    setup_status: { ...browserPreviewState.setup_status, companion_session_status: 'unknown', lan_return_available: true },
   };
-
   setLanguageOverrideForTests('en');
-  let enBannerHtml = '';
-  let enSessionHtml = '';
   try {
-    enBannerHtml = renderToStaticMarkup(createElement(LanReturnBanner, { compact: true }));
-    enSessionHtml = renderToStaticMarkup(createElement(SessionPanel, { state: lanReturnState }));
+    const html = renderToStaticMarkup(createElement(SessionPanel, { state }));
+    assert.match(html, /Bidirectional clipboard on this PC/);
+    assert.match(html, /Paused on this PC/);
+    assert.match(html, /Entitlement unknown/);
+    assert.doesNotMatch(html, /Back on local network|End Stream|Sleep/);
+    assert.equal(CJK_RE.test(html), false);
   } finally {
     setLanguageOverrideForTests(null);
   }
-  assert.match(enBannerHtml, /Back on local network · Switch to Direct HD/);
-  assert.match(enSessionHtml, /Back on local network · Switch to Direct HD/);
-  assert.equal(CJK_RE.test(enBannerHtml), false, 'English LanReturnBanner must not leak Chinese');
-  assert.equal(CJK_RE.test(enSessionHtml), false, 'English SessionPanel must not leak Chinese');
-  assert.equal(/\bUU\b/i.test(enSessionHtml), false, 'UI must not contain UU branding');
 
   setLanguageOverrideForTests('zh');
-  let zhBannerHtml = '';
-  let zhSessionHtml = '';
   try {
-    zhBannerHtml = renderToStaticMarkup(createElement(LanReturnBanner, { compact: true }));
-    zhSessionHtml = renderToStaticMarkup(createElement(SessionPanel, { state: lanReturnState }));
+    const html = renderToStaticMarkup(createElement(SessionPanel, { state }));
+    assert.match(html, /此电脑的双向剪贴板/);
+    assert.match(html, /已在此电脑暂停/);
   } finally {
     setLanguageOverrideForTests(null);
   }
-  assert.match(zhBannerHtml, /已回到局域网 · 切换局域网直连高清/);
-  assert.match(zhSessionHtml, /已回到局域网 · 切换局域网直连高清/);
 });
 
 test('activation review is specific to the connection, target Mac and encrypted copy', async () => {
@@ -231,5 +218,71 @@ test('dock distinguishes unknown file entitlement from expired trial', async () 
     assert.match(expired, />Activate</);
   } finally {
     setLanguageOverrideForTests(null);
+  }
+});
+
+test('dashboard keeps the picture first through data loss and hides stale entitlement', () => {
+  const originalWindow = globalThis.window;
+  const oldState = { ...browserPreviewState };
+  try {
+    globalThis.window = {};
+    setLanguageOverrideForTests('en');
+    Object.assign(browserPreviewState, {
+      sync_state: 'reconnecting',
+      moonlight_streaming: true,
+      license: { ...oldState.license, status: 'expired', tier: 'expired' },
+      setup_status: { ...oldState.setup_status, companion_session_status: 'confirmed',
+        active_stream_route: 'lan', active_stream_target_hz: 120 },
+    });
+    const dashboard = renderToStaticMarkup(createElement(App));
+    assert.match(dashboard, /Return to Mac Stream/);
+    assert.match(dashboard, /Local network · Target 120 Hz/);
+    assert.match(dashboard, /Entitlement unknown/);
+    assert.doesNotMatch(dashboard, /Activate this Mac|Drop files|Open Inbox/);
+  } finally {
+    Object.assign(browserPreviewState, oldState);
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    setLanguageOverrideForTests(null);
+  }
+});
+
+test('the dock exposes the seven approved actions in order', async () => {
+  const { default: Dock } = await vite.ssrLoadModule('/src/dock/FloatingDockApp.tsx');
+  const originalWindow = globalThis.window;
+  try {
+    globalThis.window = {};
+    setLanguageOverrideForTests('en');
+    const html = renderToStaticMarkup(createElement(Dock));
+    assert.deepEqual(Array.from(html.matchAll(/data-dock-item="([^"]+)"/g), (match) => match[1]),
+      ['display', 'quality', 'keymap', 'files', 'session', 'windows', 'end']);
+    assert.match(html, /File Transfers/);
+    assert.doesNotMatch(html, /Files &amp; Clipboard|Switch to Direct HD/);
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    setLanguageOverrideForTests(null);
+  }
+});
+
+test('the WebView bridge keeps transfer, clipboard, and picture actions distinct', async () => {
+  const bridge = await vite.ssrLoadModule('/src/bridge.ts');
+  const originalWindow = globalThis.window;
+  const messages = [];
+  try {
+    globalThis.window = { chrome: { webview: { postMessage: (message) => messages.push(message) } } };
+    bridge.openFileTransfers();
+    bridge.setClipboardPaused(true);
+    bridge.switchToWindows();
+    bridge.returnToRemote();
+    assert.deepEqual(messages, [
+      { type: 'open_file_transfers' },
+      { type: 'set_clipboard_paused', paused: true },
+      { type: 'switch_to_windows' },
+      { type: 'return_to_remote' },
+    ]);
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
   }
 });

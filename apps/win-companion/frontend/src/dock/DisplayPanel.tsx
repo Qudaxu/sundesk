@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Lock, Monitor, RefreshCw } from 'lucide-react';
+import { Lock, Monitor } from 'lucide-react';
 import type { DisplayScaleMode, QualityPreset, SundeckState } from '../bridge';
 import {
-  openSettingsWindow, reconnectRemoteStream, sendRemoteControlUpdate, setQualityPreset,
+  openSettingsWindow, sendRemoteControlUpdate, setQualityPreset,
 } from '../bridge';
 import { friendlyTransferError, scaleModeLabel } from './dockHelpers';
 import { useLanguage } from '../i18n';
@@ -24,6 +24,9 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
     ? vd.available_scale_modes
     : DEFAULT_SCALE_MODES;
   const dynamicAllowed = remote?.capabilities.dynamic_hidpi ?? state.license.capabilities.dynamic_hidpi;
+  const available = state.setup_status.companion_session_status === 'confirmed' &&
+    state.sync_state === 'connected' && ['trial', 'pro'].includes(state.license.tier) &&
+    remote?.capabilities.remote_control === true;
   const feedback = state.remote_control_feedback;
   const displayFeedback =
     feedback &&
@@ -49,7 +52,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
     } else {
       setLocalProHint(false);
     }
-    if (!locked && vd?.active) sendRemoteControlUpdate({ display_scale_mode: mode });
+    if (available && !locked && vd?.active) sendRemoteControlUpdate({ display_scale_mode: mode });
   };
 
   const handleQualityPreset = (preset: QualityPreset) => {
@@ -59,7 +62,9 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
 
   return (
     <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
-      {section === 'display' && <><div className="flex items-center gap-2 pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
+      {section === 'display' && <>{!available && <p role="status" className="pb-3 text-[var(--sd-text-secondary)]">
+        {t('Display scaling requires a confirmed session and host access.', '会话与权益确认后可调整缩放。')}
+      </p>}<div className="flex items-center gap-2 pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
         <Monitor size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
         <span className="truncate font-medium">{summaryText}</span>
       </div>
@@ -78,11 +83,12 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
               <button
                 key={mode}
                 type="button"
-                disabled={!vd?.active}
+                disabled={!available || !vd?.active}
+                aria-pressed={available && active}
                 onClick={() => handleSelectMode(mode)}
                 className="flex h-8 items-center justify-between rounded-[6px] px-2.5 text-[12px] font-medium transition-colors duration-100"
                 style={{
-                  background: active ? 'var(--sd-accent)' : 'var(--sd-bg-subtle)',
+                  background: active ? 'var(--sd-accent-action)' : 'var(--sd-bg-subtle)',
                   color: active ? '#FFFFFF' : 'var(--sd-text-primary)',
                   opacity: locked && !active ? 0.78 : 1,
                 }}
@@ -120,7 +126,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
                 onClick={() => handleQualityPreset(item.id)}
                 className="flex flex-col items-start rounded-[6px] px-2.5 py-1.5 text-left transition-colors duration-100"
                 style={{
-                  background: active ? 'var(--sd-accent)' : 'var(--sd-bg-subtle)',
+                  background: active ? 'var(--sd-accent-action)' : 'var(--sd-bg-subtle)',
                   color: active ? '#FFFFFF' : 'var(--sd-text-primary)',
                 }}
               >
@@ -137,23 +143,12 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
           </p>
         )}
 
-        {state.setup_status.reconnect_pending && (
-          <div
-            className="mt-2.5 flex items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
-            style={{ background: 'var(--sd-bg-subtle)', color: 'var(--sd-text-primary)' }}
-          >
-            <span className="truncate">{t('Saved — reconnect stream to apply', '已保存，重新连接画面后生效')}</span>
-            <button
-              type="button"
-              disabled={state.setup_status.stream_launching}
-              onClick={reconnectRemoteStream}
-              className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 font-medium text-white disabled:opacity-50"
-              style={{ background: 'var(--sd-accent)' }}
-            >
-              <RefreshCw size={10} />{t('Reconnect', '立即重连')}
-            </button>
-          </div>
-        )}
+        <p role="status" className="mt-3 leading-relaxed text-[var(--sd-text-secondary)]">
+          {state.setup_status.reconnect_pending
+            ? t('Saved. End the picture in Moonlight, then connect again from the dashboard to apply.',
+                '已保存。请在 Moonlight 结束画面，再从主控台连接以应用。')
+            : t('Quality changes take effect the next time you connect.', '画质变更在下次连接时生效。')}
+        </p>
       </div>}
 
       {section === 'display' && (localProHint || displayFeedback) && (
@@ -164,9 +159,9 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
           <span className="truncate">
             {displayFeedback
               ? friendlyTransferError(feedback?.code, feedback?.message, lang)
-              : t('Trial ended — activate your SunDeck lifetime license.', '试用已到期，请激活 SunDeck 永久授权')}
+              : t('The selected Mac does not allow this scale.', '所选 Mac 暂无此缩放能力。')}
           </span>
-          {(localProHint || feedback?.code === 'LICENSE_PRO_REQUIRED') && (
+          {(state.license.tier === 'expired' && feedback?.code === 'LICENSE_PRO_REQUIRED') && (
             <button
               type="button"
               onClick={openSettingsWindow}

@@ -11,10 +11,12 @@ interface KeymapPanelProps {
 
 function MiniSwitch({
   checked,
+  disabled,
   label,
   onChange,
 }: {
   checked: boolean;
+  disabled: boolean;
   label: string;
   onChange: (next: boolean) => void;
 }) {
@@ -22,6 +24,7 @@ function MiniSwitch({
     <button
       type="button"
       role="switch"
+      disabled={disabled}
       aria-checked={checked}
       aria-label={label}
       onClick={() => onChange(!checked)}
@@ -58,6 +61,9 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
     },
   ];
   const remote = state.remote_state;
+  const available = state.setup_status.companion_session_status === 'confirmed' &&
+    state.sync_state === 'connected' && ['trial', 'pro'].includes(state.license.tier) &&
+    remote?.capabilities.remote_control === true;
   const currentMode = remote?.keymap_mode ?? 'uu_office';
   const officeAllowed = remote?.capabilities.uu_office_keymap ?? state.license.capabilities.uu_office_keymap;
   const feedback = state.remote_control_feedback;
@@ -65,18 +71,21 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
     feedback &&
     !feedback.ok &&
     (feedback.rejected_fields.some((f) =>
-      ['keymap_mode', 'keymap_paused', 'cursor_guard_enabled', 'terminal_bypass_enabled'].includes(f),
+      ['keymap_mode', 'keymap_paused'].includes(f),
     ) ||
       feedback.code === 'LICENSE_PRO_REQUIRED');
 
   const handleSelectMode = (mode: KeymapMode) => {
     const locked = !officeAllowed && mode === 'uu_office';
     setLocalProHint(locked);
-    sendRemoteControlUpdate({ keymap_mode: mode });
+    if (!locked) sendRemoteControlUpdate({ keymap_mode: mode });
   };
 
   return (
     <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
+      {!available && <p role="status" className="pb-3 text-[var(--sd-text-secondary)]">
+        {t('Keymap controls require a confirmed session and host access.', '会话与权益确认后可调整键位。')}
+      </p>}
       {remote && !remote.accessibility_granted && (
         <div
           className="mb-2.5 flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
@@ -95,6 +104,8 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
             <button
               key={item.mode}
               type="button"
+              disabled={!available}
+              aria-pressed={available && active}
               onClick={() => handleSelectMode(item.mode)}
               className="w-full rounded-[6px] px-2.5 py-2 text-left transition-colors duration-100"
               style={{
@@ -105,7 +116,7 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
               <div className="flex items-center justify-between gap-2">
                 <span
                   className="font-medium"
-                  style={{ color: active ? 'var(--sd-accent)' : 'var(--sd-text-primary)' }}
+                  style={{ color: 'var(--sd-text-primary)' }}
                 >
                   {item.title}
                 </span>
@@ -126,29 +137,14 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
             <div className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>{t('Shortcut Ctrl+Alt+P', '快捷键 Ctrl+Alt+P')}</div>
           </div>
           <MiniSwitch
+            disabled={!available}
             checked={remote?.keymap_paused ?? false}
             label={t('Pause Keymap Remapping', '暂停键位转换')}
             onChange={(next) => sendRemoteControlUpdate({ keymap_paused: next })}
           />
         </div>
 
-        <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-          <div className="font-medium">{t('Prevent Remote Cursor Hiding', '防止远程鼠标光标消失')}</div>
-          <MiniSwitch
-            checked={remote?.cursor_guard_enabled ?? true}
-            label={t('Prevent Remote Cursor Hiding', '防止远程鼠标光标消失')}
-            onChange={(next) => sendRemoteControlUpdate({ cursor_guard_enabled: next })}
-          />
-        </div>
 
-        <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-          <div className="font-medium">{t('Keep Raw Ctrl in Terminals', '终端应用自动保留原始 Ctrl')}</div>
-          <MiniSwitch
-            checked={remote?.terminal_bypass_enabled ?? true}
-            label={t('Keep Raw Ctrl in Terminals', '终端应用自动保留原始 Ctrl')}
-            onChange={(next) => sendRemoteControlUpdate({ terminal_bypass_enabled: next })}
-          />
-        </div>
       </div>
 
       {(localProHint || hasKeymapError) && (
@@ -159,9 +155,9 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
           <span className="truncate">
             {hasKeymapError
               ? friendlyTransferError(feedback?.code, feedback?.message, lang)
-              : t('Trial ended — activate your SunDeck lifetime license.', '试用已到期，请激活 SunDeck 永久授权')}
+              : t('The selected Mac does not allow Windows shortcuts.', '所选 Mac 暂未提供 Windows 办公快捷键。')}
           </span>
-          {(localProHint || feedback?.code === 'LICENSE_PRO_REQUIRED') && (
+          {(state.license.tier === 'expired' && feedback?.code === 'LICENSE_PRO_REQUIRED') && (
             <button
               type="button"
               onClick={openSettingsWindow}

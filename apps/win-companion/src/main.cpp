@@ -110,6 +110,7 @@ struct AppContext {
     std::string lastError;
     std::string lastErrorCode;
     unsigned openLicenseRequest = 0;
+    unsigned openDashboardRequest = 0;
     std::string themePreference;
     bool onboardingCompleted = false;
     std::optional<bool> onboardingSunshineReachable;
@@ -125,6 +126,12 @@ struct AppContext {
     std::string routeTier = "unknown";
     std::string tailscaleRelay;
     std::string activeStreamRoute;
+    std::string activeStreamRouteTier;
+    int activeStreamTargetHz = 0;
+    bool picturePreviouslyConfirmed = false;
+    bool activePictureObserved = false;
+
+    [[nodiscard]] bool ShouldShowDock() const;
     bool lanReturnAvailable = false;
     std::uint32_t moonlightPacketSize = 0;
     std::optional<sundeck::setup::TailscaleSnapshot> lastTailscaleSnapshot;
@@ -251,12 +258,29 @@ std::string HotkeyLabel(const HotkeySettings& hotkey) {
     return label;
 }
 
+sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx);
+sundeck::setup::RouteTier CurrentRouteTier(const AppContext& ctx);
+
+bool AppContext::ShouldShowDock() const {
+    return dock && dock->hwnd() && dockEnabled && moonlightStreaming && !moonlightMinimized &&
+           (moonlightFocused || dockPinnedForDialog || ::GetForegroundWindow() == dock->hwnd()) &&
+           !activeStreamRoute.empty() && picturePreviouslyConfirmed &&
+           (companionSessionStatus == "confirmed" || companionSessionStatus == "unknown");
+}
+
 nlohmann::json AppContext::BuildStateJson() const {
+    const auto target = sundeck::setup::ComputeMoonlightTargetSettings(
+        monitorMetrics, CurrentPresetOptions(*this), gpuCapability, CurrentRouteTier(*this));
     return {{"paired", paired}, {"server_name", serverName}, {"host", host}, {"port", port},
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
             {"rtt_ms", rttMs ? nlohmann::json(*rttMs) : nlohmann::json(nullptr)},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
             {"open_license_request", openLicenseRequest},
+            {"open_dashboard_request", openDashboardRequest},
+            {"device_changing", deviceChanging},
+            {"file_transfers_ready", false},
+            {"file_transfer_task_count", 0},
+            {"shared_folder_name", nullptr},
             {"theme_preference", themePreference.empty() ? nlohmann::json(nullptr)
                                                           : nlohmann::json(themePreference)},
             {"device_generation", deviceGeneration},
@@ -275,6 +299,7 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"last_clipboard", lastClipboard}, {"uploads", uploads}, {"downloads", downloads},
             {"inbox_path", inboxPath},
             {"dock_enabled", dockEnabled},
+            {"dock_visible", ShouldShowDock()},
             {"dock_top_offset", dockTopOffset},
             {"remote_state", remoteState},
             {"remote_control_feedback", remoteControlFeedback},
@@ -318,6 +343,10 @@ nlohmann::json AppContext::BuildStateJson() const {
                 {"companion_session_status", companionSessionStatus},
                 {"lan_return_available", lanReturnAvailable},
                 {"active_stream_route", activeStreamRoute},
+                {"active_stream_route_tier", activeStreamRouteTier},
+                {"stream_target_hz", target.fps},
+                {"active_stream_target_hz", activeStreamTargetHz},
+                {"picture_previously_confirmed", picturePreviouslyConfirmed},
                 {"packetsize", moonlightPacketSize},
                 {"discovered_lan_macs", [&] {
                     nlohmann::json arr = nlohmann::json::array();
@@ -412,10 +441,7 @@ void RefreshUi(AppContext& ctx) {
 
 void SyncDockVisibility(AppContext& ctx) {
     if (!ctx.dock) return;
-    const bool shouldShow = ctx.dockEnabled && ctx.moonlightStreaming &&
-                            !ctx.moonlightMinimized &&
-                            (ctx.moonlightFocused || ctx.dockPinnedForDialog);
-    if (!shouldShow) {
+    if (!ctx.ShouldShowDock()) {
         if (ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
             ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
         }
@@ -460,6 +486,20 @@ void ChooseMoonlightPath(AppContext& ctx) {
 }
 
 void OpenSettingsNow(AppContext& ctx);
+
+void OpenDashboard(AppContext& ctx) {
+    ++ctx.openDashboardRequest;
+    OpenSettingsNow(ctx);
+}
+
+void ShowMoonlightCheck(AppContext& ctx) {
+    if (ctx.paired) ctx.sync->CheckConnection();
+    ctx.lastErrorCode.clear();
+    ctx.lastError = sundeck::win::i18n::U8Str(
+        "Use Alt+Tab to find your picture in Moonlight. If it is still active, you can continue working there.",
+        "请按 Alt+Tab 在 Moonlight 中核对画面。如果画面仍在，可以继续工作。");
+    RefreshUi(ctx);
+}
 
 bool CheckFileSend(AppContext& ctx, bool showDialog) {
     if (ctx.deviceChanging) {
@@ -621,6 +661,12 @@ sundeck::setup::RouteTier CurrentRouteTier(const AppContext& ctx) {
 }
 
 bool ApplyMoonlightPresetSync(AppContext& ctx, bool markPendingReconnect) {
+    if (markPendingReconnect && (ctx.streamLaunching || sundeck::win::HasMoonlightStream())) {
+        ctx.reconnectPending = true;
+        SaveSettings(ctx);
+        RefreshUi(ctx);
+        return true;
+    }
     try {
         auto cfg = sundeck::setup::MoonlightConfigurator::Default();
         const auto tier = CurrentRouteTier(ctx);
@@ -631,9 +677,6 @@ bool ApplyMoonlightPresetSync(AppContext& ctx, bool markPendingReconnect) {
         ctx.moonlightPresetDegraded420 = res.settings.yuv444_degraded_to_420;
         ctx.moonlightPacketSize = static_cast<std::uint32_t>(res.settings.packet_size);
         ctx.moonlightOptimized = true;
-        if (markPendingReconnect && ctx.moonlightRunning) {
-            ctx.reconnectPending = true;
-        }
         SaveSettings(ctx);
         RefreshUi(ctx);
         return true;
@@ -837,6 +880,21 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
         RefreshUi(ctx);
         return;
     }
+    if (ctx.syncState != "connected") {
+        ShowMoonlightCheck(ctx);
+        return;
+    }
+    const auto generation = ctx.deviceGeneration;
+    const auto credentials = ctx.sync->CurrentCredentialsCopy();
+    if (!credentials || credentials->server_id != ctx.activeDeviceId || ctx.sync->DeviceGeneration() != generation) {
+        return;
+    }
+    ctx.picturePreviouslyConfirmed = false;
+    ctx.activePictureObserved = false;
+    ctx.companionSessionStatus.clear();
+    ctx.activeStreamRoute.clear();
+    ctx.activeStreamRouteTier.clear();
+    ctx.activeStreamTargetHz = 0;
     ctx.sync->BeginStreamIntent();
     ctx.streamLaunching = true;
     ctx.streamStatusMessage = isReconnect
@@ -850,7 +908,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     const auto opts = CurrentPresetOptions(ctx);
     const auto monitor = ctx.monitorMetrics;
     const auto gpu = ctx.gpuCapability;
-    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu] {
+    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu, generation, credentials = *credentials] {
         using sundeck::setup::MoonlightConfigurator;
         std::optional<sundeck::setup::ApplyPresetResult> applyRes;
         std::optional<sundeck::setup::EndpointCandidate> endpoint;
@@ -861,36 +919,35 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
         bool launched = false;
 
         try {
-            if (const auto credentials = ctx.sync->CurrentCredentialsCopy()) {
-                for (const auto& candidate : sundeck::setup::OrderEndpointCandidates(*credentials)) {
-                    if (candidate.tier != sundeck::setup::RouteTier::Lan) continue;
-                    const auto probe = MoonlightConfigurator::ProbeSunshineServerInfo(
-                        candidate.host, kLanSunshineProbeMs);
-                    if (probe.reachable) {
-                        endpoint = candidate;
-                        matchedUniqueId = probe.unique_id;
-                        break;
-                    }
-                }
-                if (!endpoint) {
-                    tailscaleSnap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
-                    endpoint = sundeck::setup::SelectStreamEndpoint(
-                        *credentials, tailscaleSnap,
-                        [&matchedUniqueId](const auto& candidate) {
-                            const int timeout = candidate.route == "lan"
-                                ? kLanSunshineProbeMs
-                                : kRemoteSunshineProbeMs;
-                            const auto probe = MoonlightConfigurator::ProbeSunshineServerInfo(
-                                candidate.host, timeout);
-                            if (probe.reachable) {
-                                matchedUniqueId = probe.unique_id;
-                                return true;
-                            }
-                            return false;
-                        });
+            for (const auto& candidate : sundeck::setup::OrderEndpointCandidates(credentials)) {
+                if (candidate.tier != sundeck::setup::RouteTier::Lan) continue;
+                const auto probe = MoonlightConfigurator::ProbeSunshineServerInfo(
+                    candidate.host, kLanSunshineProbeMs);
+                if (probe.reachable) {
+                    endpoint = candidate;
+                    matchedUniqueId = probe.unique_id;
+                    break;
                 }
             }
-            if (endpoint) {
+            if (!endpoint) {
+                tailscaleSnap = sundeck::setup::DependencyInstaller::QueryTailscaleStatus();
+                endpoint = sundeck::setup::SelectStreamEndpoint(
+                    credentials, tailscaleSnap,
+                    [&matchedUniqueId](const auto& candidate) {
+                        const int timeout = candidate.route == "lan"
+                            ? kLanSunshineProbeMs
+                            : kRemoteSunshineProbeMs;
+                        const auto probe = MoonlightConfigurator::ProbeSunshineServerInfo(
+                            candidate.host, timeout);
+                        if (probe.reachable) {
+                            matchedUniqueId = probe.unique_id;
+                            return true;
+                        }
+                        return false;
+                    });
+            }
+            if (endpoint && ctx.sync->DeviceGeneration() == generation &&
+                !sundeck::win::HasMoonlightStream()) {
                 const bool isLan = (endpoint->tier == sundeck::setup::RouteTier::Lan);
                 auto cfg = MoonlightConfigurator::Default();
                 applyRes = cfg.ApplyPreset(monitor, opts, gpu, endpoint->tier);
@@ -906,8 +963,8 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                 }
                 const auto pairRes = MoonlightConfigurator::PairMoonlightWithSunshine(
                     exePath, endpoint->host, isLan,
-                    [&ctx](const std::string& pin, std::string& errOut) {
-                        return ctx.sync->SubmitSunshinePin(pin, errOut);
+                    [&ctx, &credentials, generation](const std::string& pin, std::string& errOut) {
+                        return ctx.sync->SubmitSunshinePin(credentials, generation, pin, errOut);
                     });
                 if (pairRes.ok && !pairRes.already_paired && !matchedUniqueId.empty() &&
                     (!roamingRes || !roamingRes->matched)) {
@@ -915,12 +972,17 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                 }
                 if (!pairRes.ok) {
                     launchErr = pairRes.message;
-                } else {
+                } else if (ctx.sync->DeviceGeneration() == generation && !sundeck::win::HasMoonlightStream()) {
                     launched = MoonlightConfigurator::LaunchMoonlightStream(
                         exePath, endpoint->host, "Desktop", applyRes->settings, &launchErr);
                 }
-            } else {
-                launchErr = sundeck::win::i18n::U8Str("Cannot reach Sunshine on your Mac. Confirm Sunshine is running and try again.", "无法连到 Mac 的远程画面服务。请确认 Sunshine 正在运行后重试。");
+            }
+            if (!launched && launchErr.empty()) {
+                launchErr = endpoint
+                    ? sundeck::win::i18n::U8Str("Check the current Moonlight picture before retrying.",
+                                                "请先核对当前 Moonlight 画面，再重试连接。")
+                    : sundeck::win::i18n::U8Str("Cannot reach Sunshine on your Mac. Confirm Sunshine is running and try again.",
+                                                "无法连到 Mac 的远程画面服务。请确认 Sunshine 正在运行后重试。");
             }
         } catch (const std::exception& error) {
             launchErr = error.what();
@@ -928,14 +990,14 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
             launchErr = sundeck::win::i18n::U8Str("Unexpected error while launching remote stream.", "连接远程桌面时发生未知异常。");
         }
 
-        PostMainTask(ctx, [&ctx, launched, launchErr, applyRes, endpoint, tailscaleSnap] {
+        PostMainTask(ctx, [&ctx, launched, launchErr, applyRes, endpoint, tailscaleSnap, generation, opts] {
             ctx.streamLaunching = false;
+            if (ctx.sync->DeviceGeneration() != generation) {
+                RefreshUi(ctx);
+                return;
+            }
             if (tailscaleSnap) {
                 ctx.lastTailscaleSnapshot = *tailscaleSnap;
-            }
-            if (endpoint) {
-                ctx.routeTier = sundeck::setup::RouteTierToString(endpoint->tier);
-                ctx.tailscaleRelay = endpoint->tailscale_relay;
             }
             if (applyRes) {
                 ctx.moonlightBackupExists = MoonlightConfigurator::Default().HasBackup();
@@ -945,14 +1007,19 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                 ctx.moonlightOptimized = true;
             }
             if (launched) {
-                ctx.reconnectPending = false;
+                const auto current = CurrentPresetOptions(ctx);
+                ctx.reconnectPending = current.quality != opts.quality ||
+                    current.refresh_policy != opts.refresh_policy || current.vsync_override != opts.vsync_override ||
+                    current.frame_pacing_override != opts.frame_pacing_override;
                 if (endpoint) {
                     ctx.activeStreamRoute = endpoint->route;
-                    ctx.connectionRoute = endpoint->route;
+                    ctx.activeStreamRouteTier = sundeck::setup::RouteTierToString(endpoint->tier);
+                    ctx.activeStreamTargetHz = applyRes ? applyRes->settings.fps : 0;
                 }
                 RefreshLanReturnState(ctx);
                 ctx.streamStatusMessage = sundeck::win::i18n::U8Str("Moonlight stream launched", "已启动 Moonlight 远程桌面");
             } else {
+                ctx.sync->CancelStreamIntent();
                 RefreshLanReturnState(ctx);
                 ctx.streamStatusMessage = launchErr;
                 ctx.lastErrorCode = "CONTROL_APPLY_FAILED";
@@ -1007,48 +1074,26 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             const auto& c = message.at("changes");
             if (c.contains("keymap_mode")) changes.keymap_mode = c.at("keymap_mode").get<std::string>();
             if (c.contains("keymap_paused")) changes.keymap_paused = c.at("keymap_paused").get<bool>();
-            if (c.contains("cursor_guard_enabled")) {
-                changes.cursor_guard_enabled = c.at("cursor_guard_enabled").get<bool>();
-            }
-            if (c.contains("terminal_bypass_enabled")) {
-                changes.terminal_bypass_enabled = c.at("terminal_bypass_enabled").get<bool>();
-            }
-            if (c.contains("prevent_sleep_enabled")) {
-                changes.prevent_sleep_enabled = c.at("prevent_sleep_enabled").get<bool>();
-            }
             if (c.contains("display_scale_mode")) {
                 changes.display_scale_mode = c.at("display_scale_mode").get<std::string>();
-            }
-            if (c.contains("clipboard_sync_enabled")) {
-                changes.clipboard_sync_enabled = c.at("clipboard_sync_enabled").get<bool>();
             }
             ctx.remoteControlFeedback = nullptr;
             ctx.sync->SendRemoteControlUpdate(std::move(changes));
         } else if (type == "remote_control_refresh") {
             ctx.sync->RequestRemoteState();
-        } else if (type == "switch_to_windows") {
+        } else if (type == "switch_to_windows" || type == "open_settings") {
             if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
-            (void)sundeck::win::SwitchToWindowsDesktop();
-            ctx.moonlightMinimized = true;
-            ctx.moonlightFocused = false;
-            RefreshUi(ctx);
+            OpenDashboard(ctx);
+        } else if (type == "focus_dock") {
+            if (ctx.ShouldShowDock()) ctx.dock->FocusForInput();
         } else if (type == "return_to_remote") {
-            (void)sundeck::win::ReturnToMoonlight();
-        } else if (type == "disconnect_remote") {
-            ctx.lastErrorCode = "SESSION_NOT_OWNER";
-            ctx.lastError = sundeck::win::i18n::U8Str(
-                "End the stream from its Moonlight window. SunDeck cannot verify that window's session.",
-                "请在相应的 Moonlight 窗口结束串流。SunDeck 无法确认该窗口对应的会话。");
-            RefreshUi(ctx);
-        } else if (type == "open_settings") {
-            if (ctx.moonlightFocused) {
-                if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
-                (void)sundeck::win::SwitchToWindowsDesktop();
-                ctx.moonlightMinimized = true;
-                ctx.moonlightFocused = false;
+            ShowMoonlightCheck(ctx);
+        } else if (type == "open_moonlight") {
+            if (!ctx.moonlightPath.empty()) {
+                ::ShellExecuteW(ctx.window, L"open", ctx.moonlightPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
-            OpenSettingsNow(ctx);
-            RefreshUi(ctx);
+        } else if (type == "open_file_transfers") {
+            // The shared transfer window is wired up with the file cutover.
         } else if (type == "cancel_download") {
             ctx.sync->CancelFileDownload(message.at("id").get<std::string>());
         } else if (type == "open_received_file") {
@@ -1078,7 +1123,8 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                 message.at("connection_generation").get<std::uint64_t>(),
                 message.at("slot").get<std::string>(), message.at("revision").get<std::string>());
         } else if (type == "refresh_status") {
-            ctx.sync->RefreshServerStatus();
+            ctx.sync->CheckConnection();
+            ProbeOnboardingSunshine(ctx);
         } else if (type == "start_moonlight_install") {
             RunMoonlightInstallAndOptimize(ctx);
         } else if (type == "apply_moonlight_preset") {
@@ -1107,12 +1153,16 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
         } else if (type == "set_quality_preset") {
             const auto preset = message.at("preset").get<std::string>();
             if (preset == "office" || preset == "smooth") {
+                const auto previousPreset = ctx.qualityPreset;
+                const auto previousPolicy = ctx.refreshPolicy;
                 ctx.qualityPreset = preset;
                 if (message.contains("refresh_policy") && message.at("refresh_policy").is_string()) {
                     const auto rp = message.at("refresh_policy").get<std::string>();
                     if (rp == "auto_high" || rp == "lock_60") ctx.refreshPolicy = rp;
                 }
-                (void)ApplyMoonlightPresetSync(ctx, true);
+                if (ctx.qualityPreset != previousPreset || ctx.refreshPolicy != previousPolicy) {
+                    (void)ApplyMoonlightPresetSync(ctx, true);
+                }
             }
         } else if (type == "set_advanced_stream_options") {
             ctx.vsyncOverride = message.value("vsync_override", ctx.vsyncOverride);
@@ -1132,7 +1182,6 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             RefreshUi(ctx);
         } else if (type == "reopen_onboarding") {
             ctx.onboardingCompleted = false;
-            ctx.onboardingSunshineReachable.reset();
             SaveSettings(ctx);
             RefreshUi(ctx);
             ProbeOnboardingSunshine(ctx);
@@ -1213,6 +1262,10 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.deviceChanging = false;
     } else if (type == "credentials") {
         ctx.companionSessionStatus.clear();
+        ctx.picturePreviouslyConfirmed = false;
+        ctx.activePictureObserved = false;
+        ctx.activeStreamRouteTier.clear();
+        ctx.activeStreamTargetHz = 0;
         ctx.deviceGeneration = JsonUint64(event, "device_generation", 0);
         ctx.legacyLicenses = nlohmann::json::array();
         ctx.activeDeviceId = JsonString(event, "server_id");
@@ -1238,15 +1291,9 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             if (event.is_object() && event.contains("network_profile")) {
                 ctx.networkProfile = JsonValueOrNull(event, "network_profile");
             }
-            ctx.connectionRoute = sundeck::setup::IsLanIPv4Address(ctx.host) ? "lan" : "remote";
-            ctx.routeTier = sundeck::setup::RouteTierToString(
-                sundeck::setup::ClassifyEndpointTier(ctx.host, ctx.lastTailscaleSnapshot));
+            ctx.connectionRoute = "unknown";
+            ctx.routeTier = "unknown";
             ctx.tailscaleRelay.clear();
-            if (ctx.lastTailscaleSnapshot && ctx.connectionRoute == "remote") {
-                if (const auto peer = sundeck::setup::FindTailscalePeerByIp(*ctx.lastTailscaleSnapshot, ctx.host)) {
-                    ctx.tailscaleRelay = peer->relay;
-                }
-            }
             ctx.activeStreamRoute.clear();
             ctx.lanReturnAvailable = false;
             ctx.lastError.clear();
@@ -1288,7 +1335,12 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         RefreshLanReturnState(ctx);
     } else if (type == "sync_state") {
         ctx.syncState = JsonString(event, "state", "disconnected");
-        if (ctx.syncState != "connected") ctx.rttMs.reset();
+        if (ctx.syncState != "connected") {
+            ctx.rttMs.reset();
+            ctx.connectionRoute = "unknown";
+            ctx.routeTier = "unknown";
+            ctx.tailscaleRelay.clear();
+        }
         if (ctx.syncState != "connected") ctx.onboardingSunshineReachable.reset();
         const auto code = JsonString(event, "code");
         if (!code.empty()) {
@@ -1302,12 +1354,15 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.rttMs = JsonInt(event, "rtt_ms", 0);
     } else if (type == "companion_session") {
         const auto status = JsonString(event, "status");
+        if (status == "confirmed") ctx.picturePreviouslyConfirmed = true;
+        if (status == "ended" || status.empty()) ctx.picturePreviouslyConfirmed = false;
         if (status == "ended" && JsonString(event, "reason") == "host_reclaim") {
             ctx.reconnectPending = false;
             ctx.companionSessionStatus = "host_reclaim";
         } else {
             ctx.companionSessionStatus = status;
         }
+        SyncDockVisibility(ctx);
     } else if (type == "remote_state_sync") {
         ctx.remoteState = JsonValueOrNull(event, "state");
         const auto status = JsonString(event, "status", "sync");
@@ -1446,16 +1501,16 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         switch (msg) {
             case sundeck::win::WM_SUNDECK_TRAY:
                 if (lParam == WM_LBUTTONDBLCLK) {
-                    OpenSettingsNow(*ctx);
+                    OpenDashboard(*ctx);
                 } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
                     const int command = ctx->tray.ShowContextMenu(
                         {ctx->syncState == "connected", ctx->clipboardPaused,
-                         ctx->dockEnabled, ctx->moonlightRunning});
+                         ctx->dockEnabled, ctx->moonlightStreaming});
                     if (command == sundeck::win::kTrayCmdReturnToRemote) {
-                        (void)sundeck::win::ReturnToMoonlight();
+                        ShowMoonlightCheck(*ctx);
+                        OpenDashboard(*ctx);
                     }
-                    if (command == sundeck::win::kTrayCmdSettings) OpenSettingsNow(*ctx);
-                    if (command == sundeck::win::kTrayCmdSendFiles) SendFilesWithDialog(*ctx);
+                    if (command == sundeck::win::kTrayCmdSettings) OpenDashboard(*ctx);
                     if (command == sundeck::win::kTrayCmdToggleDock) SetDockEnabled(*ctx, !ctx->dockEnabled);
                     if (command == sundeck::win::kTrayCmdClipboardPause) SetClipboardPaused(*ctx, !ctx->clipboardPaused);
                     if (command == sundeck::win::kTrayCmdExit) ::DestroyWindow(hwnd);
@@ -1530,9 +1585,9 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (wParam == kFocusTimer) {
                     const auto moonlightInfo = sundeck::win::FindMoonlightWindow();
                     const bool running = moonlightInfo.has_value();
-                    const bool streaming = moonlightInfo && moonlightInfo->streaming;
+                    const bool streaming = sundeck::win::HasMoonlightStream();
                     const bool minimized = moonlightInfo.has_value() ? moonlightInfo->minimized : false;
-                    const bool focused = moonlightInfo.has_value() ? moonlightInfo->foreground : false;
+                    const bool focused = moonlightInfo && moonlightInfo->streaming && moonlightInfo->foreground;
 
                     if (focused && ctx->moonlightPath.empty()) {
                         if (const auto detected = sundeck::win::DetectMoonlightExecutable()) {
@@ -1547,6 +1602,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     }
 
                     const bool prevLanReturn = ctx->lanReturnAvailable;
+                    const auto previousDockMode = ctx->dock ? ctx->dock->mode() : sundeck::win::DockMode::Hidden;
                     const bool changed = monitorChanged || (running != ctx->moonlightRunning) ||
                                          (streaming != ctx->moonlightStreaming) ||
                                          (minimized != ctx->moonlightMinimized) ||
@@ -1555,15 +1611,21 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     ctx->moonlightMinimized = minimized;
                     ctx->moonlightFocused = focused;
                     ctx->moonlightStreaming = streaming;
-                    if (!running && !streaming) {
+                    if (streaming && ctx->picturePreviouslyConfirmed && !ctx->activeStreamRoute.empty()) {
+                        ctx->activePictureObserved = true;
+                    }
+                    if (!streaming && ctx->activePictureObserved && !ctx->streamLaunching) {
+                        // Losing the local window is not evidence that the Mac stopped streaming.
+                        ctx->activePictureObserved = false;
+                        ctx->picturePreviouslyConfirmed = false;
                         ctx->activeStreamRoute.clear();
-                    } else if (ctx->activeStreamRoute.empty() &&
-                               (ctx->connectionRoute == "lan" || ctx->connectionRoute == "remote")) {
-                        ctx->activeStreamRoute = ctx->connectionRoute;
+                        ctx->activeStreamRouteTier.clear();
+                        ctx->activeStreamTargetHz = 0;
                     }
                     RefreshLanReturnState(*ctx);
                     SyncDockVisibility(*ctx);
-                    if (changed || prevLanReturn != ctx->lanReturnAvailable) {
+                    if (changed || prevLanReturn != ctx->lanReturnAvailable ||
+                        (ctx->dock && previousDockMode != ctx->dock->mode())) {
                         RefreshUi(*ctx);
                     }
                 } else if (wParam == kDiscoveryTimer) {

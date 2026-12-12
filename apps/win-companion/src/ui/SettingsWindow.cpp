@@ -22,8 +22,8 @@ constexpr wchar_t kWindowClassName[] = L"SunDeckSettingsWindow";
 constexpr wchar_t kWindowTitle[] = L"SunDeck";
 constexpr int kLogicalWindowWidth = 540;
 constexpr int kLogicalWindowHeight = 640;
-constexpr int kLogicalMinWidth = 480;
-constexpr int kLogicalMinHeight = 560;
+constexpr int kLogicalMinWidth = 540;
+constexpr int kLogicalMinHeight = 580;
 constexpr wchar_t kVirtualHost[] = L"app.sundeck.local";
 
 bool SystemPrefersDarkTheme() {
