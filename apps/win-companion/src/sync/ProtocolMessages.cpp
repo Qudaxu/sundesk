@@ -348,6 +348,20 @@ void ValidateAckStatus(std::string_view status) {
 
 }  // namespace
 
+bool SupportsGeneration2(const Json& json) {
+    if (!json.is_object() || json.size() != 3 || !json.contains("protocol_version") ||
+        json.at("protocol_version") != "v1" || !json.contains("generation") ||
+        !json.at("generation").is_number_integer() || json.at("generation") != 2 ||
+        !json.contains("features")) return false;
+    const auto& features = json.at("features");
+    if (!features.is_array() || features.size() != 3) return false;
+    for (const auto* required : {"host_license", "session_owner", "fs"}) {
+        if (std::find(features.begin(), features.end(), required) == features.end())
+            return false;
+    }
+    return true;
+}
+
 ClipboardSync ClipboardSync::Text(std::string messageId, std::string digest, std::string payload,
                                   std::int64_t time, std::optional<std::string> origin) {
     ClipboardSync value;

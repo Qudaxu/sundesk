@@ -21,6 +21,7 @@
 #include "sync/ReconnectBackoff.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/SyncHttpClient.hpp"
+#include "sync/ProtocolProbe.hpp"
 
 namespace sundeck::sync {
 namespace {
@@ -137,6 +138,7 @@ private:
             tls.Configure(ws.next_layer(), credentials.host);
         }
 
+        bool negotiated = false;
         TlsContext tls;
         websocket::stream<sslStream> ws;
         http::response<http::string_body> handshakeResponse;
@@ -217,12 +219,13 @@ private:
         }
     }
 
-    void ConnectCurrentRoute() {
+    void ConnectCurrentRoute(bool negotiated = false) {
         CloseTransport();
         try {
             boost::system::error_code error;
             while (routeIndex_ < routes_.size()) {
                 transport_ = std::make_shared<Transport>(io_, credentials_);
+                transport_->negotiated = negotiated;
                 const auto& route = routes_[routeIndex_];
                 auto& socket = transport_->ws.next_layer().next_layer();
                 OpenRouteSocket(socket, route, error);
@@ -233,6 +236,7 @@ private:
                     connectTimer_.expires_after(timeout);
                     connectTimer_.async_wait([self = shared_from_this(), attemptId](const boost::system::error_code& ec) {
                         if (!ec && !self->stopped_ && !self->connected_ && self->attemptSerial_ == attemptId) {
+                            self->State("error", "NETWORK_UNAVAILABLE");
                             self->AdvanceRoute();
                         }
                     });
@@ -244,6 +248,7 @@ private:
                         });
                     return;
                 }
+                negotiated = false;
                 ++routeIndex_;
             }
         } catch (const std::exception& routeError) {
@@ -292,6 +297,24 @@ private:
             }
             return;
         }
+        if (!transport_->negotiated) {
+            AsyncProbe(transport_->ws.next_layer(), credentials_.Target().HostHeader(),
+                [self = shared_from_this(), transport = transport_, attemptId](ProbeResult result) {
+                    if (self->stopped_ || self->attemptSerial_ != attemptId) return;
+                    self->connectTimer_.cancel();
+                    if (result == ProbeResult::Supported) {
+                        // Only this exact route and stored fingerprint may proceed to Upgrade.
+                        self->ConnectCurrentRoute(true);
+                    } else if (result == ProbeResult::Incompatible) {
+                        self->State("error", "PROTO_UNSUPPORTED_VERSION");
+                        self->Retry();
+                    } else {
+                        self->State("error", "NETWORK_UNAVAILABLE");
+                        self->AdvanceRoute();
+                    }
+                });
+            return;
+        }
         auto& ws = transport_->ws;
         ws.read_message_max(2 * 1024 * 1024);
         ws.auto_fragment(true);
@@ -313,6 +336,7 @@ private:
             [credentials = credentials_](websocket::request_type& request) {
                 request.set(http::field::authorization, "Bearer " + credentials.token);
                 request.set("X-Client-Id", credentials.client_id);
+                request.set("X-SunDeck-Generation", "2");
                 request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
             }));
         ws.async_handshake(transport_->handshakeResponse, credentials_.Target().HostHeader(), "/api/v1/ws",
@@ -327,6 +351,11 @@ private:
         connectTimer_.cancel();
         if (stopped_ || !transport_) return;
         if (error) {
+            if (transport_->handshakeResponse.result_int() == 400) {
+                State("error", "PROTO_UNSUPPORTED_VERSION");
+                Retry();
+                return;
+            }
             if (transport_->handshakeResponse.result_int() == 401) {
                 authFailed_ = true;
                 if (callbacks_.revoked) callbacks_.revoked();
@@ -713,6 +742,9 @@ void SyncClientService::DoPair(PairingTarget target, std::string pin,
                 return (expectedFingerprint && *expectedFingerprint == device.cert_sha256) ||
                        (device.host == target.host && device.port == target.port);
             });
+        if (!expectedFingerprint && known != savedDevices_.devices.end()) {
+            expectedFingerprint = known->second.cert_sha256;
+        }
         // Mac devices use the same Windows installation ID for re-pairing.
         const auto clientId = known != savedDevices_.devices.end() ? known->second.client_id
             : !savedDevices_.devices.empty() ? savedDevices_.devices.begin()->second.client_id

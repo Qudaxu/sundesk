@@ -327,3 +327,18 @@ TEST_CASE("SunshinePairRequest and SunshinePairResponse validate strictly") {
     REQUIRE_THROWS(SunshinePairRequestFromJson(json{{"pin", "12a4"}, {"client_name", "PC"}}));
     REQUIRE_THROWS(SunshinePairRequestFromJson(json{{"pin", "123456"}, {"client_name", "PC"}}));
 }
+
+TEST_CASE("only a complete G2 protocol probe allows business requests") {
+    json probe = {{"protocol_version", "v1"}, {"generation", 2},
+                  {"features", {"fs", "session_owner", "host_license"}}};
+    CHECK(SupportsGeneration2(probe));
+    SECTION("older generation") { probe["generation"] = 1; }
+    SECTION("future generation") { probe["generation"] = 3; }
+    SECTION("wrong version") { probe["protocol_version"] = "v2"; }
+    SECTION("missing feature") { probe["features"].erase(0); }
+    SECTION("duplicate feature") { probe["features"].push_back("fs"); }
+    SECTION("substituted feature") { probe["features"][0] = "unexpected"; }
+    SECTION("extra field") { probe["license_key"] = nullptr; }
+    SECTION("invalid JSON") { probe = json::parse("invalid", nullptr, false); }
+    CHECK_FALSE(SupportsGeneration2(probe));
+}

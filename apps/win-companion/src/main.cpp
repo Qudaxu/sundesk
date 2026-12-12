@@ -1196,6 +1196,20 @@ nlohmann::json* FindDownload(AppContext& ctx, const std::string& id) {
     return nullptr;
 }
 
+std::string ConnectionAction(const std::string& code) {
+    using sundeck::win::i18n::U8Str;
+    if (code == "PROTO_UNSUPPORTED_VERSION")
+        return U8Str("Update SunDeck on your Mac and retry. Existing pairings are preserved.",
+                     "请更新 Mac 上的 SunDeck 受控基座后重试，已有配对将保留。");
+    if (code == "AUTH_TLS_FINGERPRINT_MISMATCH")
+        return U8Str("Check the certificate fingerprint on your Mac before retrying.",
+                     "证书指纹不匹配，请在 Mac 上核对设备身份后重试。");
+    if (code == "NETWORK_UNAVAILABLE")
+        return U8Str("Could not reach your Mac. Check the network and retry.",
+                     "无法确认 Mac 连接，请检查网络后重试。");
+    return {};
+}
+
 void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     using namespace sundeck::sync;
     const auto type = JsonString(event, "type");
@@ -1286,6 +1300,10 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         const auto code = JsonString(event, "code");
         if (!code.empty()) {
             ctx.lastErrorCode = code;
+            ctx.lastError = ConnectionAction(code);
+        } else if (ctx.syncState == "connected" && !ConnectionAction(ctx.lastErrorCode).empty()) {
+            ctx.lastErrorCode.clear();
+            ctx.lastError.clear();
         }
     } else if (type == "sync_rtt") {
         ctx.rttMs = JsonInt(event, "rtt_ms", 0);
@@ -1308,7 +1326,9 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         sundeck::sync::ClearRecoveredRemoteControlError(status, ctx.lastErrorCode, ctx.lastError);
     } else if (type == "error") {
         ctx.lastErrorCode = JsonString(event, "code", "PROTO_INTERNAL_ERROR");
-        ctx.lastError = JsonString(event, "message", "Unknown error");
+        ctx.lastError = ConnectionAction(ctx.lastErrorCode);
+        if (ctx.lastError.empty() || ctx.lastErrorCode == "NETWORK_UNAVAILABLE")
+            ctx.lastError = JsonString(event, "message", "Unknown error");
         ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck Sync", L"SunDeck 同步提示"), Utf8ToWide(ctx.lastError));
     } else if (type == "clipboard") {
         ctx.lastClipboard = event;
