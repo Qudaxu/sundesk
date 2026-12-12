@@ -28,6 +28,38 @@ private final class TestPasteboard: PasteboardAccessing {
 }
 
 final class SyncServerIntegrationTests: XCTestCase {
+    func testNegotiationRejectsOldClientsBeforeBusinessParsing() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = try SyncServer(
+            config: SyncServerConfig(listenPort: 0, inboxPath: root.path),
+            configURL: root.appendingPathComponent("config.json"),
+            tlsDirectoryURL: root.appendingPathComponent("tls"),
+            pairingStorageURL: root.appendingPathComponent("pair.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        func request(_ path: String, _ header: String = "") throws -> (Int, Data) {
+            let method = path == "pair" ? "POST" : "GET"
+            return try sendTLSHTTPRequest(port: server.currentListeningPort(),
+                expectedCertSHA256: server.identityBundle.certSHA256,
+                rawRequest: Data("\(method) /api/v1/\(path) HTTP/1.1\r\nHost: localhost\r\n\(header)\r\n".utf8))
+        }
+        let (code, data) = try request("protocol")
+        XCTAssertEqual(code, 200)
+        let probe = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(probe["generation"] as? Int, 2)
+        XCTAssertEqual(probe["features"] as? [String], ["host_license", "session_owner", "fs"])
+        for path in ["ws", "status", "pair"] {
+            for header in ["", "X-SunDeck-Generation: 1\r\n", "X-SunDeck-Generation: 2\r\nx-sundeck-generation: 2\r\n"] {
+                let (status, error) = try request(path, header)
+                XCTAssertEqual(status, 400)
+                XCTAssertTrue(String(decoding: error, as: UTF8.self).contains("PROTO_UNSUPPORTED_VERSION"))
+            }
+        }
+        XCTAssertEqual(try request("status", "X-SunDeck-Generation: 2\r\n").0, 401)
+    }
+
     func testEndToEndTLSPairingWSClipboardAnd5MBStreamingUpload() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sync-it-\(UUID().uuidString)", isDirectory: true)
@@ -83,7 +115,12 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(pairHTTP.statusCode, 200)
         let pairResp = try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
         XCTAssertEqual(pairResp.certSHA256, expectedFP)
-        XCTAssertNil(pairResp.licenseKey)
+        XCTAssertFalse(String(decoding: pairHTTP.body, as: UTF8.self).contains("license_key"))
+
+        // A rolled-back controller must not invalidate the existing pairing.
+        let mixed = try sendTLSHTTPRequest(port: port, expectedCertSHA256: expectedFP,
+            rawRequest: Data("DELETE /api/v1/pair HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(pairResp.token)\r\n\r\n".utf8))
+        XCTAssertEqual(mixed.statusCode, 400)
 
         // 2) Authenticated GET /api/v1/status
         let statusHTTP = try sendTLSHTTPRequest(
@@ -99,7 +136,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(statusHTTP.statusCode, 200)
         let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
         XCTAssertEqual(statusResp.licenseTier, "free")
-        XCTAssertNil(statusResp.licenseKey)
+        XCTAssertFalse(String(decoding: statusHTTP.body, as: UTF8.self).contains("license_key"))
 
         // 3) Connect WSS /api/v1/ws, push Chinese text & image blob from Win -> Mac, and receive Mac -> Win text.
         let wsClient = try connectWebSocket(
@@ -241,7 +278,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(revokeErr.error.code, .authTokenRevoked)
     }
 
-    func testSyncServerDistributesSignedLicenseOverPairAndStatusEndpoints() throws {
+    func testPairAndStatusNeverExposeSignedLicense() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sync-lic-it-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
@@ -308,7 +345,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(pairHTTP.statusCode, 200)
         let pairResp = try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
-        XCTAssertEqual(pairResp.licenseKey, testVectorPro)
+        XCTAssertFalse(String(decoding: pairHTTP.body, as: UTF8.self).contains("license_key"))
         XCTAssertTrue(pairResp.capabilities.clipboardImage)
         XCTAssertTrue(pairResp.capabilities.fileUpload)
 
@@ -325,7 +362,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(statusHTTP.statusCode, 200)
         let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
         XCTAssertEqual(statusResp.licenseTier, "pro")
-        XCTAssertEqual(statusResp.licenseKey, testVectorPro)
+        XCTAssertFalse(String(decoding: statusHTTP.body, as: UTF8.self).contains("license_key"))
         XCTAssertTrue(statusResp.capabilities.fileDownload)
         XCTAssertTrue(statusResp.capabilities.remoteControl)
     }
@@ -828,7 +865,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         headers: [String: String],
         body: Data
     ) -> Data {
-        var text = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        var text = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SunDeck-Generation: 2\r\nConnection: close\r\n"
         text += "Content-Length: \(body.count)\r\n"
         for (k, v) in headers {
             text += "\(k): \(v)\r\n"
@@ -1013,7 +1050,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         let upgradeReq =
             "GET /api/v1/ws HTTP/1.1\r\n" +
             "Host: 127.0.0.1:\(port)\r\n" +
-            "Upgrade: websocket\r\n" +
+            "Upgrade: websocket\r\nX-SunDeck-Generation: 2\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: \(key)\r\n" +
             "Sec-WebSocket-Version: 13\r\n" +

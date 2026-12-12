@@ -209,7 +209,6 @@ public final class SyncServer: @unchecked Sendable {
     private let logger: StructuredLogger?
     private let displayStatusProvider: SyncDisplayStatusProvider
     private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
-    private let legacyLicenseKeyProvider: (@Sendable () -> String?)?
     private let remoteControlBridge: SyncRemoteControlBridge?
     private let remoteAccessIntentProvider: (@Sendable () -> Bool)?
     fileprivate let sunshinePinSubmitter: SunshinePinSubmitter?
@@ -227,6 +226,7 @@ public final class SyncServer: @unchecked Sendable {
     private var lastSweepAt = Date()
     private var lastBroadcastHostState: RemoteHostState?
 
+    public var onGenerationMismatch: (@Sendable () -> Void)?
     public var onSnapshotChange: ((SyncServerSnapshot) -> Void)?
 
     public init(
@@ -240,7 +240,6 @@ public final class SyncServer: @unchecked Sendable {
         displayStatusProvider: SyncDisplayStatusProvider = SyncDisplayStatusProvider(),
         remoteControlBridge: SyncRemoteControlBridge? = nil,
         logger: StructuredLogger? = nil,
-        licenseKeyProvider: (@Sendable () -> String?)? = nil,
         licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil,
         remoteAccessIntentProvider: (@Sendable () -> Bool)? = nil,
         sunshinePinSubmitter: SunshinePinSubmitter? = nil,
@@ -253,7 +252,6 @@ public final class SyncServer: @unchecked Sendable {
         self.logger = logger
         self.displayStatusProvider = displayStatusProvider
         self.remoteControlBridge = remoteControlBridge
-        self.legacyLicenseKeyProvider = licenseKeyProvider
         self.licenseInfoProvider = licenseInfoProvider
         self.remoteAccessIntentProvider = remoteAccessIntentProvider
         self.sunshinePinSubmitter = sunshinePinSubmitter
@@ -269,7 +267,6 @@ public final class SyncServer: @unchecked Sendable {
             serverId: resolvedConfig.serverId,
             certSHA256: identityBundle.certSHA256,
             logger: logger,
-            licenseKeyProvider: licenseKeyProvider,
             licenseInfoProvider: licenseInfoProvider,
             remoteAccessIntentProvider: remoteAccessIntentProvider
         )
@@ -960,7 +957,6 @@ public final class SyncServer: @unchecked Sendable {
         }
         return SyncLicenseInfo(
             tier: "free",
-            licenseKey: legacyLicenseKeyProvider?(),
             capabilities: SyncCapabilities(),
             maxControllers: nil
         )
@@ -972,7 +968,6 @@ public final class SyncServer: @unchecked Sendable {
             serverId: config.serverId,
             serverName: Host.current().localizedName ?? "SunDeck-Mac",
             licenseTier: info.tier,
-            licenseKey: info.licenseKey,
             virtualDisplayActive: displayStatusProvider.virtualDisplayActive(),
             activeDisplayId: displayStatusProvider.activeDisplayId(),
             capabilities: info.capabilities,
@@ -1207,6 +1202,29 @@ private final class SyncConnectionSession: @unchecked Sendable {
     private func handleRequestHead(_ head: HTTPRequestHead, initialBody: Data) {
         guard let server else {
             cleanup()
+            return
+        }
+
+        if head.method == "GET", head.path == "/api/v1/protocol" {
+            guard head.headers["authorization"] == nil,
+                  head.headers["transfer-encoding"] == nil,
+                  (head.headers["content-length"] ?? "0") == "0", initialBody.isEmpty else {
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .protoBadRequest, message: "Probe must be anonymous and empty.")))
+                return
+            }
+            struct Probe: Encodable {
+                let protocol_version = "v1"
+                let generation = 2
+                let features = ["host_license", "session_owner", "fs"]
+            }
+            sendHTTPAndClose(HTTPResponseBuilder.json(Probe(), statusCode: 200))
+            return
+        }
+        guard head.headers["x-sundeck-generation"] == "2" else {
+            server.onGenerationMismatch?()
+            sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                code: .protoUnsupportedVersion, message: "Update the Windows companion.", retryable: false)))
             return
         }
 

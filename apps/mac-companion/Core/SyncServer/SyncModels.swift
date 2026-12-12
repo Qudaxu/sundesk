@@ -243,7 +243,6 @@ public struct PairResponse: Codable, Equatable, Sendable {
     public let serverName: String
     public let certSHA256: String
     public let protocolVersion: String
-    public let licenseKey: String?
     public let capabilities: SyncCapabilities
     public let networkProfile: NetworkProfile?
 
@@ -254,7 +253,6 @@ public struct PairResponse: Codable, Equatable, Sendable {
         case serverName = "server_name"
         case certSHA256 = "cert_sha256"
         case protocolVersion = "protocol_version"
-        case licenseKey = "license_key"
         case capabilities
         case networkProfile = "network_profile"
     }
@@ -265,7 +263,6 @@ public struct PairResponse: Codable, Equatable, Sendable {
         serverName: String,
         certSHA256: String,
         protocolVersion: String = SyncProtocolConstants.protocolVersion,
-        licenseKey: String? = nil,
         capabilities: SyncCapabilities = SyncCapabilities(),
         networkProfile: NetworkProfile? = nil
     ) {
@@ -275,7 +272,6 @@ public struct PairResponse: Codable, Equatable, Sendable {
         self.serverName = serverName
         self.certSHA256 = certSHA256
         self.protocolVersion = protocolVersion
-        self.licenseKey = licenseKey
         self.capabilities = capabilities
         self.networkProfile = networkProfile
     }
@@ -288,11 +284,6 @@ public struct PairResponse: Codable, Equatable, Sendable {
         try container.encode(serverName, forKey: .serverName)
         try container.encode(certSHA256, forKey: .certSHA256)
         try container.encode(protocolVersion, forKey: .protocolVersion)
-        if let licenseKey {
-            try container.encode(licenseKey, forKey: .licenseKey)
-        } else {
-            try container.encodeNil(forKey: .licenseKey)
-        }
         try container.encode(capabilities, forKey: .capabilities)
         try container.encodeIfPresent(networkProfile, forKey: .networkProfile)
     }
@@ -305,7 +296,6 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
     public let serverVersion: String
     public let protocolVersion: String
     public let licenseTier: String
-    public let licenseKey: String?
     public let virtualDisplayActive: Bool
     public let activeDisplayId: Int?
     public let capabilities: SyncCapabilities
@@ -318,7 +308,6 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         case serverVersion = "server_version"
         case protocolVersion = "protocol_version"
         case licenseTier = "license_tier"
-        case licenseKey = "license_key"
         case virtualDisplayActive = "virtual_display_active"
         case activeDisplayId = "active_display_id"
         case capabilities
@@ -331,7 +320,6 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         serverVersion: String = SunDeckVersion.current,
         protocolVersion: String = SyncProtocolConstants.protocolVersion,
         licenseTier: String = "free",
-        licenseKey: String? = nil,
         virtualDisplayActive: Bool,
         activeDisplayId: Int?,
         capabilities: SyncCapabilities = SyncCapabilities(),
@@ -343,7 +331,6 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         self.serverVersion = serverVersion
         self.protocolVersion = protocolVersion
         self.licenseTier = licenseTier
-        self.licenseKey = licenseKey
         self.virtualDisplayActive = virtualDisplayActive
         self.activeDisplayId = activeDisplayId
         self.capabilities = capabilities
@@ -358,11 +345,6 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         try container.encode(serverVersion, forKey: .serverVersion)
         try container.encode(protocolVersion, forKey: .protocolVersion)
         try container.encode(licenseTier, forKey: .licenseTier)
-        if let licenseKey {
-            try container.encode(licenseKey, forKey: .licenseKey)
-        } else {
-            try container.encodeNil(forKey: .licenseKey)
-        }
         try container.encode(virtualDisplayActive, forKey: .virtualDisplayActive)
         if let activeDisplayId {
             try container.encode(activeDisplayId, forKey: .activeDisplayId)
@@ -1533,20 +1515,17 @@ public extension IPCErrorCode {
 
 public struct SyncLicenseInfo: Equatable, Sendable {
     public let tier: String
-    public let licenseKey: String?
     public let capabilities: SyncCapabilities
     public let maxControllers: Int?
     public let strictGateEnforced: Bool
 
     public init(
         tier: String = "free",
-        licenseKey: String? = nil,
         capabilities: SyncCapabilities = SyncCapabilities(),
         maxControllers: Int? = nil,
         strictGateEnforced: Bool = false
     ) {
         self.tier = tier
-        self.licenseKey = licenseKey
         self.capabilities = capabilities
         self.maxControllers = maxControllers
         self.strictGateEnforced = strictGateEnforced

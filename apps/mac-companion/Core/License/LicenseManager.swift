@@ -463,30 +463,13 @@ public final class LicenseManager: @unchecked Sendable {
         return snap
     }
 
-    /// Returns the raw signed license key ONLY when the license is currently valid (not expired/tampered).
-    public func activeLicenseKeyForDistribution() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .valid = validationState else {
-            return nil
-        }
-        return storedRawKey
-    }
-
     public func syncLicenseInfo() -> SyncLicenseInfo {
         lock.lock()
         let snap = makeSnapshotLocked()
-        let shareableKey: String? = {
-            if case .valid = validationState {
-                return storedRawKey
-            }
-            return nil
-        }()
         lock.unlock()
 
         return SyncLicenseInfo(
             tier: snap.effectiveTier.rawValue,
-            licenseKey: shareableKey,
             capabilities: snap.entitlements.toSyncCapabilities(),
             maxControllers: snap.entitlements.maxControllers,
             strictGateEnforced: snap.entitlements.strictGateEnforced

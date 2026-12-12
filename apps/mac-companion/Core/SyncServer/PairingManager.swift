@@ -48,7 +48,6 @@ public final class PairingManager: @unchecked Sendable {
     private let certSHA256: String
     private let logger: StructuredLogger?
     private let now: () -> Date
-    private let licenseKeyProvider: (@Sendable () -> String?)?
     private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
     private let remoteAccessIntentProvider: (@Sendable () -> Bool)?
 
@@ -75,7 +74,6 @@ public final class PairingManager: @unchecked Sendable {
         certSHA256: String,
         logger: StructuredLogger? = nil,
         now: @escaping () -> Date = { Date() },
-        licenseKeyProvider: (@Sendable () -> String?)? = nil,
         licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil,
         remoteAccessIntentProvider: (@Sendable () -> Bool)? = nil
     ) {
@@ -85,7 +83,6 @@ public final class PairingManager: @unchecked Sendable {
         self.certSHA256 = certSHA256
         self.logger = logger
         self.now = now
-        self.licenseKeyProvider = licenseKeyProvider
         self.licenseInfoProvider = licenseInfoProvider
         self.remoteAccessIntentProvider = remoteAccessIntentProvider
         loadFromDisk()
@@ -213,7 +210,6 @@ public final class PairingManager: @unchecked Sendable {
 
         let licenseInfo = licenseInfoProvider?() ?? SyncLicenseInfo(
             tier: "free",
-            licenseKey: licenseKeyProvider?(),
             capabilities: SyncCapabilities(),
             maxControllers: nil
         )
@@ -274,7 +270,6 @@ public final class PairingManager: @unchecked Sendable {
             serverId: serverId,
             serverName: serverName,
             certSHA256: certSHA256,
-            licenseKey: licenseInfo.licenseKey ?? licenseKeyProvider?(),
             capabilities: licenseInfo.capabilities,
             networkProfile: NetworkAddressDiscovery.buildNetworkProfile(
                 remoteAccessIntent: remoteAccessIntentProvider?()

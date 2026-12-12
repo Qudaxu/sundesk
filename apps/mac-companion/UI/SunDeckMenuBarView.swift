@@ -86,6 +86,11 @@ struct SunDeckMenuBarView: View {
         // Status header + real-time Virtual Display spec line (no polling flicker; updates only on state change)
         Text(statusHeaderText)
         Text(virtualDisplayStatusText)
+        if model.controllerUpdateNeeded {
+            Button(t("Update the Windows companion · Dismiss", zh: "请更新 Windows 控制伴侣 · 知道了")) {
+                model.controllerUpdateNeeded = false
+            }
+        }
 
         if !model.diagnostics.permissions.allGranted {
             Button(t("Grant macOS Permissions…", zh: "需要开启系统权限…")) {

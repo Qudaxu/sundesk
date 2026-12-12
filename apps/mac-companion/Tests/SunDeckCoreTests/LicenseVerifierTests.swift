@@ -196,7 +196,7 @@ final class LicenseVerifierTests: XCTestCase {
         XCTAssertTrue(softSnap.entitlements.fileUpload)
         XCTAssertNil(softSnap.entitlements.maxControllers)
 
-        // 3) SyncServer distributes license_key via PairingManager & buildStatusResponse().
+        // 3) Pairing only discloses entitlements.
         let pairingManager = PairingManager(
             storageURL: tmpDir.appendingPathComponent("paired.json"),
             serverId: "7c9e6679-7425-40de-944b-e07fc1f90ae7",
@@ -217,7 +217,7 @@ final class LicenseVerifierTests: XCTestCase {
         guard case .success(let pairResp) = pairRes else {
             return XCTFail("Expected pair success")
         }
-        XCTAssertEqual(pairResp.licenseKey, Self.v1PerpetualPro)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(pairResp), as: UTF8.self).contains("license_key"))
         XCTAssertTrue(pairResp.capabilities.fileUpload)
     }
 
@@ -328,7 +328,7 @@ final class LicenseVerifierTests: XCTestCase {
         XCTAssertFalse(snap.entitlements.fileUpload)
         XCTAssertFalse(snap.entitlements.fileDownload)
         XCTAssertTrue(snap.entitlements.strictGateEnforced)
-        XCTAssertNil(manager.syncLicenseInfo().licenseKey)
+        XCTAssertFalse(manager.syncLicenseInfo().capabilities.fileUpload)
 
         // Import valid SUNDECK1 lifetime key -> immediately unlocks all features.
         let importResult = manager.importKey(Self.v1PerpetualPro)
@@ -347,7 +347,7 @@ final class LicenseVerifierTests: XCTestCase {
         XCTAssertTrue(snap.entitlements.fileUpload)
         XCTAssertTrue(snap.entitlements.fileDownload)
         XCTAssertFalse(snap.entitlements.strictGateEnforced)
-        XCTAssertEqual(manager.syncLicenseInfo().licenseKey, Self.v1PerpetualPro)
+        XCTAssertEqual(manager.syncLicenseInfo().tier, "pro")
 
         // Clearing license on Day 8 immediately returns to expired state.
         manager.clearLicense()

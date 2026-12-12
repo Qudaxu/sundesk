@@ -40,7 +40,7 @@ private enum LoopbackPinnedHTTP {
         conn.start(queue: queue)
         _ = readySem.wait(timeout: .now() + 5.0)
 
-        var reqText = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n"
+        var reqText = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SunDeck-Generation: 2\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n"
         for (k, v) in headers { reqText += "\(k): \(v)\r\n" }
         reqText += "\r\n"
         var reqData = Data(reqText.utf8)

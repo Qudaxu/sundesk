@@ -16,6 +16,7 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
     @Published var fileDropDockEnabled: Bool = UserDefaults.standard.object(forKey: "SunDeckMacFileDropDockEnabled") as? Bool ?? true
+    @Published var controllerUpdateNeeded = false
     @Published var appearancePreference: SunDeckAppearancePreference = SunDeckAppearancePreference.load()
     @Published var languagePreference: SunDeckLanguagePreference = SunDeckLanguagePreference.load()
     @Published var launchAtLoginEnabled: Bool = (SMAppService.mainApp.status == .enabled)
@@ -327,9 +328,6 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 displayStatusProvider: statusProvider,
                 remoteControlBridge: remoteBridge,
                 logger: logger,
-                licenseKeyProvider: { [weak licenseManager] in
-                    licenseManager?.activeLicenseKeyForDistribution()
-                },
                 licenseInfoProvider: { [weak licenseManager] in
                     licenseManager?.syncLicenseInfo() ?? SyncLicenseInfo()
                 },
@@ -343,6 +341,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             )
+            sync.onGenerationMismatch = { [weak self] in
+                Task { @MainActor [weak self] in self?.model.controllerUpdateNeeded = true }
+            }
             sync.onSnapshotChange = { [weak self] snapshot in
                 Task { @MainActor [weak self] in
                     guard let self else { return }

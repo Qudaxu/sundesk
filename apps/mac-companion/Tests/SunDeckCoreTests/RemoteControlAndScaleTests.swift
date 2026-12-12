@@ -202,7 +202,6 @@ final class RemoteControlAndScaleTests: XCTestCase {
         let clipBox = BoolBox()
         let license = SyncLicenseInfo(
             tier: "pro",
-            licenseKey: nil,
             capabilities: SyncCapabilities(),
             strictGateEnforced: true
         )
