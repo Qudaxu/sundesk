@@ -1836,6 +1836,9 @@ public struct SyncServerSnapshot: Equatable, Sendable {
     public var remoteDataPaused: Bool
     public var connectedClientCount: Int
     public var connectedClientIds: Set<String>
+    public var viewingClientId: String?
+    public var videoStatusUnverified: Bool
+    public var clipboardClientId: String?
     public var pairedClients: [PairedClientSummary]
     public var activePin: String?
     public var pinExpiresAt: Date?
@@ -1854,6 +1857,9 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         remoteDataPaused: Bool = false,
         connectedClientCount: Int = 0,
         connectedClientIds: Set<String> = [],
+        viewingClientId: String? = nil,
+        videoStatusUnverified: Bool = false,
+        clipboardClientId: String? = nil,
         pairedClients: [PairedClientSummary] = [],
         activePin: String? = nil,
         pinExpiresAt: Date? = nil,
@@ -1871,6 +1877,9 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         self.remoteDataPaused = remoteDataPaused
         self.connectedClientCount = connectedClientCount
         self.connectedClientIds = connectedClientIds
+        self.viewingClientId = viewingClientId
+        self.videoStatusUnverified = videoStatusUnverified
+        self.clipboardClientId = clipboardClientId
         self.pairedClients = pairedClients
         self.activePin = activePin
         self.pinExpiresAt = pinExpiresAt
