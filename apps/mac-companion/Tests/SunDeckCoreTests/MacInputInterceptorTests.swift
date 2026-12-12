@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import XCTest
 @testable import SunDeckCore
@@ -77,6 +78,40 @@ final class MacInputInterceptorTests: XCTestCase {
             accessibilityTrustedProvider: { trusted.value },
             permissionPollInterval: pollInterval
         )
+    }
+
+    func testOnlySunshineHotkeyEmitsRemoteFeedback() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let interceptor = MacInputInterceptor(
+            logger: StructuredLogger(logFileURL: directory.appendingPathComponent("input.log")),
+            store: MacInputPreferencesStore(fileURL: directory.appendingPathComponent("input.json")),
+            processTracker: SunshineProcessTracker(processNameResolver: { $0 == 123 ? "sunshine" : nil })
+        )
+        let feedback = EventRecorder()
+        interceptor.onRemoteHotkey = { result in
+            if case .pauseToggled(let paused) = result {
+                feedback.append(paused ? "paused" : "resumed")
+            }
+        }
+
+        func pauseChord(pid: Int64) throws -> CGEvent {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: MacVirtualKey.p, keyDown: true))
+            event.flags = [.maskControl, .maskAlternate]
+            event.setIntegerValueField(.eventSourceUnixProcessID, value: pid)
+            return event
+        }
+
+        let local = try pauseChord(pid: 456)
+        XCTAssertNotNil(interceptor.handleCGEvent(type: .keyDown, event: local))
+        let synthetic = try pauseChord(pid: 123)
+        synthetic.setIntegerValueField(.eventSourceUserData, value: MacInputInterceptor.sunDeckEventMagic)
+        XCTAssertNotNil(interceptor.handleCGEvent(type: .keyDown, event: synthetic))
+        XCTAssertTrue(feedback.events.isEmpty)
+        let remote = try pauseChord(pid: 123)
+        XCTAssertNil(interceptor.handleCGEvent(type: .keyDown, event: remote))
+        XCTAssertEqual(feedback.events, ["paused"])
+        XCTAssertTrue(interceptor.currentSnapshot().isPaused)
     }
 
     func testAutoStartsTapWhenAccessibilityPermissionBecomesGranted() throws {

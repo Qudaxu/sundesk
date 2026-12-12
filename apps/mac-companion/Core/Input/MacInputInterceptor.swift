@@ -77,6 +77,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
         return source
     }()
 
+    public var onRemoteHotkey: (@Sendable (MacHotkeyEvent) -> Void)?
     public var onStateChange: (@Sendable (MacInputStateSnapshot) -> Void)?
 
     public init(
@@ -420,12 +421,12 @@ public final class MacInputInterceptor: @unchecked Sendable {
             (1 << CGEventType.rightMouseUp.rawValue) |
             (1 << CGEventType.leftMouseDragged.rawValue)
 
-        let callback: CGEventTapCallBack = { proxy, type, event, userInfo in
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else {
                 return Unmanaged.passUnretained(event)
             }
             let interceptor = Unmanaged<MacInputInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
-            return interceptor.handleCGEvent(proxy: proxy, type: type, event: event)
+            return interceptor.handleCGEvent(type: type, event: event)
         }
 
         guard let tap = CGEvent.tapCreate(
@@ -476,8 +477,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
         return true
     }
 
-    private func handleCGEvent(
-        proxy: CGEventTapProxy,
+    func handleCGEvent(
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
@@ -572,6 +572,10 @@ public final class MacInputInterceptor: @unchecked Sendable {
                 "paused": .bool(paused)
             ])
             notifyStateChange()
+        }
+
+        if decision.hotkey != .none {
+            onRemoteHotkey?(decision.hotkey)
         }
 
         switch decision.action {

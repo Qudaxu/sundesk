@@ -1,7 +1,5 @@
 import AppKit
 import Combine
-import CoreImage
-import CoreImage.CIFilterBuiltins
 import SunDeckCore
 import SwiftUI
 
@@ -23,17 +21,25 @@ public enum OnboardingStep: Int, CaseIterable, Identifiable {
     }
 }
 
-private enum PairingPathTab: String, CaseIterable, Identifiable {
-    case anyMoonlight
-    case windowsCompanion
-
-    var id: String { rawValue }
+private enum FirstPictureStep: String {
+    case pair
+    case test
+    case confirmed
 }
 
 @MainActor
 final class OnboardingWindowController {
     private var window: NSWindow?
     private let selectedStepModel = OnboardingStepState()
+    private static let resumeStepKey = "SunDeckOnboardingResumeStep"
+
+    static func savedStep() -> OnboardingStep {
+        OnboardingStep(rawValue: UserDefaults.standard.integer(forKey: resumeStepKey)) ?? .intent
+    }
+
+    static func saveStep(_ step: OnboardingStep) {
+        UserDefaults.standard.set(step.rawValue, forKey: resumeStepKey)
+    }
 
     func show(model: SunDeckCompanionModel, delegate: SunDeckAppDelegate, initialStep: OnboardingStep = .intent) {
         selectedStepModel.step = initialStep
@@ -128,15 +134,17 @@ private struct OnboardingWindowView: View {
     @State private var existingUser: String = ""
     @State private var existingPass: String = ""
     @State private var setupStartedOnce = false
-    @State private var sessionBaselinePairedIds: Set<String> = []
-    @State private var didAutoMarkOnboarding = false
-    @State private var liveSunshineDevices: [SunshineRecognizedDevice]?
-    @State private var isPollingSunshineDevices = false
-    @State private var copiedHint: String?
     @State private var showAdvancedRollback = false
+    @State private var confirmRollback = false
+    @AppStorage("SunDeckOnboardingPreparedPreset") private var preparedPreset = ""
     @State private var rollbackFeedback: String?
     @State private var scheduledPermissionAdvance = false
-    @State private var pairingPath: PairingPathTab = .anyMoonlight
+    @AppStorage("SunDeckOnboardingDevice") private var connectionDevice: ConnectionDevice = .windows
+    @AppStorage("SunDeckOnboardingPictureStep") private var pictureStep: FirstPictureStep = .pair
+    @AppStorage("SunDeckOnboardingOffNetworkVerified") private var offNetworkVerified = false
+    @State private var pictureTestFailed = false
+    @State private var companionPairingBaseline: Set<String> = []
+    @AppStorage("SunDeckOnboardingUsesScreenSharing") private var useAppleScreenSharing = false
 
     private let pollTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
@@ -172,10 +180,9 @@ private struct OnboardingWindowView: View {
                 autoSetupStatusText = t("Preparing to check your Mac streaming environment…", zh: "准备检查本机远程环境…")
             }
             delegate.refreshSyncState()
-            sessionBaselinePairedIds = Set(model.syncState.pairedClients.map(\.id))
-            didAutoMarkOnboarding = false
+            companionPairingBaseline = Set(model.syncState.pairedClients.map(\.id))
             if stepState.step == .autoSetup && !setupStartedOnce {
-                startAutoSetupPipeline()
+                continuePreparation()
             } else if stepState.step == .pairing {
                 ensurePairingStepReady()
             }
@@ -189,21 +196,20 @@ private struct OnboardingWindowView: View {
             autoSetupStatusText = t("Preparing to check your Mac streaming environment…", zh: "准备检查本机远程环境…")
             tailscaleStatus = nil
             rollbackFeedback = nil
-            copiedHint = nil
             scheduledPermissionAdvance = false
-            sessionBaselinePairedIds = Set(model.syncState.pairedClients.map(\.id))
-            didAutoMarkOnboarding = false
-            liveSunshineDevices = nil
+            companionPairingBaseline = Set(model.syncState.pairedClients.map(\.id))
             if stepState.step == .autoSetup {
-                startAutoSetupPipeline()
+                continuePreparation()
             } else if stepState.step == .pairing {
                 ensurePairingStepReady()
             }
         }
         .onChange(of: stepState.step) { newStep in
+            guard stepState.isWindowVisible else { return }
+            OnboardingWindowController.saveStep(newStep)
             scheduledPermissionAdvance = false
             if newStep == .autoSetup && !setupStartedOnce {
-                startAutoSetupPipeline()
+                continuePreparation()
             } else if newStep == .pairing {
                 ensurePairingStepReady()
             }
@@ -272,7 +278,7 @@ private struct OnboardingWindowView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(t("How do you plan to stream from this Mac?", zh: "你主要怎么使用远程桌面？"))
                     .font(.headline)
-                Text(t("SunDeck configures optimal HiDPI virtual display and Sunshine settings automatically.", zh: "SunDeck 会自动帮你配好最佳画面参数，全程无需折腾复杂设置。"))
+                Text(t("Choose the display preset and how this Mac should be reachable.", zh: "选择画面预设以及连接这台 Mac 的方式。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -320,7 +326,7 @@ private struct OnboardingWindowView: View {
                 }
                 choiceRow(
                     title: t("Home + Away / Office Remote Access", zh: "在公司 / 外出远程连"),
-                    subtitle: t("Connect back to this Mac seamlessly from anywhere", zh: "在家里与外出时均可随时连回这台 Mac"),
+                    subtitle: t("Set up a private network and verify access from another network", zh: "设置私有网络，再从另一网络验证连接"),
                     selected: remoteIntent
                 ) {
                     remoteIntent = true
@@ -476,18 +482,17 @@ private struct OnboardingWindowView: View {
                     Text(t("Your original Sunshine configuration is backed up automatically before any change and can be restored anytime.", zh: "修改前已自动保留原始配置备份，随时可一键还原。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button(t("Restore Original Config from Backup", zh: "从备份还原原设置")) {
-                        do {
-                            try delegate.restoreSunshineBackup()
-                            autoSetupPhase = .idle
-                            autoSetupProgress = 0
-                            autoSetupStatusText = t("Original config restored. You can run Auto Setup again.", zh: "已还原原设置，可重新自动准备。")
-                            rollbackFeedback = t("Original configuration restored.", zh: "已成功还原原配置。")
-                        } catch {
-                            rollbackFeedback = error.localizedDescription
+                    Button(t("Restore configuration…", zh: "恢复配置…")) { confirmRollback = true }
+                        .disabled(autoSetupBusy || !model.diagnostics.configAudit.backupExists)
+                        .alert(t("Restore the Sunshine backup?", zh: "恢复 Sunshine 备份？"), isPresented: $confirmRollback) {
+                            Button(t("Cancel", zh: "取消"), role: .cancel) {}
+                            Button(t("Restore", zh: "恢复"), role: .destructive) { restoreSetupBackup() }
+                        } message: {
+                            Text(t(
+                                "Changes made after the backup will be replaced. Check that you can reach this Mac locally.",
+                                zh: "备份之后的更改将被覆盖。请确认可以在本机操作这台 Mac。"
+                            ))
                         }
-                    }
-                    .disabled(autoSetupBusy || !model.diagnostics.configAudit.backupExists)
                     if let rollbackFeedback {
                         Text(rollbackFeedback)
                             .font(.caption2)
@@ -602,180 +607,115 @@ private struct OnboardingWindowView: View {
         }
     }
 
-    // MARK: - Step 4: Connect Your Device (Split Path: Any Moonlight Device vs Windows Companion)
+    // MARK: - Step 4: Connect your device
 
     private var pairingStepView: some View {
-        let sync = model.syncState
-        let candidates = sync.candidateAddresses
-        let preferredAddress = candidates.first(where: { $0.kind == .lanIPv4 }) ?? candidates.first
-        let pairingURI = preferredAddress.flatMap { addr in
-            sync.activePin.map { pin in
-                NetworkAddressDiscovery.buildPairingURI(
-                    host: addr.address,
-                    port: sync.listenPort,
-                    pin: pin,
-                    certSHA256: sync.certSHA256
-                )
-            }
-        }
-
-        let sunshineDevices = liveSunshineDevices ?? model.diagnostics.configAudit.recognizedDevices
-        let deviceStatuses = DevicePairingStatusResolver.resolve(
-            sunshineDevices: sunshineDevices,
-            pairedClients: sync.pairedClients,
-            connectedClientIds: sync.connectedClientIds
-        )
-
-        return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(t("Connect Your First Device", zh: "连接你的第一台设备"))
-                    .font(.headline)
-                Text(t("SunDeck works with every official Moonlight client out of the box — plus includes a free Windows Companion.", zh: "一份 SunDeck 通吃所有官方 Moonlight 客户端，同时免费附赠 Windows 生产力伴侣。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Picker("", selection: $pairingPath) {
-                Text(t("Any Moonlight Device", zh: "任意 Moonlight 设备")).tag(PairingPathTab.anyMoonlight)
-                Text(t("Windows Companion (Free)", zh: "Windows 伴侣（免费附赠）")).tag(PairingPathTab.windowsCompanion)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-
-            if pairingPath == .anyMoonlight {
-                anyMoonlightPathView(
-                    sunshineDevices: sunshineDevices,
-                    deviceStatuses: deviceStatuses
-                )
-            } else {
-                windowsCompanionPathView(
-                    sync: sync,
-                    pairingURI: pairingURI,
-                    sunshineDevices: sunshineDevices,
-                    deviceStatuses: deviceStatuses
-                )
-            }
-        }
-    }
-
-    private func anyMoonlightPathView(
-        sunshineDevices: [SunshineRecognizedDevice],
-        deviceStatuses: [RecognizedDevicePairingStatus]
-    ) -> some View {
-        let isStreamingDisplay = model.displayState.activeDisplayId != nil && !model.displayState.isStandby
-        return VStack(alignment: .leading, spacing: 12) {
-            // Built-in 4-digit Sunshine PIN approval box (zero Sunshine WebUI)
-            SunshinePinApprovalCard(model: model, delegate: delegate, compact: true) {
-                refreshSunshineClientsIfNeeded()
-                if !didAutoMarkOnboarding {
-                    didAutoMarkOnboarding = true
-                    delegate.markOnboardingCompleted()
-                }
-            }
-
-            // Live HiDPI Virtual Display verification strip
-            HStack(spacing: 10) {
-                Image(systemName: isStreamingDisplay ? "checkmark.circle.fill" : "display")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isStreamingDisplay ? SDTheme.success : .secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(VirtualDisplayStatusFormatter.menuBarStatusLine(for: model.displayState, language: lang))
-                        .font(.caption.weight(.medium))
-                    Text(isStreamingDisplay
-                         ? t("Dynamic HiDPI virtual display is live and matched to your Moonlight client.", zh: "动态 HiDPI 虚拟屏已生效并自动匹配你的 Moonlight 设备。")
-                         : t("Start a stream in Moonlight (iPad / Steam Deck / MacBook / Apple TV / Android) to verify automatic HiDPI virtual display creation.", zh: "在任意 Moonlight 客户端发起串流，此处会实时亮绿灯显示动态 HiDPI 虚拟屏规格。"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(12)
-            .background(isStreamingDisplay ? SDTheme.success.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
-            .cornerRadius(10)
-
-            recognizedDevicesCard(
-                sunshineDevices: sunshineDevices,
-                deviceStatuses: deviceStatuses,
-                showWindowsHint: false
-            )
-        }
-    }
-
-    private func windowsCompanionPathView(
-        sync: SyncServerSnapshot,
-        pairingURI: String?,
-        sunshineDevices: [SunshineRecognizedDevice],
-        deviceStatuses: [RecognizedDevicePairingStatus]
-    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(remoteIntent
-                 ? t("Open SunDeck for Windows (free bonus companion) to unlock the floating dock, bidirectional clipboard, 4 GiB file transfer, and auto 120Hz/4:4:4 preset — over LAN or Tailscale.", zh: "在 Windows 上打开免费附赠的 SunDeck 伴侣（悬浮控制坞、双向剪贴板/4 GiB 文件互传、120Hz/4:4:4 自动预设），支持同 Wi-Fi 或外出远程配对一次即可。")
-                 : t("Open SunDeck for Windows on the same Wi-Fi — it discovers this Mac automatically. Enter the 6-digit code below or paste the one-click pairing link.", zh: "在同 Wi-Fi 下打开 Windows 端 SunDeck 会自动发现这台 Mac，输入下方 6 位数字或粘贴一键配对口令即可完成配对。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            VStack(spacing: 10) {
-                if let pin = sync.activePin {
-                    Text(pin)
-                        .font(.system(size: 32, weight: .semibold, design: .monospaced))
-                        .tracking(6)
-                } else {
-                    Text("------")
-                        .font(.system(size: 32, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
+            Text(t("Which device are you connecting from?", zh: "从哪里连接这台 Mac？")).font(.headline)
+            ConnectionDevicePicker(device: $connectionDevice, language: lang)
+                .onChange(of: connectionDevice) { _ in
+                    pictureStep = .pair
+                    pictureTestFailed = false
+                    offNetworkVerified = false
+                    useAppleScreenSharing = false
+                    ensurePairingStepReady()
                 }
 
-                HStack(spacing: 12) {
-                    Button(t("Refresh Code", zh: "刷新配对码")) {
-                        delegate.refreshPairingPin()
-                    }
-                    .controlSize(.small)
+            if connectionDevice == .macBook && pictureStep == .pair {
+                Button(t("Use Apple Screen Sharing on the same network", zh: "在同一网络使用 Apple 屏幕共享")) {
+                    useAppleScreenSharing = true
+                    pictureStep = .test
+                }
+            }
 
-                    if let pairingURI {
-                        Button(t("Copy Pairing Link", zh: "复制一键配对口令")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(pairingURI, forType: .string)
-                            copiedHint = t("Copied one-click pairing link", zh: "已复制一键配对口令")
+            if pictureStep == .pair {
+                if connectionDevice == .windows {
+                    WindowsPairingCodeView(model: model, delegate: delegate)
+                    if !model.syncState.pairedClients.isEmpty {
+                        Button(t("This Windows controller is already paired", zh: "这台 Windows 控制伴侣已配对")) {
+                            pictureStep = .test
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    }
+                } else {
+                    SunshinePinApprovalCard(model: model, delegate: delegate, compact: true, focusesPIN: true) {
+                        pictureStep = .test
+                    }
+                    Button(t("This Moonlight device is already paired", zh: "这台 Moonlight 设备已配对")) {
+                        pictureStep = .test
                     }
                 }
-
-                if let copiedHint {
-                    Text(copiedHint)
-                        .font(.caption2)
-                        .foregroundStyle(.green)
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .cornerRadius(10)
-
-            if let pairingURI, let qrImage = generateQRCode(from: pairingURI) {
-                HStack(spacing: 14) {
-                    Image(nsImage: qrImage)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 88, height: 88)
-                        .background(Color.white)
-                        .cornerRadius(6)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(t("Not auto-discovered on Wi-Fi?", zh: "若同 Wi-Fi 下未能自动发现"))
-                            .font(.caption.weight(.medium))
-                        Text(t("Click \"Copy Pairing Link\" above and paste it into SunDeck on Windows for TLS-pinned pairing.", zh: "可点击上方“复制一键配对口令”，粘贴到 Windows 端即可安全配对。"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+            } else if pictureStep == .test {
+                firstPictureTest
+            } else {
+                Label(t("Picture checked by you", zh: "你已确认画面"), systemImage: "checkmark.circle")
+                if !useAppleScreenSharing {
+                    Toggle(t(
+                        "I also checked the picture on another network",
+                        zh: "我已在另一网络验证画面"
+                    ), isOn: $offNetworkVerified)
+                    Text(t(
+                        "Try connecting through a phone hotspot before relying on this Mac away from home.",
+                        zh: "外出使用前，请先用手机热点试连一次。"
+                    ))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 }
             }
 
-            recognizedDevicesCard(
-                sunshineDevices: sunshineDevices,
-                deviceStatuses: deviceStatuses,
-                showWindowsHint: true
-            )
+            if connectionDevice != .windows {
+                DisclosureGroup(t("Direct connection guide", zh: "直连指南")) {
+                    DirectConnectionGuide(language: lang, device: connectionDevice)
+                        .padding(.top, 7)
+                }
+            }
+        }
+    }
+
+    private var firstPictureTest: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(t("Check your first picture", zh: "验证首个画面")).font(.headline)
+            if useAppleScreenSharing {
+                Text(t(
+                    "Open Screen Sharing on your MacBook, connect to this Mac, and check that you can read and interact with the desktop.",
+                    zh: "在 MacBook 上打开「屏幕共享」并连接这台 Mac，确认桌面可读且可以操作。"
+                ))
+            } else {
+                Text(connectionDevice == .windows
+                     ? t("Open this Mac from your Windows controller. If Moonlight asks for four digits, approve them below.", zh: "在 Windows 控制伴侣中打开这台 Mac。若 Moonlight 显示四位码，请在下方审批。")
+                     : t("Open this Mac in Moonlight and start Desktop. Check that text is readable and the desktop responds.", zh: "在 Moonlight 中打开这台 Mac 并启动 Desktop，确认文字清晰、桌面可以操作。"))
+                if connectionDevice == .windows {
+                    DisclosureGroup(t("Approve Moonlight’s four-digit code", zh: "审批 Moonlight 四位码")) {
+                        SunshinePinApprovalCard(model: model, delegate: delegate, compact: true, focusesPIN: true)
+                            .padding(.top, 7)
+                    }
+                }
+            }
+
+            if pictureTestFailed {
+                Text(t(
+                    "Check that the client can reach this Mac and that Sunshine is running for Moonlight. Fix any missing Screen Recording permissions and retry this picture check.",
+                    zh: "检查客户端能否访问这台 Mac。使用 Moonlight 时确认 Sunshine 正在运行，修复缺少的屏幕录制权限后重试画面。"
+                ))
+                .foregroundStyle(.secondary)
+                Button(t("Check permissions", zh: "检查权限")) { stepState.step = .permissions }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack { pictureTestButtons }
+                VStack(alignment: .leading) { pictureTestButtons }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pictureTestButtons: some View {
+        Button(t("Picture is clear and responsive", zh: "画面清晰且可以操作")) {
+            pictureStep = .confirmed
+        }
+        .buttonStyle(.borderedProminent)
+        Button(t("Troubleshoot picture", zh: "排查画面问题")) {
+            delegate.refreshDiagnostics()
+            pictureTestFailed = true
         }
     }
 
@@ -791,9 +731,9 @@ private struct OnboardingWindowView: View {
                 }
             }
 
-            if stepState.step == .permissions {
-                Button(t("Later", zh: "稍后处理")) {
-                    delegate.skipOnboarding()
+            if stepState.step == .permissions || stepState.step == .pairing {
+                Button(t("Continue later", zh: "稍后继续")) {
+                    OnboardingWindowController.saveStep(stepState.step)
                     onCloseWindow()
                 }
             } else if stepState.step != .pairing {
@@ -811,6 +751,7 @@ private struct OnboardingWindowView: View {
                     onCloseWindow()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(pictureStep != .confirmed)
             } else {
                 Button(t("Next", zh: "下一步")) {
                     if let next = OnboardingStep(rawValue: stepState.step.rawValue + 1) {
@@ -827,6 +768,49 @@ private struct OnboardingWindowView: View {
     }
 
     // MARK: - Automation Pipeline & Polling
+
+    private var preparationSelection: String {
+        "\(qualityPreset.rawValue):\(remoteIntent)"
+    }
+
+    private func continuePreparation() {
+        guard preparedPreset == preparationSelection,
+              model.diagnostics.configAudit.isOfficePresetComplete,
+              model.diagnostics.sunshine.isRunning else {
+            startAutoSetupPipeline()
+            return
+        }
+
+        setupStartedOnce = true
+        if remoteIntent {
+            autoSetupPhase = .installingTailscale
+            Task { @MainActor in
+                let status = await delegate.dependencyInstaller.detectTailscaleStatus()
+                tailscaleStatus = status
+                if status.isReady {
+                    finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"))
+                } else {
+                    autoSetupPhase = .idle
+                    startAutoSetupPipeline()
+                }
+            }
+        } else {
+            finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"))
+        }
+    }
+
+    private func restoreSetupBackup() {
+        do {
+            try delegate.restoreSunshineBackup()
+            preparedPreset = ""
+            autoSetupPhase = .idle
+            autoSetupProgress = 0
+            autoSetupStatusText = t("Configuration restored. Run setup again to reapply the preset.", zh: "已恢复原配置。如需重新应用预设，可再次运行配置向导。")
+            rollbackFeedback = t("Configuration restored.", zh: "已恢复配置。")
+        } catch {
+            rollbackFeedback = t("Restore failed. Check the log preview in Engine Hub.", zh: "恢复失败，请在引擎中枢查看日志预览。")
+        }
+    }
 
     private func startAutoSetupPipeline() {
         guard !autoSetupBusy else { return }
@@ -1013,6 +997,7 @@ private struct OnboardingWindowView: View {
             return
         }
         autoSetupPhase = .ready
+        preparedPreset = preparationSelection
         autoSetupProgress = 1.0
         autoSetupStatusText = message
     }
@@ -1047,14 +1032,10 @@ private struct OnboardingWindowView: View {
                 }
             }
         case .pairing:
-            if model.syncState.activePin == nil && model.syncState.pairingLockedUntil == nil {
-                delegate.refreshPairingPin()
-            }
-            refreshSunshineClientsIfNeeded()
-            let currentPairedIds = Set(model.syncState.pairedClients.map(\.id))
-            if !currentPairedIds.subtracting(sessionBaselinePairedIds).isEmpty && !didAutoMarkOnboarding {
-                didAutoMarkOnboarding = true
-                delegate.markOnboardingCompleted()
+            let pairedIds = Set(model.syncState.pairedClients.map(\.id))
+            if connectionDevice == .windows, pictureStep == .pair,
+               !pairedIds.subtracting(companionPairingBaseline).isEmpty {
+                pictureStep = .test
             }
         default:
             break
@@ -1062,141 +1043,11 @@ private struct OnboardingWindowView: View {
     }
 
     private func ensurePairingStepReady() {
-        if model.syncState.activePin == nil && model.syncState.pairingLockedUntil == nil {
-            delegate.refreshPairingPin()
-        }
-        refreshSunshineClientsIfNeeded()
-    }
-
-    private func refreshSunshineClientsIfNeeded() {
-        guard !isPollingSunshineDevices else { return }
-        guard model.diagnostics.sunshine.isRunning else {
-            liveSunshineDevices = nil
-            return
-        }
-        isPollingSunshineDevices = true
-        Task { @MainActor in
-            defer { isPollingSunshineDevices = false }
-            switch await delegate.sunshineAPIClient.listPairedClients() {
-            case .success(let devices):
-                if liveSunshineDevices != devices {
-                    liveSunshineDevices = devices
-                }
-            case .failure:
-                if liveSunshineDevices != nil {
-                    liveSunshineDevices = nil
-                }
-            }
-        }
+        delegate.refreshSyncState()
+        companionPairingBaseline = Set(model.syncState.pairedClients.map(\.id))
     }
 
     // MARK: - Subviews
-
-    private func recognizedDevicesCard(
-        sunshineDevices: [SunshineRecognizedDevice],
-        deviceStatuses: [RecognizedDevicePairingStatus],
-        showWindowsHint: Bool
-    ) -> some View {
-        let recognizedCount = deviceStatuses.filter(\.recognizedBySunshine).count
-        let unpairedSunshineCount = deviceStatuses.filter { $0.recognizedBySunshine && !$0.sunDeckState.isPaired }.count
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(t("Recognized Moonlight & SunDeck Devices", zh: "当前 Sunshine 已识别设备与 SunDeck 配对情况"))
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                Text(recognizedCount == 0
-                     ? t("No Sunshine devices yet", zh: "Sunshine 暂无设备")
-                     : t("\(recognizedCount) recognized", zh: "Sunshine 已识别 \(recognizedCount) 台"))
-                    .font(.caption2)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-
-            if deviceStatuses.isEmpty {
-                Text(showWindowsHint
-                     ? t("No paired devices yet. Open SunDeck on Windows and enter the 6-digit code above.", zh: "当前 Sunshine 尚未识别到配对设备。请在控制端打开 SunDeck 输入上方 6 位配对码完成配对。")
-                     : t("No Moonlight devices paired yet. Approve your first 4-digit Moonlight PIN above.", zh: "当前 Sunshine 尚未识别到配对设备。请在上方审批你的第一个 Moonlight 4 位配对码。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(deviceStatuses) { item in
-                        recognizedDeviceRow(item)
-                    }
-                }
-
-                if showWindowsHint && unpairedSunshineCount > 0 {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Text(t("Recognized by Sunshine, not yet paired with Windows Companion. Enter the 6-digit code above on Windows if needed.", zh: "Sunshine 画面服务已识别上述未配对设备，但尚未完成 SunDeck 配对；请在对应设备上输入上方 6 位配对码。"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 2)
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
-    }
-
-    private func recognizedDeviceRow(_ item: RecognizedDevicePairingStatus) -> some View {
-        let statusVisual = sunDeckStatusPresentation(for: item.sunDeckState)
-
-        return HStack(spacing: 10) {
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 13))
-                .foregroundStyle(statusVisual.color)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(item.recognizedBySunshine
-                     ? t("Paired in Sunshine", zh: "Sunshine 已识别")
-                     : t("Pending first Moonlight stream", zh: "Sunshine 待首次串流配对"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            HStack(spacing: 4) {
-                Image(systemName: statusVisual.icon)
-                    .font(.caption2)
-                Text(statusVisual.label)
-                    .font(.caption.weight(.medium))
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .foregroundStyle(statusVisual.color)
-            .background(statusVisual.color.opacity(0.12))
-            .clipShape(Capsule())
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.primary.opacity(0.035))
-        .cornerRadius(8)
-    }
-
-    private func sunDeckStatusPresentation(
-        for state: SunDeckDevicePairState
-    ) -> (label: String, icon: String, color: Color) {
-        switch state {
-        case .unpaired:
-            return (t("Moonlight Only", zh: "仅 Moonlight"), "display", .secondary)
-        case .pairedConnected:
-            return (t("Companion · Online", zh: "SunDeck 已配对 · 在线"), "checkmark.circle.fill", .green)
-        case .pairedOffline:
-            return (t("Companion · Offline", zh: "SunDeck 已配对 · 未在线"), "checkmark.circle", .accentColor)
-        }
-    }
 
     private func choiceRow(title: String, subtitle: String, selected: Bool, onSelect: @escaping () -> Void) -> some View {
         Button(action: onSelect) {
@@ -1270,7 +1121,4 @@ private struct OnboardingWindowView: View {
         .cornerRadius(10)
     }
 
-    private func generateQRCode(from text: String) -> NSImage? {
-        SDQRCodeGenerator.makeImage(from: text, size: 140)
-    }
 }
