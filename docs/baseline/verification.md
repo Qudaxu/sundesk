@@ -8,7 +8,7 @@
 | 同上 | `swift test --package-path apps/mac-cli`，环境变量及 IPC | 3 项通过，0 失败 |
 | 同上 | `python3 scripts/verify-license-pubkey-sync.py` | 两端默认公钥一致 |
 | 同一 Mac，Node 20.20.2，npm 10.8.2 | `cd apps/win-companion/frontend && npm ci && npm run build && node --test tests/onboarding-tailscale.test.mjs` | 构建成功，7 项通过。首次漏装依赖失败，安装后重跑通过 |
-| 隔离的 Mac 测试机 | `bash scripts/test-m1-mac.sh`，检查 CLI 与真实显示创建、恢复 | 待测。会改变显示状态，避免与正在进行的 Moonlight 实测并行 |
+| 同一无头 Mac，已有 beta 运行 | `SUNDECK_DISABLE_ONBOARDING_AUTO=1 SUNDECK_LOG_DIR="$(mktemp -d)" bash scripts/test-m1-mac.sh`，检查 CLI 与真实显示创建、恢复 | 未通过。Swift 测试和 CLI 退出码 0 / 3 / 2 通过，第 4 步等待独立 IPC 套接字约 4 秒超时。详见[T02 诊断](stream-matrix.md#m1)。需在无现有会话的隔离机复测 |
 | Windows x64，VS C++、Ninja、CMake ≥3.25、VCPKG_ROOT、Node | 先按上行前端步骤安装依赖，从仓库根执行 `powershell -File scripts/build-win.ps1 -SkipInstall`，期望构建及 Catch2/CTest 通过 | 当前只有 Mac，未测 MSVC、DPAPI、WebView2、真实焦点和跨机串流 |
 
 ## 脱敏与重放
