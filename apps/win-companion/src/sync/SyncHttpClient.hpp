@@ -12,6 +12,7 @@
 #include <boost/asio/io_context.hpp>
 
 #include "sync/CredentialStore.hpp"
+#include "sync/FileBrowseProtocol.hpp"
 #include "sync/FileDownloadReceiver.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
@@ -42,6 +43,19 @@ public:
         const SyncCredentials& credentials,
         const std::string& pin,
         const std::string& clientName);
+    // The caller captures the active connection generation. Each request owns a
+    // separate client instance and uses the same paired token and pin throughout.
+    [[nodiscard]] std::vector<FsRoot> FsRoots(
+        const SyncCredentials& credentials, const std::function<bool()>& targetStillCurrent);
+    [[nodiscard]] std::vector<FsEntry> FsList(
+        const SyncCredentials& credentials, std::string_view root, std::string_view path, bool showHidden,
+        const std::function<bool()>& targetStillCurrent);
+    [[nodiscard]] std::vector<FsEntry> FsStatBatch(
+        const SyncCredentials& credentials, std::string_view root, const std::vector<std::string>& paths,
+        const std::function<bool()>& targetStillCurrent);
+    [[nodiscard]] FsEntry FsMkdir(
+        const SyncCredentials& credentials, std::string_view root, std::string_view path,
+        const std::function<bool()>& targetStillCurrent);
     [[nodiscard]] BlobUploadResponse UploadBlob(const SyncCredentials& credentials,
                                                 const std::vector<std::byte>& bytes,
                                                 const std::string& mime,
@@ -67,7 +81,10 @@ private:
                          const std::string& token, const std::string& contentType,
                          const std::vector<std::byte>& body,
                          const std::vector<std::pair<std::string, std::string>>& headers = {},
-                         const std::function<bool()>& targetStillCurrent = {});
+                         const std::function<bool()>& targetStillCurrent = {},
+                         std::uint64_t bodyLimit = 11 * 1024 * 1024);
+    [[nodiscard]] std::string Browse(const SyncCredentials& credentials, std::string_view operation,
+                                     std::string body, const std::function<bool()>& targetStillCurrent);
     [[nodiscard]] static std::vector<std::byte> Bytes(std::string_view value);
     [[nodiscard]] static std::string Text(const std::vector<std::byte>& value);
     void CheckStatus(const HttpResponse& response);
