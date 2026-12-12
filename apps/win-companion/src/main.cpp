@@ -86,8 +86,6 @@ struct AppContext {
     bool moonlightMinimized = false;
     bool moonlightOptimized = false;
     bool clipboardPaused = false;
-    bool strictLicenseEnabled = false;
-    bool strictLicenseForced = false;
     bool dockEnabled = true;
     int dockTopOffset = sundeck::win::kDockDefaultTopOffset;
     bool dockPinnedForDialog = false;
@@ -104,7 +102,8 @@ struct AppContext {
     nlohmann::json pairedDevices = nlohmann::json::array();
     std::string pairingResult;
     bool deviceChanging = false;
-    bool legacyLicenseAvailable = false;
+    std::uint64_t deviceGeneration = 0;
+    nlohmann::json legacyLicenses = nlohmann::json::array();
     std::string inboxPath;
     std::string lastError;
     std::string lastErrorCode;
@@ -158,10 +157,7 @@ struct AppContext {
         {"tier", "unknown"},
         {"perpetual", false},
         {"expires_at", nullptr},
-        {"license_id", nullptr},
-        {"source", "none"},
-        {"strict_gate_enforced", false},
-        {"message", ""},
+        {"connection_generation", 0},
         {"capabilities", {
             {"dynamic_hidpi", false},
             {"uu_office_keymap", false},
@@ -183,15 +179,6 @@ std::filesystem::path LocalAppDataSunDeck() {
         return std::filesystem::path(L"C:\\SunDeck");
     }
     return std::filesystem::path(base) / L"SunDeck";
-}
-
-bool HasStrictLicenseInstallMarker() {
-    wchar_t executable[MAX_PATH]{};
-    const DWORD length = ::GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
-    if (length == 0 || length >= ARRAYSIZE(executable)) return false;
-    const auto marker = std::filesystem::path(executable).parent_path() / L"strict-license.enforced";
-    std::error_code error;
-    return std::filesystem::is_regular_file(marker, error);
 }
 
 std::wstring Utf8ToWide(std::string_view utf8) {
@@ -269,10 +256,9 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"open_license_request", openLicenseRequest},
             {"theme_preference", themePreference.empty() ? nlohmann::json(nullptr)
                                                           : nlohmann::json(themePreference)},
-            {"strict_license_forced", strictLicenseForced},
-            {"device_generation", sync ? sync->DeviceGeneration() : 0},
+            {"device_generation", deviceGeneration},
             {"paired_devices", pairedDevices}, {"active_device_id", activeDeviceId},
-            {"pairing_result", pairingResult}, {"legacy_license_available", legacyLicenseAvailable},
+            {"pairing_result", pairingResult}, {"legacy_licenses", legacyLicenses},
             {"moonlight_focused", moonlightFocused},
             {"moonlight_running", moonlightRunning},
             {"moonlight_streaming", moonlightStreaming},
@@ -344,7 +330,6 @@ nlohmann::json AppContext::BuildStateJson() const {
 
 bool SaveSettings(const AppContext& ctx) {
     const nlohmann::json value = {{"clipboard_paused", ctx.clipboardPaused},
-                                  {"strict_license_enabled", ctx.strictLicenseEnabled},
                                   {"dock_enabled", ctx.dockEnabled},
                                   {"dock_top_offset", ctx.dockTopOffset},
                                   {"moonlight_path", PathToUtf8(ctx.moonlightPath)},
@@ -375,10 +360,6 @@ void LoadSettings(AppContext& ctx) {
     try {
         const auto value = nlohmann::json::parse(input);
         ctx.clipboardPaused = value.value("clipboard_paused", false);
-        if (const auto strict = value.find("strict_license_enabled");
-            strict != value.end() && strict->is_boolean()) {
-            ctx.strictLicenseEnabled = strict->get<bool>();
-        }
         ctx.dockEnabled = value.value("dock_enabled", true);
         ctx.dockTopOffset = std::max(sundeck::win::kDockDefaultTopOffset,
                                      value.value("dock_top_offset", sundeck::win::kDockDefaultTopOffset));
@@ -482,12 +463,19 @@ bool CheckFileSend(AppContext& ctx, bool showDialog) {
     } else if (!ctx.paired || !ctx.sync) {
         ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
         ctx.lastError = sundeck::win::i18n::U8Str("Pair a Mac first before sending files.", "请先配对一台 Mac，再发送文件。");
-    } else if (!ctx.sync->CanUploadFiles()) {
-        ctx.lastErrorCode = "LICENSE_PRO_REQUIRED";
-        ctx.lastError = sundeck::win::i18n::U8Str("Your Mac 7-day trial has ended. Activate a SunDeck lifetime license to transfer files.", "Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。");
     } else if (ctx.syncState != "connected") {
         ctx.lastErrorCode = "NETWORK_UNAVAILABLE";
         ctx.lastError = sundeck::win::i18n::U8Str("Mac is currently offline. Wait for reconnection to send files.", "当前 Mac 离线。重新连接后再发送文件。");
+    } else if (!ctx.sync->CanUploadFiles()) {
+        const auto tier = sundeck::sync::JsonString(ctx.license, "tier", "unknown");
+        if (tier == "expired") {
+            ctx.lastErrorCode = "LICENSE_PRO_REQUIRED";
+            ctx.lastError = sundeck::win::i18n::U8Str("Your Mac 7-day trial has ended. Activate a SunDeck lifetime license to transfer files.", "Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。");
+        } else {
+            ctx.lastErrorCode = "FILE_SEND_UNAVAILABLE";
+            ctx.lastError = sundeck::win::i18n::U8Str("File sending is unavailable. Refresh your Mac's status.", "暂时无法发送文件，请刷新 Mac 状态。");
+            ctx.sync->RefreshServerStatus();
+        }
     } else {
         return true;
     }
@@ -995,8 +983,6 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                 ctx.deviceChanging = true;
                 ctx.sync->RemoveDevice(id);
             }
-        } else if (type == "bind_legacy_license") {
-            ctx.sync->BindLegacyLicense();
         } else if (type == "set_clipboard_paused") {
             SetClipboardPaused(ctx, message.at("paused").get<bool>());
         } else if (type == "set_native_theme") {
@@ -1071,23 +1057,15 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                                      message.value("win", false), 0};
             candidate.virtualKey = VirtualKeyFromName(message.at("key").get<std::string>());
             (void)ApplyHotkey(ctx, candidate);
-        } else if (type == "import_license") {
+        } else if (type == "activate_host") {
             ctx.sync->ActivateHost(message.at("server_id").get<std::string>(),
-                message.at("device_generation").get<std::uint64_t>(), message.at("key").get<std::string>());
-        } else if (type == "set_strict_license") {
-            if (ctx.strictLicenseForced) return;
-            const bool enabled = message.at("enabled").get<bool>();
-            const bool previous = ctx.strictLicenseEnabled;
-            ctx.strictLicenseEnabled = enabled;
-            if (SaveSettings(ctx)) {
-                ctx.licenseFeedback = nullptr;
-                ctx.sync->SetStrictLicenseEnforcement(enabled);
-                sundeck::log::Log()->info("Windows license enforcement strict={}", enabled);
-            } else {
-                ctx.strictLicenseEnabled = previous;
-                ctx.licenseFeedback = {{"ok", false}, {"message", sundeck::win::i18n::U8Str("Failed to save license gate setting.", "无法保存严格授权门控设置。")}};
-            }
-            RefreshUi(ctx);
+                message.at("device_generation").get<std::uint64_t>(),
+                message.at("connection_generation").get<std::uint64_t>(), message.at("key").get<std::string>());
+        } else if (type == "migrate_legacy_license") {
+            ctx.sync->MigrateLegacyLicense(message.at("server_id").get<std::string>(),
+                message.at("device_generation").get<std::uint64_t>(),
+                message.at("connection_generation").get<std::uint64_t>(),
+                message.at("slot").get<std::string>(), message.at("revision").get<std::string>());
         } else if (type == "refresh_status") {
             ctx.sync->RefreshServerStatus();
         } else if (type == "start_moonlight_install") {
@@ -1215,13 +1193,16 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     const auto type = JsonString(event, "type");
     if (type == "devices") {
         ctx.pairedDevices = JsonArray(event, "devices");
-        ctx.legacyLicenseAvailable = JsonBool(event, "legacy_license_available", false);
+    } else if (type == "legacy_licenses") {
+        ctx.legacyLicenses = JsonArray(event, "records");
     } else if (type == "pairing_result") {
         ctx.pairingResult = JsonString(event, "status");
         if (ctx.pairingResult != "pairing") ctx.deviceChanging = false;
     } else if (type == "device_action_done") {
         ctx.deviceChanging = false;
     } else if (type == "credentials") {
+        ctx.deviceGeneration = JsonUint64(event, "device_generation", 0);
+        ctx.legacyLicenses = nlohmann::json::array();
         ctx.activeDeviceId = JsonString(event, "server_id");
         ctx.syncState = "disconnected";
         ctx.rttMs.reset();
@@ -1336,6 +1317,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
         ctx.license = std::move(clean);
+    } else if (type == "license_feedback_clear") {
+        ctx.licenseFeedback = nullptr;
     } else if (type == "license_feedback") {
         nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
@@ -1624,8 +1607,6 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     sundeck::log::Log()->info("SunDeck Win Companion starting (Phase 3)");
     LoadSettings(ctx);
-    ctx.strictLicenseForced = HasStrictLicenseInstallMarker() ||
-                              sundeck::license::IsStrictLicenseEnforcementEnabled();
     ctx.monitorMetrics = sundeck::setup::MoonlightConfigurator::ReadPrimaryMonitorMetrics();
     ctx.gpuCapability = sundeck::setup::DetectGpuDecodeCapability();
     ctx.moonlightBackupExists = sundeck::setup::MoonlightConfigurator::Default().HasBackup();
@@ -1693,9 +1674,6 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     };
     ctx.sync = std::make_unique<sundeck::sync::SyncClientService>(
         sundeck::sync::CredentialStore::Default(), std::move(callbacks));
-    ctx.sync->SetStrictLicenseEnforcement(ctx.strictLicenseForced || ctx.strictLicenseEnabled);
-    sundeck::log::Log()->info("Windows license enforcement strict={}",
-                              ctx.strictLicenseForced || ctx.strictLicenseEnabled);
     ctx.clipboard.SetPaused(ctx.clipboardPaused);
     ctx.sync->SetClipboardPaused(ctx.clipboardPaused);
     if (!ctx.clipboard.Start(ctx.window,

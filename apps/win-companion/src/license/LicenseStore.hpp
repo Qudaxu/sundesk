@@ -18,9 +18,13 @@ public:
 
     [[nodiscard]] static LicenseStore Default();
     [[nodiscard]] LicenseStore ForDevice(std::string_view serverId) const;
-    [[nodiscard]] std::optional<StoredLicenseRecord> Load() const;
+    [[nodiscard]] std::optional<std::string> Revision() const;
+    [[nodiscard]] std::optional<StoredLicenseRecord> Load(std::string_view expectedRevision = {}) const;
+    [[nodiscard]] bool ClearIfRevision(std::string_view expectedRevision) const;
+#ifdef SUNDECK_LEGACY_LICENSE_FIXTURES
     void Save(const StoredLicenseRecord& record) const;
     void Clear() const;
+#endif
 
 private:
     std::filesystem::path filePath_;

@@ -33,7 +33,8 @@ public:
     SyncHttpClient();
     [[nodiscard]] PairResponse Pair(const PairingTarget& target, const std::string& pin,
                                     const PairRequest& request, TlsContext& tls);
-    [[nodiscard]] ServerStatusResponse Activate(const SyncCredentials& credentials, const std::string& key);
+    [[nodiscard]] ServerStatusResponse Activate(const SyncCredentials& credentials, const std::string& key,
+                                                 const std::function<bool()>& targetStillCurrent = {});
     void Unpair(const SyncCredentials& credentials);
     [[nodiscard]] ServerStatusResponse Status(const SyncCredentials& credentials);
     [[nodiscard]] SunshinePairResponse SubmitSunshinePin(
@@ -64,7 +65,8 @@ private:
                          const std::string& method, const std::string& path,
                          const std::string& token, const std::string& contentType,
                          const std::vector<std::byte>& body,
-                         const std::vector<std::pair<std::string, std::string>>& headers = {});
+                         const std::vector<std::pair<std::string, std::string>>& headers = {},
+                         const std::function<bool()>& targetStillCurrent = {});
     [[nodiscard]] static std::vector<std::byte> Bytes(std::string_view value);
     [[nodiscard]] static std::string Text(const std::vector<std::byte>& value);
     void CheckStatus(const HttpResponse& response);

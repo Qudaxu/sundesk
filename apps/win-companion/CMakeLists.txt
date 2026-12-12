@@ -16,11 +16,9 @@ endif()
 
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(unofficial-sodium CONFIG REQUIRED)
 
 add_library(sundeck_sync_core STATIC
     src/clipboard/ClipboardAntiLoop.cpp
-    src/license/LicenseVerifier.cpp
     src/logging/Redactor.cpp
     src/setup/EndpointSelector.cpp
     src/setup/MoonlightPresetLogic.cpp
@@ -39,21 +37,7 @@ target_include_directories(sundeck_sync_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(sundeck_sync_core PUBLIC
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
-    unofficial-sodium::sodium
 )
-set(SUNDECK_LICENSE_PUBKEY_HEX "" CACHE STRING "Optional Ed25519 license public key in hex")
-set(_license_public_key "${SUNDECK_LICENSE_PUBKEY_HEX}")
-if(_license_public_key STREQUAL "")
-    set(_license_public_key "$ENV{SUNDECK_LICENSE_PUBKEY_HEX}")
-endif()
-if(NOT _license_public_key STREQUAL "")
-    string(LENGTH "${_license_public_key}" _license_public_key_length)
-    if(NOT _license_public_key_length EQUAL 64 OR NOT _license_public_key MATCHES "^[0-9a-fA-F]+$")
-        message(FATAL_ERROR "SUNDECK_LICENSE_PUBKEY_HEX must contain exactly 64 hexadecimal digits")
-    endif()
-    target_compile_definitions(sundeck_sync_core PUBLIC
-        SUNDECK_LICENSE_PUBKEY_HEX="${_license_public_key}")
-endif()
 if(MSVC)
     target_compile_options(sundeck_sync_core PRIVATE /W4 /utf-8 /permissive-)
 else()
@@ -70,7 +54,6 @@ add_executable(sundeck_win_tests
     tests/EndpointSelectorTests.cpp
     tests/FileDownloadReceiverTests.cpp
     tests/FloatingDockLayoutTests.cpp
-    tests/LicenseVerifierTests.cpp
     tests/MoonlightPresetLogicTests.cpp
     tests/MultipartBuilderTests.cpp
     tests/PairingUriTests.cpp
@@ -120,6 +103,7 @@ if(WIN32)
         ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi dnsapi
     )
     target_compile_definitions(sundeck_win_tests PRIVATE
+        SUNDECK_LEGACY_LICENSE_FIXTURES
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     find_package(unofficial-webview2 CONFIG QUIET)
     if(TARGET unofficial::webview2)

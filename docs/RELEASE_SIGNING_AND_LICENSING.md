@@ -21,7 +21,7 @@ openssl pkey -in sundeck_prod_private.pem -pubout -outform DER | tail -c 32 | xx
 
 ## 2. 第二代协议的发版检查
 
-只有受控基座验签。将生产公钥配置在 `apps/mac-companion/Core/License/Ed25519LicenseVerifier.swift`，打包前检查长度、格式并排除测试密钥。控制伴侣构建不依赖授权公钥。签名步骤仅适用于已通过验收的同代候选，文中的 beta 版本号为历史示例。
+只有受控基座验签。将生产公钥配置在 `apps/mac-companion/Core/License/Ed25519LicenseVerifier.swift`，打包脚本调用 `scripts/verify-mac-license-pubkey.py` 检查长度、格式并排除测试密钥。控制伴侣构建不依赖授权公钥。签名步骤仅适用于已通过验收的同代候选，文中的 beta 版本号为历史示例。
 
 升级前保存配对、旧码、已有文件和配置备份。任一端先升级时暂停不兼容业务并提示另一端更新。若需恢复，核对用户后续修改，成组恢复已验证版本，禁止单独重开旧文件接口。保留原收件箱内容与剪贴板 Blob。未确认目标 Mac 激活成功前保留可恢复副本。中间构建不得对外发布，真机缺项见[验证记录](baseline/verification.md)。
 
@@ -72,7 +72,7 @@ openssl pkey -in sundeck_prod_private.pem -pubout -outform DER | tail -c 32 | xx
 
 ## 5. Windows 安装包构建（Inno Setup）
 
-1. 在 Windows 构建机安装 Python 3 和 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，确保 `python` 与 `ISCC.exe` 可用。如果 Inno Setup 的 `Languages` 子目录缺少 `ChineseSimplified.isl`，从 [Inno Setup 官方语言页](https://jrsoftware.org/inno-setup/translations) 下载简体中文文件并放入该目录。
+1. 在 Windows 构建机安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，确保 `ISCC.exe` 可用。如果 Inno Setup 的 `Languages` 子目录缺少 `ChineseSimplified.isl`，从 [Inno Setup 官方语言页](https://jrsoftware.org/inno-setup/translations) 下载简体中文文件并放入该目录。
 2. 一键完成前端编译、MSVC Release 编译、Catch2 全量 CTest 与 Inno Setup 打包：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-win.ps1 -VcpkgRoot D:\software\vcpkg

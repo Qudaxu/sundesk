@@ -56,11 +56,13 @@ export interface LicenseState {
   tier: 'unknown' | 'trial' | 'expired' | 'pro';
   perpetual: boolean;
   expires_at: number | null;
-  license_id: string | null;
-  source: 'none' | 'mac_sync' | 'manual';
-  strict_gate_enforced: boolean;
-  message: string;
+  connection_generation: number;
   capabilities: LicenseCapabilities;
+}
+
+export interface LegacyLicenseRecord {
+  slot: 'global' | 'device';
+  revision: string;
 }
 
 export interface LicenseFeedback {
@@ -199,12 +201,11 @@ export interface SundeckState {
   active_device_id: string;
   device_generation: number;
   pairing_result?: 'pairing' | 'saved' | 'failed' | '';
-  legacy_license_available?: boolean;
+  legacy_licenses: LegacyLicenseRecord[];
   moonlight_streaming?: boolean;
   dock_monitor_width?: number;
   dock_monitor_height?: number;
   open_license_request?: number;
-  strict_license_forced?: boolean;
   theme_preference?: 'system' | 'light' | 'dark' | null;
   paired: boolean;
   server_name: string;
@@ -272,7 +273,6 @@ export const pairManual = (hostName: string, port: number, pin: string): void =>
   post({ type: 'pair_manual', host: hostName, port, pin });
 export const selectDevice = (id: string): void => post({ type: 'select_device', id });
 export const removeDevice = (id: string): void => post({ type: 'remove_device', id });
-export const bindLegacyLicense = (): void => post({ type: 'bind_legacy_license' });
 export const setClipboardPaused = (paused: boolean): void =>
   post({ type: 'set_clipboard_paused', paused });
 export const chooseFiles = (): void => post({ type: 'choose_files' });
@@ -301,9 +301,12 @@ export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
 export const chooseMoonlightPath = (): void => post({ type: 'choose_moonlight' });
 export const setMoonlightOptimized = (confirmed: boolean): void =>
   post({ type: 'set_moonlight_optimized', confirmed });
-export const importLicense = (key: string, server_id: string, device_generation: number): void =>
-  post({ type: 'import_license', key, server_id, device_generation });
-export const setStrictLicense = (enabled: boolean): void => post({ type: 'set_strict_license', enabled });
+export const activateHost = (key: string, server_id: string, device_generation: number,
+  connection_generation: number): void =>
+  post({ type: 'activate_host', key, server_id, device_generation, connection_generation });
+export const migrateLegacyLicense = ({ slot, revision }: LegacyLicenseRecord, server_id: string,
+  device_generation: number, connection_generation: number): void =>
+  post({ type: 'migrate_legacy_license', slot, revision, server_id, device_generation, connection_generation });
 export const refreshStatus = (): void => post({ type: 'refresh_status' });
 export const startMoonlightInstall = (): void => post({ type: 'start_moonlight_install' });
 export const applyMoonlightPreset = (): void => post({ type: 'apply_moonlight_preset' });
@@ -438,10 +441,7 @@ export const browserPreviewState: SundeckState = {
     tier: 'unknown',
     perpetual: false,
     expires_at: null,
-    license_id: null,
-    source: 'none',
-    strict_gate_enforced: false,
-    message: '',
+    connection_generation: 0,
     capabilities: {
       dynamic_hidpi: true,
       uu_office_keymap: true,
@@ -451,6 +451,7 @@ export const browserPreviewState: SundeckState = {
     },
   },
   license_feedback: null,
+  legacy_licenses: [],
   onboarding_completed: true,
   quality_preset: 'office',
   refresh_policy: 'auto_high',

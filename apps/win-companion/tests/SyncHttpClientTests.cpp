@@ -4,19 +4,24 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
@@ -617,4 +622,139 @@ TEST_CASE("Activation transmits only to the reviewed host and rejects another Ma
     REQUIRE(body.size() == 2);
     REQUIRE(body.at("server_id") == credentials.server_id);
     REQUIRE(body.at("license_key") == "test-code");
+}
+
+TEST_CASE("Legacy activation checks the reviewed Mac and only removes acknowledged, read-back copies") {
+    using namespace sundeck::sync;
+    namespace ws = beast::websocket;
+    auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get());
+    asio::io_context io;
+    tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+    const auto credentials = LoopbackCreds(acceptor.local_endpoint().port(), certificate.fingerprint);
+    auto other = credentials;
+    other.server_id.back() = '9';
+    TemporaryInboxDir dir(CredentialStore::NewUuid());
+    const auto legacyPath = dir.path / "license.dat";
+    const sundeck::license::LicenseStore legacy(legacyPath);
+    const auto perDevice = legacy.ForDevice(credentials.server_id);
+    const std::string key = "SUNDECK1.synthetic_example.synthetic_signature";
+    legacy.Save({key, "manual"});
+    perDevice.Save({"unrelated-device-code", "mac_sync"});
+    CredentialStore store(dir.path / "devices.dat");
+    SavedDevices saved;
+    saved.activeId = credentials.server_id;
+    saved.devices.emplace(credentials.server_id, credentials);
+    saved.devices.emplace(other.server_id, other);
+    store.Save(saved);
+
+    bool loseReply = false;
+    bool wrongReadback = false;
+    SECTION("acknowledged activation and matching Pro readback") {}
+    SECTION("lost activation reply when the host was already Pro") { loseReply = true; }
+    SECTION("readback names another same-name Mac") { wrongReadback = true; }
+    const bool cleaned = !loseReply && !wrongReadback;
+    ServerStatusResponse status;
+    status.server_id = credentials.server_id;
+    status.server_name = credentials.server_name;
+    status.server_version = "2";
+    status.license_tier = "pro";
+    status.capabilities = {true, true, true, 10485760, 4294967296ULL};
+    auto initial = status;
+    if (!loseReply) {
+        initial.license_tier = "trial";
+        initial.trial_days_remaining = 2;
+        initial.trial_expires_at = 4000000000LL;
+    }
+
+    std::mutex mutex;
+    std::condition_variable eventsReady;
+    std::vector<nlohmann::json> events;
+    const auto waitEvent = [&](const auto& predicate) -> std::optional<nlohmann::json> {
+        std::unique_lock lock(mutex);
+        const auto matches = [&] { return std::find_if(events.begin(), events.end(), predicate); };
+        if (!eventsReady.wait_for(lock, std::chrono::seconds(10), [&] { return matches() != events.end(); }))
+            return std::nullopt;
+        return *matches();
+    };
+    std::string peerError;
+    std::jthread peer([&] {
+        try {
+            const auto request = [&](std::string_view target, const ServerStatusResponse* response) {
+                ServeProbe(acceptor, context);
+                asio::ssl::stream<tcp::socket> stream(io, context);
+                Accept(acceptor, stream.next_layer());
+                stream.handshake(asio::ssl::stream_base::server);
+                beast::flat_buffer buffer;
+                http::request<http::string_body> req;
+                http::read(stream, buffer, req);
+                if (std::string_view(req.target().data(), req.target().size()) != target || req["X-SunDeck-Generation"] != "2" ||
+                    req[http::field::authorization] != "Bearer " + credentials.token)
+                    throw std::runtime_error("unexpected route, generation or authentication");
+                if (target == "/api/v1/license/activate") {
+                    const auto expected = nlohmann::json{{"server_id", credentials.server_id}, {"license_key", key}};
+                    if (req.method() != http::verb::post || nlohmann::json::parse(req.body(), nullptr, false) != expected)
+                        throw std::runtime_error("unexpected activation payload or identity");
+                    if (!std::filesystem::exists(legacyPath))
+                        throw std::runtime_error("legacy copy removed before activation");
+                } else if (req.method() != http::verb::get || !req.body().empty()) {
+                    throw std::runtime_error("status should carry no activation payload");
+                }
+                if (!response) return;
+                http::response<http::string_body> reply{http::status::ok, 11};
+                reply.body() = ToJson(*response).dump();
+                reply.prepare_payload();
+                http::write(stream, reply);
+            };
+            ServeProbe(acceptor, context);
+            ws::stream<asio::ssl::stream<tcp::socket>> socket(io, context);
+            Accept(acceptor, socket.next_layer().next_layer());
+            socket.next_layer().handshake(asio::ssl::stream_base::server);
+            socket.accept();
+            request("/api/v1/status", &initial);
+            request("/api/v1/status", &initial);
+            request("/api/v1/license/activate", loseReply ? nullptr : &status);
+            if (!std::filesystem::exists(legacyPath))
+                throw std::runtime_error("legacy copy removed before readback");
+            auto readback = status;
+            if (wrongReadback) readback.server_id = other.server_id;
+            request("/api/v1/status", &readback);
+            (void)waitEvent([](const auto& event) { return event.value("type", "") == "license_feedback"; });
+        } catch (const std::exception& error) {
+            peerError = error.what();
+        }
+    });
+    SyncClientService service(store, { [&](const auto& event) {
+        std::lock_guard lock(mutex);
+        events.push_back(event);
+        eventsReady.notify_all();
+    }, {}, {} }, legacy);
+    service.Start();
+    const auto snapshot = waitEvent([&](const auto& event) {
+        return event.value("type", "") == "license" && event.value("tier", "") == initial.license_tier;
+    });
+    REQUIRE(snapshot);
+    const auto generation = snapshot->at("device_generation").get<std::uint64_t>();
+    const auto connection = snapshot->at("connection_generation").get<std::uint64_t>();
+    const auto options = waitEvent([](const auto& event) { return event.value("type", "") == "legacy_licenses"; });
+    REQUIRE(options);
+    const auto revision = options->at("records").at(0).at("revision").get<std::string>();
+    service.MigrateLegacyLicense(credentials.server_id, generation, connection - 1, "global", revision);
+    service.MigrateLegacyLicense(credentials.server_id, generation, connection, "global", revision);
+    const auto result = waitEvent([](const auto& event) { return event.value("type", "") == "license_feedback"; });
+    REQUIRE(result);
+    CHECK(result->at("ok") == cleaned);
+    peer.join();
+    CHECK(peerError.empty());
+    CHECK(std::filesystem::exists(legacyPath) == !cleaned);
+    CHECK(perDevice.Load().has_value());
+    CHECK_FALSE(legacy.ForDevice(other.server_id).Load());
+    if (!cleaned) {
+        REQUIRE(legacy.Load());
+        CHECK(legacy.Load()->license_key == key);
+    }
+    const std::lock_guard lock(mutex);
+    for (const auto& event : events) CHECK(event.dump().find(key) == std::string::npos);
 }

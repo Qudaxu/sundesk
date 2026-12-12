@@ -20,12 +20,12 @@ import {
   X,
 } from 'lucide-react';
 import {
-  bindLegacyLicense,
+  migrateLegacyLicense,
   browserPreviewState,
   cancelDownload,
   chooseFiles,
   chooseMoonlightPath,
-  importLicense,
+  activateHost,
   isInsideWebView,
   launchRemoteStream,
   onState,
@@ -47,6 +47,7 @@ import {
   type HotkeyState,
   type SundeckState,
 } from './bridge';
+import { activationReviewId, fileSendAvailability } from './hostLicense';
 import { containsDraggedFiles, hasDroppedDirectory } from './dock/dockHelpers';
 import { OnboardingWizard } from './onboarding/OnboardingWizard';
 import { PairedDevices } from './PairedDevices';
@@ -152,7 +153,7 @@ export default function App() {
   useEffect(() => {
     setLicenseInput('');
     setReviewedTarget(null);
-  }, [state.device_generation, state.active_device_id]);
+  }, [state.device_generation, state.active_device_id, state.license.connection_generation]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [folderDropWarning, setFolderDropWarning] = useState(false);
@@ -201,8 +202,9 @@ export default function App() {
 
   const connected = state.sync_state === 'connected';
   const isPro = state.license.status === 'valid' && state.license.tier === 'pro';
-  const uploadBlockedByStrictGate =
-    state.license.strict_gate_enforced && !state.license.capabilities.file_upload;
+  const fileSend = fileSendAvailability(state);
+  const uploadNeedsActivation = fileSend === 'expired';
+  const canSendFiles = fileSend === 'available';
   const fingerprint = state.cert_sha256
     ? `${state.cert_sha256.slice(0, 12)}…${state.cert_sha256.slice(-8)}`
     : '—';
@@ -311,7 +313,7 @@ export default function App() {
     : state.license.status === 'trial'
       ? t(`Trial · ${state.license.trial_days_remaining} days left`, `试用剩余 ${state.license.trial_days_remaining} 天`)
       : t('Unknown · Check connection', '权益未知 · 请检查连接');
-  const activationIdentity = `${state.active_device_id}/${state.device_generation}`;
+  const activationIdentity = activationReviewId(state);
   const activationTarget = `${macDisplayName} · ${state.active_device_id.slice(-8)}`;
 
   if (view !== 'home') {
@@ -673,32 +675,60 @@ export default function App() {
                 />
                 <button
                   type="button"
-                  disabled={!state.paired || !state.active_device_id || !licenseInput.trim() || state.license.activating}
+                  disabled={!activationIdentity || !licenseInput.trim() || state.license.activating}
                   onClick={() => {
                     if (reviewedTarget !== activationIdentity) {
                       setReviewedTarget(activationIdentity);
                       return;
                     }
                     setReviewedTarget(null);
-                    importLicense(licenseInput.trim(), state.active_device_id, state.device_generation);
+                    activateHost(licenseInput.trim(), state.active_device_id, state.device_generation,
+                      state.license.connection_generation);
                     setLicenseInput('');
                   }}
                   className="rounded-[6px] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
                   style={{ background: 'var(--sd-accent)' }}
                 >
-                  {reviewedTarget === activationIdentity
+                  {activationIdentity && reviewedTarget === activationIdentity
                     ? t(`Confirm ${activationTarget}`, `确认激活 ${activationTarget}`)
                     : t('Review activation', '核对激活目标')}
                 </button>
 
               </div>
 
-              {state.active_device_id && state.legacy_license_available && (
-                <button type="button" onClick={bindLegacyLicense}
-                  className="rounded-[6px] border border-[var(--sd-border-default)] px-2.5 py-1.5 text-[12px]">
-                  {t('Bind legacy offline license to this Mac', '将旧离线授权绑定到当前 Mac')}
-                </button>
-              )}
+              {state.legacy_licenses.map((record) => {
+                const review = activationReviewId(state, record);
+                const reviewed = review !== null && review === reviewedTarget;
+                const recordLabel = record.slot === 'device'
+                  ? t('Saved code for this Mac', '此 Mac 的旧激活码')
+                  : t('Saved Windows code', '旧版 Windows 激活码');
+                return (
+                  <div key={record.slot} className="space-y-2">
+                    <button type="button" disabled={!review || state.license.activating}
+                      onClick={() => {
+                        if (!reviewed) {
+                          setLicenseInput('');
+                          setReviewedTarget(review);
+                          return;
+                        }
+                        setReviewedTarget(null);
+                        migrateLegacyLicense(record, state.active_device_id, state.device_generation,
+                          state.license.connection_generation);
+                      }}
+                      className="rounded-[6px] border border-[var(--sd-border-default)] px-2.5 py-1.5 text-[12px] disabled:opacity-40">
+                      {reviewed
+                        ? t(`Move saved code to ${activationTarget}`, `将旧激活码迁移到 ${activationTarget}`)
+                        : t(`Review migration · ${recordLabel}`, `核对迁移目标 · ${recordLabel}`)}
+                    </button>
+                    {reviewed && (
+                      <p className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
+                        {t('Windows removes this saved copy after the Mac confirms activation.',
+                          'Mac 确认激活后，Windows 会移除此旧副本。')}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
 
               {state.license_feedback && (
                 <div
@@ -998,7 +1028,7 @@ export default function App() {
           className="flex-1 py-4"
           style={{ borderTop: '1px solid var(--sd-border-subtle)' }}
           onDrop={(event) => {
-            if (!uploadBlockedByStrictGate || !containsDraggedFiles(event.dataTransfer)) return;
+            if (!uploadNeedsActivation || !containsDraggedFiles(event.dataTransfer)) return;
             event.preventDefault();
             setFolderDropWarning(false);
             setProDropBlocked(true);
@@ -1016,7 +1046,7 @@ export default function App() {
             </button>
           </div>
 
-          {uploadBlockedByStrictGate ? (
+          {uploadNeedsActivation ? (
             <div
               className="flex items-center justify-between rounded-[10px] px-3.5 py-3 text-[12px]"
               style={{
@@ -1041,13 +1071,13 @@ export default function App() {
             <div
               onDragOver={(e) => {
                 e.preventDefault();
-                setDropActive(true);
+                if (canSendFiles) setDropActive(true);
               }}
               onDragLeave={() => setDropActive(false)}
               onDrop={(e) => {
                 e.preventDefault();
                 setDropActive(false);
-                if (!connected) return;
+                if (!canSendFiles) return;
                 if (hasDroppedDirectory(e.dataTransfer)) {
                   setFolderDropWarning(true);
                   return;
@@ -1065,12 +1095,14 @@ export default function App() {
               <div className="flex items-center gap-2 text-[12.5px]">
                 <FileUp size={15} style={{ color: 'var(--sd-text-secondary)' }} />
                 <span style={{ color: 'var(--sd-text-secondary)' }}>
-                  {connected ? t('Drop files here to send to Mac', '拖入文件发送到 Mac') : t('Connect to your Mac to transfer files', '连接 Mac 后即可互传文件')}
+                  {canSendFiles ? t('Drop files here to send to Mac', '拖入文件发送到 Mac')
+                    : connected ? t('File sending unavailable. Refresh Mac status.', '暂时无法发送文件，请刷新 Mac 状态。')
+                      : t('Connect to your Mac to transfer files', '连接 Mac 后即可互传文件')}
                 </span>
               </div>
               <button
                 type="button"
-                disabled={!connected}
+                disabled={!canSendFiles}
                 onClick={chooseFiles}
                 className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-40"
                 style={{
@@ -1083,13 +1115,13 @@ export default function App() {
             </div>
           )}
 
-          {uploadBlockedByStrictGate && proDropBlocked && (
+          {uploadNeedsActivation && proDropBlocked && (
             <p role="status" className="mt-1.5 text-[12px] text-[var(--sd-warning)]">
               {t('File not sent. Activate your SunDeck lifetime license and try again.', '文件未发送。请激活 SunDeck 永久授权后再试。')}
             </p>
           )}
 
-          {!uploadBlockedByStrictGate && folderDropWarning && (
+          {!uploadNeedsActivation && folderDropWarning && (
             <div className="mt-1.5 text-[11px]" style={{ color: 'var(--sd-warning)' }}>
               {t('Folders cannot be sent directly — zip the folder or choose individual files.', '暂不支持直接发送文件夹，请压缩或选择单个文件。')}
             </div>
@@ -1180,7 +1212,7 @@ export default function App() {
           style={{
             color: isPro
               ? 'var(--sd-success)'
-              : uploadBlockedByStrictGate
+              : uploadNeedsActivation
                 ? 'var(--sd-warning)'
                 : 'var(--sd-text-tertiary)',
           }}

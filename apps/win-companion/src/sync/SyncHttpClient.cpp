@@ -194,9 +194,12 @@ HttpResponse SyncHttpClient::Perform(
     const PairingTarget& target, TlsContext& tls, const std::string& method,
     const std::string& path, const std::string& token, const std::string& contentType,
     const std::vector<std::byte>& body,
-    const std::vector<std::pair<std::string, std::string>>& headers) {
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::function<bool()>& targetStillCurrent) {
     try {
         auto connection = ConnectNegotiated(io_, tls, target);
+        if (targetStillCurrent && !targetStillCurrent())
+            throw SyncError("LICENSE_TARGET_MISMATCH", "Mac connection changed. Review the target.");
         auto& stream = *connection;
 
         http::request<http::string_body> request;
@@ -285,11 +288,12 @@ ServerStatusResponse SyncHttpClient::Status(const SyncCredentials& credentials) 
     return VerifiedStatus(credentials, Text(response.body));
 }
 
-ServerStatusResponse SyncHttpClient::Activate(const SyncCredentials& credentials, const std::string& key) {
+ServerStatusResponse SyncHttpClient::Activate(const SyncCredentials& credentials, const std::string& key,
+                                                const std::function<bool()>& targetStillCurrent) {
     TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
     const nlohmann::json body{{"server_id", credentials.server_id}, {"license_key", key}};
     const auto response = Perform(credentials.Target(), tls, "POST", "/api/v1/license/activate",
-                                  credentials.token, "application/json", Bytes(body.dump()));
+                                  credentials.token, "application/json", Bytes(body.dump()), {}, targetStillCurrent);
     CheckStatus(response);
     return VerifiedStatus(credentials, Text(response.body));
 }
