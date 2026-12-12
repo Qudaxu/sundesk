@@ -1,5 +1,6 @@
 #include "sync/SyncClientService.hpp"
 #include "sync/ConnectionRoutes.hpp"
+#include "clipboard/ClipboardAntiLoop.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -110,11 +111,11 @@ public:
         });
     }
 
-    void Send(nlohmann::json message) {
+    void Send(nlohmann::json message, std::function<bool()> allowed = {}) {
         auto self = shared_from_this();
-        asio::post(io_, [self, text = std::make_shared<const std::string>(message.dump())]() mutable {
+        asio::post(io_, [self, text = std::make_shared<const std::string>(message.dump()), allowed = std::move(allowed)]() mutable {
             if (self->stopped_ || !self->connected_ || self->writes_.size() >= 128) return;
-            self->writes_.push_back(std::move(text));
+            self->writes_.push_back({std::move(text), std::move(allowed)});
             self->WriteNext();
         });
     }
@@ -406,10 +407,13 @@ private:
     }
 
     void WriteNext() {
-        if (!connected_ || writing_ || writes_.empty() || stopped_ || !transport_) return;
+        if (!connected_ || writing_ || stopped_ || !transport_) return;
+        while (!writes_.empty() && writes_.front().allowed && !writes_.front().allowed())
+            writes_.pop_front();
+        if (writes_.empty()) return;
         writing_ = true;
         transport_->ws.text(true);
-        const auto message = writes_.front();
+        const auto message = writes_.front().text;
         transport_->ws.async_write(asio::buffer(*message),
             [self = shared_from_this(), transport = transport_, message, attemptId = attemptSerial_](
                 const boost::system::error_code& error, std::size_t) {
@@ -518,7 +522,11 @@ private:
     std::size_t routeIndex_ = 0;
     std::uint64_t attemptSerial_ = 0;
     std::shared_ptr<Transport> transport_;
-    std::deque<std::shared_ptr<const std::string>> writes_;
+    struct QueuedWrite {
+        std::shared_ptr<const std::string> text;
+        std::function<bool()> allowed;
+    };
+    std::deque<QueuedWrite> writes_;
     ReconnectBackoff backoff_;
     steadyClock::time_point lastActivity_ = steadyClock::now();
     steadyClock::time_point pingSentAt_ = steadyClock::now();
@@ -841,7 +849,16 @@ void SyncClientService::RemoveDevice(std::string serverId) {
 }
 
 void SyncClientService::SetClipboardPaused(bool paused) noexcept {
-    clipboardPaused_ = paused;
+    if (clipboardPaused_.exchange(paused) != paused) ++clipboardEpoch_;
+}
+
+bool SyncClientService::CanExchangeClipboard() {
+    return !stopped_ && !clipboardPaused_ && ownsClipboardSession_ && hostClipboardEnabled_ &&
+           CurrentEntitlements().clipboard_text;
+}
+
+bool SyncClientService::CanApplyClipboard(std::uint64_t epoch) {
+    return CanExchangeClipboard() && epoch == clipboardEpoch_;
 }
 
 std::optional<SyncCredentials> SyncClientService::Credentials() {
@@ -893,6 +910,9 @@ void SyncClientService::EmitLegacyLicenses() {
 }
 
 void SyncClientService::LoadActiveDevice() {
+    ++clipboardEpoch_;
+    ownsClipboardSession_ = false;
+    hostClipboardEnabled_ = false;
     streamIntent_.reset();
     streamStatus_.clear();
     ++deviceGeneration_;
@@ -989,6 +1009,11 @@ void SyncClientService::CreateSession() {
         if (connected != licenseConnected_) {
             ++licenseConnectionGeneration_;
             licenseConnected_ = connected;
+            if (!connected) {
+                ++clipboardEpoch_;
+                ownsClipboardSession_ = false;
+                hostClipboardEnabled_ = false;
+            }
             if (!connected && streamIntent_ && streamStatus_ != "ended") {
                 ApplySessionState({*streamIntent_, "unknown", "unknown"});
             }
@@ -1037,51 +1062,55 @@ void SyncClientService::ResetSession() {
     if (previous) previous->Stop();
 }
 
-void SyncClientService::SendJson(nlohmann::json message) {
+void SyncClientService::SendJson(nlohmann::json message, std::optional<std::uint64_t> clipboardEpoch) {
     if (stopped_.load()) return;
-    asio::post(io_, [this, generation = EventGeneration(), message = std::move(message)]() mutable {
+    asio::post(io_, [this, generation = EventGeneration(), message = std::move(message), clipboardEpoch]() mutable {
         if (stopped_.load() || generation != deviceGeneration_) return;
         std::shared_ptr<WebSocketSession> activeSession;
         {
             std::lock_guard lock(sessionMutex_);
             activeSession = session_;
         }
-        if (activeSession) activeSession->Send(std::move(message));
+        if (activeSession && (!clipboardEpoch || CanApplyClipboard(*clipboardEpoch))) {
+            std::function<bool()> allowed;
+            if (clipboardEpoch) allowed = [this, epoch = *clipboardEpoch] { return CanApplyClipboard(epoch); };
+            activeSession->Send(std::move(message), std::move(allowed));
+        }
     });
 }
 
 void SyncClientService::SendLocalText(std::string text, std::string sha256) {
-    asio::post(io_, [this, generation = EventGeneration(), text = std::move(text), sha256 = std::move(sha256)]() mutable {
-        if (generation != deviceGeneration_) return;
+    if (!CanExchangeClipboard()) return;
+    asio::post(io_, [this, epoch = clipboardEpoch_.load(), generation = EventGeneration(), text = std::move(text), sha256 = std::move(sha256)]() mutable {
+        if (generation != deviceGeneration_ || !CanApplyClipboard(epoch)) return;
         auto credentials = Credentials();
-        if (!credentials || clipboardPaused_) return;
+        if (!credentials) return;
+        if (sundeck::clipboard::ContainsPairingOrLicense(text)) return;
         auto message = ClipboardSync::Text(CredentialStore::NewUuid(), std::move(sha256),
                                            std::move(text), Now(), credentials->client_id);
         const auto size = message.payload_utf8->size();
-        SendJson(ToJson(message));
+        SendJson(ToJson(message), epoch);
         Emit("clipboard", {{"direction", "sent"}, {"mime", "text/plain"},
                            {"size_bytes", size}, {"timestamp", Now()}});
     });
 }
 
 void SyncClientService::SendLocalImage(std::vector<std::byte> png, std::string sha256) {
-    asio::post(io_, [this, generation = EventGeneration(), png = std::move(png), sha256 = std::move(sha256)]() mutable {
-        if (generation != deviceGeneration_) return;
+    if (!CanExchangeClipboard()) return;
+    asio::post(io_, [this, epoch = clipboardEpoch_.load(), generation = EventGeneration(), png = std::move(png), sha256 = std::move(sha256)]() mutable {
+        if (generation != deviceGeneration_ || !CanApplyClipboard(epoch)) return;
         auto credentials = Credentials();
-        if (!credentials || clipboardPaused_) return;
-        if (!CurrentEntitlements().clipboard_image) {
-            EmitError("LICENSE_PRO_REQUIRED",
-                      "Mac 端试用已到期，剪贴板图片同步需要激活 SunDeck 永久授权。");
-            return;
-        }
-        EnqueueJob([this, credentials = *credentials, png = std::move(png),
+        if (!credentials || !CurrentEntitlements().clipboard_image) return;
+        EnqueueJob([this, epoch, credentials = *credentials, png = std::move(png),
                     sha256 = std::move(sha256)]() mutable {
             try {
+                if (!CanApplyClipboard(epoch) || !CurrentEntitlements().clipboard_image) return;
                 SyncHttpClient client;
                 const auto blob = client.UploadBlob(credentials, png, "image/png", sha256);
+                if (!CanApplyClipboard(epoch) || !CurrentEntitlements().clipboard_image) return;
                 auto message = ClipboardSync::Image(CredentialStore::NewUuid(), blob.mime, blob.sha256,
                                                     blob.file_url, blob.size_bytes, Now(), credentials.client_id);
-                SendJson(ToJson(message));
+                SendJson(ToJson(message), epoch);
                 Emit("clipboard", {{"direction", "sent"}, {"mime", blob.mime},
                                    {"size_bytes", blob.size_bytes}, {"timestamp", Now()}});
             } catch (const std::exception& error) {
@@ -1131,6 +1160,8 @@ void SyncClientService::ApplySessionState(const CompanionSessionState& state) {
     if (!streamIntent_ || state.identity != *streamIntent_ || streamStatus_ == "ended") return;
     ++sessionRevision_;
     streamStatus_ = state.status;
+    const bool owns = state.status == "confirmed";
+    if (ownsClipboardSession_.exchange(owns) != owns) ++clipboardEpoch_;
     Emit("companion_session", {{"status", state.status}, {"reason", state.reason},
                                {"session_id", state.identity.session_id}});
 }
@@ -1214,6 +1245,8 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     if (type == "remote_state_sync") {
         const auto sync = RemoteStateSyncFromJson(message);
         if (sync.state.server_id != savedDevices_.activeId) return;
+        if (hostClipboardEnabled_.exchange(sync.state.clipboard_sync_enabled) != sync.state.clipboard_sync_enabled)
+            ++clipboardEpoch_;
         SetHostEntitlement(sync.state);
         if (sync.reason == "license_changed") RefreshServerStatus();
         nlohmann::json payload = {
@@ -1246,13 +1279,17 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     }
     if (type != "clipboard_sync") throw std::invalid_argument("unsupported WebSocket message type");
     const auto sync = ClipboardSyncFromJson(message);
-    if (clipboardPaused_) {
+    const auto credentials = Credentials();
+    const auto epoch = clipboardEpoch_.load();
+    if (!CanApplyClipboard(epoch) || !credentials || sync.origin_device_id != credentials->server_id ||
+        (sync.isText() &&
+        sundeck::clipboard::ContainsPairingOrLicense(*sync.payload_utf8))) {
         SendAck(sync.id, "ignored_duplicate");
         return;
     }
     if (sync.isText()) {
         try {
-            if (callbacks_.onRemoteText) callbacks_.onRemoteText(*sync.payload_utf8, sync.sha256, EventGeneration());
+            if (callbacks_.onRemoteText) callbacks_.onRemoteText(*sync.payload_utf8, sync.sha256, EventGeneration(), epoch);
             SendAck(sync.id, "applied");
             Emit("clipboard", {{"direction", "received"}, {"mime", sync.mime},
                                {"size_bytes", sync.payload_utf8->size()}, {"timestamp", Now()}});
@@ -1262,16 +1299,17 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
         }
         return;
     }
-    auto credentials = Credentials();
-    if (!credentials) return;
-    EnqueueJob([this, credentials = *credentials, sync]() mutable {
+    if (!CurrentEntitlements().clipboard_image) return;
+    EnqueueJob([this, credentials = *credentials, sync, epoch]() mutable {
         try {
+            if (!CanApplyClipboard(epoch) || !CurrentEntitlements().clipboard_image) return;
             SyncHttpClient client;
             auto bytes = client.DownloadBlob(credentials, *sync.file_url, sync.sha256, sync.mime);
+            if (!CanApplyClipboard(epoch) || !CurrentEntitlements().clipboard_image) return;
             if (bytes.size() != *sync.size_bytes) {
                 throw SyncError("CLIPBOARD_HASH_MISMATCH", "Blob size does not match its reference.");
             }
-            if (callbacks_.onRemoteImage) callbacks_.onRemoteImage(bytes, sync.mime, sync.sha256, EventGeneration());
+            if (callbacks_.onRemoteImage) callbacks_.onRemoteImage(bytes, sync.mime, sync.sha256, EventGeneration(), epoch);
             SendAck(sync.id, "applied");
             Emit("clipboard", {{"direction", "received"}, {"mime", sync.mime},
                                {"size_bytes", bytes.size()}, {"timestamp", Now()}});
@@ -1735,6 +1773,10 @@ void SyncClientService::SetHostEntitlement(std::optional<HostEntitlement> host) 
     ++statusRevision_;
     {
         std::lock_guard lock(licenseMutex_);
+        const bool retained = host && host->license_tier != "expired" && host->capabilities.clipboard_text;
+        const bool imageRevoked = hostEntitlement_ && hostEntitlement_->capabilities.clipboard_image &&
+                                  (!host || !host->capabilities.clipboard_image);
+        if (!retained || imageRevoked) ++clipboardEpoch_;
         hostEntitlement_ = std::move(host);
     }
     EmitLicenseState();

@@ -60,12 +60,14 @@ struct HotkeySettings {
 struct RemoteTextPayload {
     std::string text;
     std::string sha256;
+    std::uint64_t clipboardEpoch;
 };
 
 struct RemoteImagePayload {
     std::vector<std::byte> bytes;
     std::string mime;
     std::string sha256;
+    std::uint64_t clipboardEpoch;
 };
 
 struct AppContext {
@@ -398,6 +400,7 @@ void LoadSettings(AppContext& ctx) {
 }
 
 void RefreshUi(AppContext& ctx) {
+    ctx.clipboard.SetPeerEligible(ctx.sync && ctx.sync->CanExchangeClipboard());
     ctx.tray.UpdateTooltip(Utf8ToWide("SunDeck — " +
         (ctx.syncState == "connected"
              ? (sundeck::win::i18n::U8Str("Connected: ", "已连接 ") + ctx.serverName)
@@ -1475,7 +1478,8 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             case sundeck::win::WM_SUNDECK_REMOTE_TEXT: {
                 std::unique_ptr<RemoteTextPayload> payload(reinterpret_cast<RemoteTextPayload*>(lParam));
-                if (!payload || !ctx->sync || wParam != ctx->sync->DeviceGeneration()) return 1;
+                if (!payload || !ctx->sync || wParam != ctx->sync->DeviceGeneration() ||
+                    !ctx->sync->CanApplyClipboard(payload->clipboardEpoch)) return 1;
                 try {
                     ctx->clipboard.ApplyRemoteText(payload->text, payload->sha256);
                     return 0;
@@ -1487,7 +1491,8 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             case sundeck::win::WM_SUNDECK_REMOTE_IMAGE: {
                 std::unique_ptr<RemoteImagePayload> payload(reinterpret_cast<RemoteImagePayload*>(lParam));
-                if (!payload || !ctx->sync || wParam != ctx->sync->DeviceGeneration()) return 1;
+                if (!payload || !ctx->sync || wParam != ctx->sync->DeviceGeneration() ||
+                    !ctx->sync->CanApplyClipboard(payload->clipboardEpoch)) return 1;
                 try {
                     ctx->clipboard.ApplyRemoteImage(payload->bytes, payload->mime, payload->sha256);
                     return 0;
@@ -1509,6 +1514,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return 0;
             }
             case WM_CLIPBOARDUPDATE:
+                ctx->clipboard.SetPeerEligible(ctx->sync && ctx->sync->CanExchangeClipboard());
                 ctx->clipboard.HandleClipboardUpdate();
                 return 0;
             case WM_HOTKEY:
@@ -1666,8 +1672,8 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
             delete copy;
         }
     };
-    callbacks.onRemoteText = [&ctx](const std::string& text, const std::string& sha256, std::uint64_t generation) {
-        auto* payload = new RemoteTextPayload{text, sha256};
+    callbacks.onRemoteText = [&ctx](const std::string& text, const std::string& sha256, std::uint64_t generation, std::uint64_t clipboardEpoch) {
+        auto* payload = new RemoteTextPayload{text, sha256, clipboardEpoch};
         if (!::IsWindow(ctx.window)) {
             delete payload;
             throw std::runtime_error("main window is unavailable");
@@ -1678,8 +1684,8 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
         }
     };
     callbacks.onRemoteImage = [&ctx](const std::vector<std::byte>& bytes,
-                                     const std::string& mime, const std::string& sha256, std::uint64_t generation) {
-        auto* payload = new RemoteImagePayload{bytes, mime, sha256};
+                                     const std::string& mime, const std::string& sha256, std::uint64_t generation, std::uint64_t clipboardEpoch) {
+        auto* payload = new RemoteImagePayload{bytes, mime, sha256, clipboardEpoch};
         if (!::IsWindow(ctx.window)) {
             delete payload;
             throw std::runtime_error("main window is unavailable");

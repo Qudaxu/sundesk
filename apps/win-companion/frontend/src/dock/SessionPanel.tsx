@@ -3,7 +3,6 @@ import type { SundeckState } from '../bridge';
 import {
   disconnectRemote,
   openSettingsWindow,
-  sendRemoteControlUpdate,
   setClipboardPaused,
   switchToWindows,
 } from '../bridge';
@@ -46,16 +45,10 @@ function SessionSwitch({
 export function SessionPanel({ state, showSessionActions = true }: SessionPanelProps) {
   const { lang, t } = useLanguage();
   const connected = state.sync_state === 'connected';
-  const remote = state.remote_state;
-  const preventSleep = remote?.prevent_sleep_enabled ?? false;
-  const clipboardEnabled = !state.clipboard_paused && (remote?.clipboard_sync_enabled ?? true);
-
-  const toggleClipboard = (enabled: boolean) => {
-    setClipboardPaused(!enabled);
-    if (connected) {
-      sendRemoteControlUpdate({ clipboard_sync_enabled: enabled });
-    }
-  };
+  const clipboardPreferred = !state.clipboard_paused;
+  const clipboardActive = clipboardPreferred && connected &&
+    state.setup_status.companion_session_status === 'confirmed' && !!state.remote_state?.clipboard_sync_enabled &&
+    state.license.tier !== 'unknown' && state.license.tier !== 'expired';
 
   return (
     <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
@@ -79,22 +72,18 @@ export function SessionPanel({ state, showSessionActions = true }: SessionPanelP
 
       <div className="space-y-2.5 py-2.5">
         <div className="flex items-center justify-between gap-3">
-          <span className="font-medium">{t('Keep Mac Awake', '保持 Mac 不休眠')}</span>
-          <SessionSwitch
-            checked={preventSleep}
-            label={t('Keep Mac Awake', '保持 Mac 不休眠')}
-            onChange={(next) => sendRemoteControlUpdate({ prevent_sleep_enabled: next })}
-          />
-        </div>
-
-        <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
           <span className="font-medium">{t('Bidirectional Clipboard Sync', '双向剪贴板同步')}</span>
           <SessionSwitch
-            checked={clipboardEnabled}
+            checked={clipboardPreferred}
             label={t('Bidirectional Clipboard Sync', '双向剪贴板同步')}
-            onChange={toggleClipboard}
+            onChange={(enabled) => setClipboardPaused(!enabled)}
           />
         </div>
+        {!clipboardActive && <p role="status" style={{ color: 'var(--sd-text-secondary)' }}>
+          {clipboardPreferred
+            ? t('Sync waits for a confirmed session with the Mac.', '会话经 Mac 确认后才会同步。')
+            : t('Paused on Windows.', '已在 Windows 暂停。')}
+        </p>}
       </div>
 
       <div className="space-y-1.5 pt-2.5" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>

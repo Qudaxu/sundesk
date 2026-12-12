@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@ public:
     void Stop();
     void HandleClipboardUpdate();
     void SetPaused(bool paused) noexcept;
+    void SetPeerEligible(bool eligible) noexcept;
 
     void ApplyRemoteText(const std::string& text, const std::string& sha256);
     void ApplyRemoteImage(const std::vector<std::byte>& encodedImage,
@@ -37,6 +39,8 @@ private:
     HWND window_ = nullptr;
     bool listening_ = false;
     bool paused_ = false;
+    bool peerEligible_ = false;
+    std::optional<DWORD> suppressedSequence_;
     LocalText onText_;
     LocalImage onImage_;
     ClipboardAntiLoop antiLoop_;
