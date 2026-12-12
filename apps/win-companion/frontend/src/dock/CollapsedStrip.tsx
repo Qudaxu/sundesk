@@ -1,4 +1,4 @@
-import { useEffect, useRef, type DragEvent } from 'react';
+import { useEffect, useRef } from 'react';
 import { SlidersHorizontal } from 'lucide-react';
 import { dockSetTopOffset } from '../bridge';
 import { useLanguage } from '../i18n';
@@ -10,10 +10,9 @@ interface Props {
   onReveal: () => void;
   onToggle: () => void;
   onDragState: (dragging: boolean) => void;
-  onFileDrag: (event: DragEvent, dropped: boolean) => void;
 }
 
-export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, onDragState, onFileDrag }: Props) {
+export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, onDragState }: Props) {
   const { t } = useLanguage();
   const press = useRef<{
     element: HTMLButtonElement;
@@ -83,8 +82,6 @@ export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, 
         };
         onDragState(true);
       }}
-      onDragOver={(event) => onFileDrag(event, false)}
-      onDrop={(event) => onFileDrag(event, true)}
     >
       {visible ? <SlidersHorizontal size={17} /> : (
         <span
