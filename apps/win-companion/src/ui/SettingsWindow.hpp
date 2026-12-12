@@ -22,13 +22,16 @@ struct SettingsWindowCallbacks {
 
 class SettingsWindow {
 public:
-    explicit SettingsWindow(SettingsWindowCallbacks callbacks);
+    enum class Page { Dashboard, FileTransfers };
+    explicit SettingsWindow(SettingsWindowCallbacks callbacks, Page page = Page::Dashboard);
     ~SettingsWindow();
     SettingsWindow(const SettingsWindow&) = delete;
     SettingsWindow& operator=(const SettingsWindow&) = delete;
 
     [[nodiscard]] bool Create(HINSTANCE instance, const std::filesystem::path& userDataDir);
     void Show();
+    void ShowTransfer(HWND origin, bool verifiedStream, std::function<bool()> originStillCurrent);
+    void HideTransfer();
     [[nodiscard]] bool IsVisible() const noexcept { return hwnd_ != nullptr; }
     void PushState(const nlohmann::json& state);
     void Destroy();
@@ -45,6 +48,12 @@ private:
     static std::string WideToUtf8(const wchar_t* wide);
 
     SettingsWindowCallbacks callbacks_;
+    Page page_;
+    HWND transferOrigin_ = nullptr;
+    DWORD transferOriginProcess_ = 0;
+    DWORD transferOriginThread_ = 0;
+    HMONITOR transferMonitor_ = nullptr;
+    std::function<bool()> transferOriginStillCurrent_;
     HWND hwnd_ = nullptr;
     wil::com_ptr<ICoreWebView2Environment> environment_;
     wil::com_ptr<ICoreWebView2Controller> controller_;
