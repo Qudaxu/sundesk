@@ -85,6 +85,14 @@ public final class ClipboardMonitor: @unchecked Sendable {
     private let pollQueue = DispatchQueue(label: "com.sundeck.sync.clipboard", qos: .utility)
     private let logger: StructuredLogger?
 
+    private static let credentialPattern = try? NSRegularExpression(
+        pattern: #"(?i)sundeck://pair(?:\?|\s|$)|SUNDECK1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#
+    )
+
+    static func containsClipboardCredential(_ text: String) -> Bool {
+        credentialPattern?.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
+    }
+
     private var timer: DispatchSourceTimer?
     private var enabled = true
     private var lastObservedChangeCount: Int
@@ -141,6 +149,16 @@ public final class ClipboardMonitor: @unchecked Sendable {
         lock.unlock()
     }
 
+    func configureDelivery(_ onChange: ((ClipboardLocalPayload) -> Void)?) {
+        lock.lock()
+        enabled = onChange != nil
+        onLocalClipboardChanged = onChange
+        lastObservedChangeCount = pasteboard.changeCount
+        lastReceivedHash = nil
+        lastBroadcastHash = nil
+        lock.unlock()
+    }
+
     public func isEnabled() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -175,6 +193,12 @@ public final class ClipboardMonitor: @unchecked Sendable {
             return
         }
 
+        let localText = pasteboard.readText()
+        if let localText, Self.containsClipboardCredential(localText) {
+            lock.unlock()
+            return
+        }
+
         // Check image first if present (e.g., screenshot), otherwise plain text.
         if let pngData = pasteboard.readImagePNG(), !pngData.isEmpty {
             if pngData.count <= SyncProtocolConstants.maxImageBlobBytes {
@@ -188,7 +212,7 @@ public final class ClipboardMonitor: @unchecked Sendable {
                     "size_bytes": .int(pngData.count)
                 ])
             }
-        } else if let text = pasteboard.readText(), !text.isEmpty {
+        } else if let text = localText, !text.isEmpty {
             let (normalized, hash) = Self.normalizeTextAndHash(text)
             if normalized.utf8.count <= SyncProtocolConstants.maxTextClipboardBytes {
                 if hash != lastReceivedHash && hash != lastBroadcastHash {
@@ -201,16 +225,17 @@ public final class ClipboardMonitor: @unchecked Sendable {
                 ])
             }
         }
+        let onChange = onLocalClipboardChanged
         lock.unlock()
 
         if let payloadToEmit {
-            onLocalClipboardChanged?(payloadToEmit)
+            onChange?(payloadToEmit)
         }
     }
 
     public func applyRemoteText(_ text: String, sha256: String) -> ClipboardAckStatus {
         let (normalized, computedHash) = Self.normalizeTextAndHash(text)
-        guard computedHash == sha256.lowercased() else {
+        guard !Self.containsClipboardCredential(normalized), computedHash == sha256.lowercased() else {
             return .rejected
         }
 

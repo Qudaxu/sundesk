@@ -246,6 +246,7 @@ public final class SyncServer: @unchecked Sendable {
 
     // Accessed on the network queue. Keep recent results for reconnect queries.
     private var sessionResults: [SessionResult] = []
+    private var clipboardDelivery: (connectionId: UUID, epoch: UUID)?
     // An older confirmed run cannot regain authority after its query result ages out.
     private var previouslyConfirmedSessionIds: Set<String> = []
     // Test fixtures may inject an independent observation before starting the server.
@@ -253,6 +254,7 @@ public final class SyncServer: @unchecked Sendable {
     private static let retainedSessionCount = 128
 
     public var onGenerationMismatch: (@Sendable () -> Void)?
+    public var onRemoteClientRevoked: (@Sendable (String) -> Void)?
     public var onSnapshotChange: ((SyncServerSnapshot) -> Void)?
 
     public init(
@@ -302,20 +304,15 @@ public final class SyncServer: @unchecked Sendable {
             inboxDirectory: URL(fileURLWithPath: resolvedConfig.inboxPath, isDirectory: true)
         )
         self.clipboardMonitor = clipboardMonitor ?? ClipboardMonitor(logger: logger)
-        self.clipboardMonitor.setEnabled(resolvedConfig.clipboardSyncEnabled)
+        self.clipboardMonitor.configureDelivery(nil)
 
         queue.setSpecific(key: queueKey, value: ())
         self.pairingManager.onClientRevoked = { [weak self] clientId in
-            self?.queue.async { [weak self] in
-                self?.disconnectClient(clientId: clientId, reason: "Token revoked")
-                self?.emitSnapshot()
-            }
-        }
-        self.clipboardMonitor.onLocalClipboardChanged = { [weak self] payload in
-            guard let self, let generation = self.remoteDataTicket() else { return }
-            self.queue.async { [weak self] in
-                guard let self, self.remoteDataTicket() == generation else { return }
-                self.handleLocalClipboardChange(payload)
+            guard let self else { return }
+            if DispatchQueue.getSpecific(key: self.queueKey) != nil {
+                self.stopRevokedClient(clientId)
+            } else {
+                self.queue.async { [weak self] in self?.stopRevokedClient(clientId) }
             }
         }
     }
@@ -394,11 +391,10 @@ public final class SyncServer: @unchecked Sendable {
     private func applyClipboardSyncEnabled(_ enabled: Bool) {
         lock.lock()
         config.clipboardSyncEnabled = enabled
-        let canSync = enabled && !remoteDataPaused
         try? SyncServerConfigStore.save(config, to: configURL)
         lock.unlock()
 
-        clipboardMonitor.setEnabled(canSync)
+        refreshClipboardDelivery()
         emitSnapshot()
     }
 
@@ -417,8 +413,7 @@ public final class SyncServer: @unchecked Sendable {
         let currentConnections = Array(connections.values)
         lock.unlock()
 
-        clipboardMonitor.setEnabled(false)
-        blobStore.removeAll()
+        refreshClipboardDelivery()
         let cancelledOffers = fileDownloadSender.cancelAllActiveOffers()
         for connection in currentConnections where connection.isRemoteDataRequest {
             connection.close(sendWSClose: false, reason: "Mac paused remote data")
@@ -448,9 +443,8 @@ public final class SyncServer: @unchecked Sendable {
                 return
             }
             self.remoteDataPaused = false
-            let enableClipboard = self.config.clipboardSyncEnabled
             self.lock.unlock()
-            self.clipboardMonitor.setEnabled(enableClipboard)
+            self.refreshClipboardDelivery()
             self.broadcastHostState(reason: .hostChanged)
             self.emitSnapshot()
         }
@@ -470,7 +464,14 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func revokePairedClient(clientId: String) {
-        _ = pairingManager.revoke(clientId: clientId)
+        queue.async { [weak self] in
+            _ = self?.pairingManager.revoke(clientId: clientId)
+        }
+    }
+
+    private func stopRevokedClient(_ clientId: String) {
+        disconnectClient(clientId: clientId, reason: "Token revoked")
+        onRemoteClientRevoked?(clientId)
         emitSnapshot()
     }
 
@@ -677,6 +678,13 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func broadcastHostState(reason: RemoteStateSyncReason) {
+        if reason == .licenseChanged {
+            if DispatchQueue.getSpecific(key: queueKey) == nil {
+                queue.async { [weak self] in self?.broadcastHostState(reason: reason) }
+                return
+            }
+            refreshClipboardDelivery()
+        }
         let state = currentHostState()
         lock.lock()
         let unchanged = (lastBroadcastHostState == state)
@@ -781,10 +789,80 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - Clipboard Broadcast
+    // MARK: - Clipboard Exchange
+
+    private func refreshClipboardDelivery() {
+        let owner = clipboardAccessError() == nil ? confirmedClipboardOwner() : nil
+        guard clipboardDelivery?.connectionId != owner?.id else { return }
+
+        // Blob URLs are content-addressed. Their authorization ends with this clipboard epoch.
+        blobStore.removeAll()
+        guard let owner else {
+            clipboardDelivery = nil
+            clipboardMonitor.configureDelivery(nil)
+            return
+        }
+
+        let epoch = UUID()
+        clipboardDelivery = (owner.id, epoch)
+        clipboardMonitor.configureDelivery { [weak self] payload in
+            self?.queue.async { [weak self] in
+                guard let self, self.clipboardDelivery?.epoch == epoch else { return }
+                self.handleLocalClipboardChange(payload)
+            }
+        }
+    }
+
+    private func confirmedClipboardOwner() -> SyncConnectionSession? {
+        guard let result = sessionResults.first(where: { $0.state.status == .confirmed }) else { return nil }
+        lock.lock()
+        let owner = connections[result.connectionId]
+        lock.unlock()
+        guard let owner, owner.isWebSocketActive else { return nil }
+        return owner
+    }
+
+    private func clipboardAccessError(image: Bool = false) -> IPCErrorResponse? {
+        let license = currentLicenseInfo()
+        guard license.tier != "expired", image ? license.capabilities.clipboardImage : license.capabilities.clipboardText else {
+            return IPCErrorResponse(code: .licenseProRequired, message: "Clipboard requires an active trial or Host Pro.")
+        }
+        lock.lock()
+        let paused = remoteDataPaused
+        let enabled = config.clipboardSyncEnabled
+        lock.unlock()
+        if paused { return Self.remoteDataPausedError }
+        if !enabled {
+            return IPCErrorResponse(code: .sessionNotOwner, message: "Clipboard sharing is paused on the Mac.")
+        }
+        return nil
+    }
+
+    private func clipboardAccessError(
+        for session: SyncConnectionSession, claimedOrigin: String?, image: Bool = false
+    ) -> IPCErrorResponse? {
+        if let error = clipboardAccessError(image: image) { return error }
+        guard let clientId = session.authenticatedClientId,
+              claimedOrigin == nil || claimedOrigin?.caseInsensitiveCompare(clientId) == .orderedSame,
+              isConfirmedSessionOwner(session) else { return Self.sessionOwnershipError }
+        return nil
+    }
+
+    fileprivate func authorizeClipboardBlob(clientId: String) -> Result<UUID, IPCErrorResponse> {
+        refreshClipboardDelivery()
+        if let error = clipboardAccessError(image: true) { return .failure(error) }
+        guard let owner = confirmedSessionOwner(clientId: clientId),
+              let delivery = clipboardDelivery, delivery.connectionId == owner.id else {
+            return .failure(Self.sessionOwnershipError)
+        }
+        return .success(delivery.epoch)
+    }
 
     private func handleLocalClipboardChange(_ payload: ClipboardLocalPayload) {
-        guard currentLicenseInfo().tier != "expired" else { return }
+        guard clipboardAccessError() == nil, let owner = confirmedClipboardOwner() else {
+            refreshClipboardDelivery()
+            return
+        }
         let timestamp = Int64(Date().timeIntervalSince1970)
         let message: ClipboardWSMessage
 
@@ -798,10 +876,7 @@ public final class SyncServer: @unchecked Sendable {
             ))
 
         case .image(let pngData, let mime, let sha256):
-            guard currentLicenseInfo().capabilities.clipboardImage else {
-                logger?.info("sync.image_clipboard_gated", "Skipped local image clipboard broadcast under strict Free license gate.")
-                return
-            }
+            guard clipboardAccessError(image: true) == nil else { return }
             switch blobStore.store(data: pngData, mime: mime, expectedSHA256: sha256) {
             case .success(let blob):
                 message = .imageSync(ClipboardImageRefSync(
@@ -818,7 +893,7 @@ public final class SyncServer: @unchecked Sendable {
             }
         }
 
-        broadcast(message, excludingClientId: nil)
+        owner.sendWebSocketMessage(message)
     }
 
     fileprivate func handleIncomingClientMessage(
@@ -827,15 +902,13 @@ public final class SyncServer: @unchecked Sendable {
     ) {
         switch message {
         case .textSync(let textMsg):
-            guard remoteDataTicket() != nil else {
-                session.sendWebSocketMessage(.ack(ClipboardAck(id: textMsg.id, status: .rejected,
-                    error: Self.remoteDataPausedError.error)))
+            if let error = clipboardAccessError(for: session, claimedOrigin: textMsg.originDeviceId) {
+                session.sendWebSocketMessage(.ack(ClipboardAck(id: textMsg.id, status: .rejected, error: error.error)))
                 return
             }
-            guard currentLicenseInfo().tier != "expired" else {
+            guard !ClipboardMonitor.containsClipboardCredential(textMsg.payloadUTF8) else {
                 session.sendWebSocketMessage(.ack(ClipboardAck(id: textMsg.id, status: .rejected,
-                    error: IPCErrorDetail(code: .licenseProRequired,
-                        message: "Clipboard requires an active trial or Host Pro.", retryable: false))))
+                    error: IPCErrorDetail(code: .protoBadRequest, message: "Clipboard item contains SunDeck credentials.", retryable: false))))
                 return
             }
             let status = clipboardMonitor.applyRemoteText(textMsg.payloadUTF8, sha256: textMsg.sha256)
@@ -849,27 +922,10 @@ public final class SyncServer: @unchecked Sendable {
                 ) : nil
             )
             session.sendWebSocketMessage(.ack(ack))
-            if status == .applied {
-                // Layer 3: Relay to other connected clients excluding origin_device_id.
-                broadcast(.textSync(textMsg), excludingClientId: textMsg.originDeviceId ?? session.authenticatedClientId)
-            }
 
         case .imageSync(let imgMsg):
-            guard remoteDataTicket() != nil else {
-                session.sendWebSocketMessage(.ack(ClipboardAck(id: imgMsg.id, status: .rejected,
-                    error: Self.remoteDataPausedError.error)))
-                return
-            }
-            guard currentLicenseInfo().capabilities.clipboardImage else {
-                session.sendWebSocketMessage(.ack(ClipboardAck(
-                    id: imgMsg.id,
-                    status: .rejected,
-                    error: IPCErrorDetail(
-                        code: .licenseProRequired,
-                        message: "Image clipboard sync requires an active SunDeck Pro license when strict licensing is enforced.",
-                        retryable: false
-                    )
-                )))
+            if let error = clipboardAccessError(for: session, claimedOrigin: imgMsg.originDeviceId, image: true) {
+                session.sendWebSocketMessage(.ack(ClipboardAck(id: imgMsg.id, status: .rejected, error: error.error)))
                 return
             }
             let sha = imgMsg.sha256.lowercased()
@@ -886,9 +942,6 @@ public final class SyncServer: @unchecked Sendable {
                     ) : nil
                 )
                 session.sendWebSocketMessage(.ack(ack))
-                if status == .applied {
-                    broadcast(.imageSync(imgMsg), excludingClientId: imgMsg.originDeviceId ?? session.authenticatedClientId)
-                }
 
             case .failure(let err):
                 session.sendWebSocketMessage(.ack(ClipboardAck(
@@ -955,6 +1008,7 @@ public final class SyncServer: @unchecked Sendable {
             sessionResults.remove(at: oldestUnknown)
         }
         sessionResults.append(SessionResult(connectionId: session.id, state: state))
+        refreshClipboardDelivery()
         session.sendSessionState(state)
     }
 
@@ -963,6 +1017,7 @@ public final class SyncServer: @unchecked Sendable {
             $0.state.status == .confirmed && (connectionId == nil || $0.connectionId == connectionId)
         }) else { return }
         sessionResults[index].state.status = .unknown
+        refreshClipboardDelivery()
         remoteControlBridge?.restoreSessionBaseline(currentLicenseInfo())
     }
 
@@ -1258,6 +1313,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
     private(set) var isWebSocketActive = false
     private(set) var isRemoteDataRequest = false
+    private var clipboardBlobEpoch: UUID?
     private(set) var authenticatedClientId: String?
     private(set) var lastPongAt = Date()
 
@@ -1484,6 +1540,24 @@ private final class SyncConnectionSession: @unchecked Sendable {
             }
             sendHTTPAndClose(HTTPResponseBuilder.error(error))
             return
+        }
+
+        if (head.method == "POST" && head.path == "/api/v1/blobs") ||
+            (head.method == "GET" && head.path.hasPrefix("/api/v1/blobs/")) {
+            switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+            case .error(let error):
+                sendHTTPAndClose(HTTPResponseBuilder.error(error))
+                return
+            case .authorized(let client):
+                authenticatedClientId = client.id
+                switch server.authorizeClipboardBlob(clientId: client.id) {
+                case .failure(let error):
+                    sendHTTPAndClose(HTTPResponseBuilder.error(error))
+                    return
+                case .success(let epoch):
+                    clipboardBlobEpoch = epoch
+                }
+            }
         }
 
         if head.method == "GET" && head.path.hasPrefix("/api/v1/files/download/") {
@@ -1769,43 +1843,24 @@ private final class SyncConnectionSession: @unchecked Sendable {
             }
 
         case ("POST", "/api/v1/blobs"):
-            switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
-            case .error(let err):
-                sendHTTPAndClose(HTTPResponseBuilder.error(err))
-            case .authorized:
-                if !server.currentLicenseInfo().capabilities.clipboardImage {
-                    sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
-                        code: .licenseProRequired,
-                        message: "Image clipboard sync requires an active SunDeck Pro license when strict licensing is enforced."
-                    )))
-                    return
-                }
-                let mime = head.headers["content-type"] ?? ""
-                let expectedSHA = head.headers["x-content-sha256"]
-                switch server.blobStore.store(data: body, mime: mime, expectedSHA256: expectedSHA) {
-                case .success(let resp):
-                    sendHTTPAndClose(HTTPResponseBuilder.json(resp, statusCode: 201))
-                case .failure(let err):
-                    sendHTTPAndClose(HTTPResponseBuilder.error(err))
-                }
+            guard validateClipboardBlobEpoch(server: server) else { return }
+            let mime = head.headers["content-type"] ?? ""
+            let expectedSHA = head.headers["x-content-sha256"]
+            switch server.blobStore.store(data: body, mime: mime, expectedSHA256: expectedSHA) {
+            case .success(let resp):
+                sendHTTPAndClose(HTTPResponseBuilder.json(resp, statusCode: 201))
+            case .failure(let error):
+                sendHTTPAndClose(HTTPResponseBuilder.error(error))
             }
 
         case ("GET", let path) where path.hasPrefix("/api/v1/blobs/"):
-            switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
-            case .error(let err):
-                sendHTTPAndClose(HTTPResponseBuilder.error(err))
-            case .authorized:
-                let sha = String(path.dropFirst("/api/v1/blobs/".count))
-                switch server.blobStore.fetch(sha256: sha) {
-                case .success(let blob):
-                    sendHTTPAndClose(HTTPResponseBuilder.build(
-                        statusCode: 200,
-                        contentType: blob.mime,
-                        body: blob.data
-                    ))
-                case .failure(let err):
-                    sendHTTPAndClose(HTTPResponseBuilder.error(err))
-                }
+            guard validateClipboardBlobEpoch(server: server) else { return }
+            let sha = String(path.dropFirst("/api/v1/blobs/".count))
+            switch server.blobStore.fetch(sha256: sha) {
+            case .success(let blob):
+                sendHTTPAndClose(HTTPResponseBuilder.build(statusCode: 200, contentType: blob.mime, body: blob.data))
+            case .failure(let error):
+                sendHTTPAndClose(HTTPResponseBuilder.error(error))
             }
 
         default:
@@ -1814,6 +1869,22 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 statusCode: 404
             ))
         }
+    }
+
+    private func validateClipboardBlobEpoch(server: SyncServer) -> Bool {
+        if let clientId = authenticatedClientId {
+            switch server.authorizeClipboardBlob(clientId: clientId) {
+            case .success(let epoch) where epoch == clipboardBlobEpoch:
+                return true
+            case .failure(let error):
+                sendHTTPAndClose(HTTPResponseBuilder.error(error))
+                return false
+            case .success:
+                break
+            }
+        }
+        sendHTTPAndClose(HTTPResponseBuilder.error(SyncServer.sessionOwnershipError))
+        return false
     }
 
     private func handleWebSocketUpgrade(head: HTTPRequestHead, trailingBytes: Data) {
