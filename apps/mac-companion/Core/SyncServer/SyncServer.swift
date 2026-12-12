@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 import Network
@@ -215,6 +216,7 @@ public final class SyncServer: @unchecked Sendable {
         _ completion: @escaping @Sendable (Result<Void, IPCErrorResponse>) -> Void
     ) -> Void
 
+    fileprivate let sharedFolder: SharedFolderAccess
     private let configURL: URL
     private let logger: StructuredLogger?
     private let displayStatusProvider: SyncDisplayStatusProvider
@@ -272,6 +274,8 @@ public final class SyncServer: @unchecked Sendable {
         advertiseBonjour: Bool = true
     ) throws {
         self.configURL = configURL
+        self.sharedFolder = SharedFolderAccess(
+            storage: configURL.deletingLastPathComponent().appendingPathComponent("shared-folder.json"))
         let resolvedConfig = config ?? SyncServerConfigStore.loadOrCreate(at: configURL)
         self.config = resolvedConfig
         self.actualPort = resolvedConfig.listenPort
@@ -399,6 +403,29 @@ public final class SyncServer: @unchecked Sendable {
         lock.unlock()
 
         clipboardMonitor.setEnabled(canSync)
+        emitSnapshot()
+    }
+
+    public func sharedFolderStatus() -> SharedFolderStatus {
+        sharedFolder.status()
+    }
+
+    public func setSharedFolder(_ folder: URL?, allowedClientIds: Set<String>) throws {
+        let change = {
+            let current = Set(self.pairingManager.pairedClients().map { $0.id.lowercased() })
+            let selected = Set(allowedClientIds.map { $0.lowercased() }).intersection(current)
+            try self.sharedFolder.configure(folder, allowedClientIds: selected)
+            self.invalidateFolderViews()
+        }
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            try change()
+        } else {
+            try queue.sync(execute: change)
+        }
+    }
+
+    private func invalidateFolderViews() {
+        broadcastHostState(reason: .sessionChanged)
         emitSnapshot()
     }
 
@@ -1633,6 +1660,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
             return
         }
 
+        if head.path.hasPrefix("/api/v1/fs/") {
+            handleSharedFolderRequest(head: head, body: body, server: server)
+            return
+        }
+
         switch (head.method, head.path) {
         case ("POST", "/api/v1/pair"):
             let pairReq: PairRequest
@@ -1813,6 +1845,73 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 IPCErrorResponse(code: .protoBadRequest, message: "Unsupported endpoint \(head.method) \(head.path)."),
                 statusCode: 404
             ))
+        }
+    }
+
+    private func handleSharedFolderRequest(head: HTTPRequestHead, body: Data, server: SyncServer) {
+        let client: PairedClientSummary
+        switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+        case .error(let error):
+            sendHTTPAndClose(HTTPResponseBuilder.error(error))
+            return
+        case .authorized(let paired):
+            client = paired
+            authenticatedClientId = client.id
+        }
+        guard let generation = remoteDataGeneration, server.remoteDataTicket() == generation else {
+            sendHTTPAndClose(HTTPResponseBuilder.error(SyncServer.remoteDataPausedError))
+            return
+        }
+        let caps = server.currentLicenseInfo().capabilities
+        guard caps.fileDownload || caps.fileUpload else {
+            sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(code: .licenseProRequired,
+                message: "Shared folders require an active trial or Host Pro.")))
+            return
+        }
+
+        do {
+            if head.method == "GET", head.path == "/api/v1/fs/roots", body.isEmpty {
+                let roots = try server.sharedFolder.roots(for: client.id)
+                sendHTTPAndClose(HTTPResponseBuilder.json(roots, statusCode: 200))
+                return
+            }
+            guard head.method == "POST", body.count <= 64 * 1024,
+                  let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let root = fields["root_id"] as? String, SyncValidation.isValidUUID(root) else {
+                throw SharedFolderAccessError.invalid
+            }
+            switch head.path {
+            case "/api/v1/fs/list":
+                guard fields.count == 3, let path = fields["path"] as? String,
+                      let hidden = fields["show_hidden"] as? NSNumber,
+                      CFGetTypeID(hidden) == CFBooleanGetTypeID() else { throw SharedFolderAccessError.invalid }
+                let entries = try server.sharedFolder.list(rootId: root, clientId: client.id,
+                                                           path: path, showHidden: hidden.boolValue)
+                sendHTTPAndClose(HTTPResponseBuilder.json(entries, statusCode: 200))
+            case "/api/v1/fs/stat-batch":
+                guard fields.count == 2, let paths = fields["paths"] as? [String] else {
+                    throw SharedFolderAccessError.invalid
+                }
+                let entries = try server.sharedFolder.stat(rootId: root, clientId: client.id, paths: paths)
+                sendHTTPAndClose(HTTPResponseBuilder.json(entries, statusCode: 200))
+            case "/api/v1/fs/mkdir":
+                guard caps.fileUpload else {
+                    throw SharedFolderAccessError(.licenseProRequired, "Folder creation requires an active trial or Host Pro.")
+                }
+                guard fields.count == 2, let path = fields["path"] as? String else {
+                    throw SharedFolderAccessError.invalid
+                }
+                let entry = try server.sharedFolder.mkdir(rootId: root, clientId: client.id, path: path)
+                sendHTTPAndClose(HTTPResponseBuilder.json(entry, statusCode: 201))
+            default:
+                sendHTTPAndClose(HTTPResponseBuilder.error(
+                    .init(code: .protoBadRequest, message: "Unknown shared folder endpoint."), statusCode: 404))
+            }
+        } catch let error as SharedFolderAccessError {
+            sendHTTPAndClose(HTTPResponseBuilder.error(error.response))
+        } catch {
+            sendHTTPAndClose(HTTPResponseBuilder.error(
+                .init(code: .fileIOError, message: "Could not access the shared folder.")))
         }
     }
 
