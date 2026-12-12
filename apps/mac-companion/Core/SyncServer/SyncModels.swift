@@ -602,6 +602,7 @@ public struct RemoteControlRequest: Codable, Equatable, Sendable {
     public let type: String
     public let requestId: String
     public let action: RemoteControlAction
+    public let sessionId: String?
     public let changes: RemoteControlChanges?
     public let timestamp: Int64
 
@@ -609,6 +610,7 @@ public struct RemoteControlRequest: Codable, Equatable, Sendable {
         case type
         case requestId = "request_id"
         case action
+        case sessionId = "session_id"
         case changes
         case timestamp
     }
@@ -617,11 +619,13 @@ public struct RemoteControlRequest: Codable, Equatable, Sendable {
         requestId: String = UUID().uuidString.lowercased(),
         action: RemoteControlAction,
         changes: RemoteControlChanges? = nil,
+        sessionId: String? = nil,
         timestamp: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
         self.type = "remote_control_request"
         self.requestId = requestId
         self.action = action
+        self.sessionId = sessionId
         self.changes = changes
         self.timestamp = timestamp
     }
@@ -633,6 +637,7 @@ public struct RemoteControlRequest: Codable, Equatable, Sendable {
         try container.encode(action, forKey: .action)
         if action == .update {
             try container.encodeIfPresent(changes, forKey: .changes)
+            try container.encodeIfPresent(sessionId, forKey: .sessionId)
         }
         try container.encode(timestamp, forKey: .timestamp)
     }
@@ -1080,6 +1085,51 @@ public struct OutgoingFileTransferRecord: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SessionIntent: Encodable, Equatable, Sendable {
+    public let serverId: String
+    public let clientId: String
+    public let sessionId: String
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case serverId = "server_id"
+        case clientId = "client_id"
+        case sessionId = "session_id"
+    }
+
+    private let type = "session_intent"
+}
+
+struct SessionState: Encodable {
+    enum Status: String, Encodable {
+        case pending, confirmed, unknown
+    }
+
+    let identity: SessionIntent
+    var status: Status
+
+    private enum CodingKeys: String, CodingKey {
+        case type, status, reason
+        case serverId = "server_id"
+        case clientId = "client_id"
+        case sessionId = "session_id"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode("session_state", forKey: .type)
+        try container.encode(identity.serverId, forKey: .serverId)
+        try container.encode(identity.clientId, forKey: .clientId)
+        try container.encode(identity.sessionId, forKey: .sessionId)
+        try container.encode(status, forKey: .status)
+        if status == .unknown {
+            try container.encode("unknown", forKey: .reason)
+        } else {
+            try container.encodeNil(forKey: .reason)
+        }
+    }
+}
+
 public enum ClipboardWSMessage: Equatable, Sendable {
     case textSync(ClipboardTextSync)
     case imageSync(ClipboardImageRefSync)
@@ -1087,6 +1137,7 @@ public enum ClipboardWSMessage: Equatable, Sendable {
     case ping(WsPingFrame)
     case pong(WsPongFrame)
     case error(WsErrorFrame)
+    case sessionIntent(SessionIntent)
     case remoteControlRequest(RemoteControlRequest)
     case remoteStateSync(RemoteStateSync)
     case fileOffer(FileOffer)
@@ -1102,6 +1153,7 @@ public enum ClipboardWSMessage: Equatable, Sendable {
         case .ping(let msg): return try encoder.encode(msg)
         case .pong(let msg): return try encoder.encode(msg)
         case .error(let msg): return try encoder.encode(msg)
+        case .sessionIntent(let msg): return try encoder.encode(msg)
         case .remoteControlRequest(let msg): return try encoder.encode(msg)
         case .remoteStateSync(let msg): return try encoder.encode(msg)
         case .fileOffer(let msg): return try encoder.encode(msg)
@@ -1201,6 +1253,14 @@ public enum ClipboardWSMessage: Equatable, Sendable {
             let decoded = try JSONDecoder().decode(WsErrorFrame.self, from: data)
             return .error(decoded)
 
+        case "session_intent":
+            try rejectUnknownKeys(dict, allowed: ["type", "server_id", "client_id", "session_id"])
+            return .sessionIntent(SessionIntent(
+                serverId: try requireUUID(dict, key: "server_id"),
+                clientId: try requireUUID(dict, key: "client_id"),
+                sessionId: try requireUUID(dict, key: "session_id")
+            ))
+
         case "remote_control_request":
             guard let actionRaw = dict["action"] as? String,
                   let action = RemoteControlAction(rawValue: actionRaw) else {
@@ -1218,11 +1278,12 @@ public enum ClipboardWSMessage: Equatable, Sendable {
                     timestamp: ts
                 ))
             case .update:
-                try rejectUnknownKeys(dict, allowed: ["type", "request_id", "action", "changes", "timestamp"])
+                try rejectUnknownKeys(dict, allowed: ["type", "request_id", "action", "changes", "session_id", "timestamp"])
                 guard let rawChanges = dict["changes"] as? [String: Any], !rawChanges.isEmpty else {
                     throw SyncProtocolError(code: .protoBadRequest, message: "'changes' must be a non-empty JSON object.")
                 }
-                let allowedChangeKeys: Set<String> = Set(RemoteControlField.allCases.map(\.rawValue))
+                let sessionId = try requireUUID(dict, key: "session_id")
+                let allowedChangeKeys: Set<String> = ["keymap_mode", "keymap_paused", "display_scale_mode"]
                 let extraChangeKeys = Set(rawChanges.keys).subtracting(allowedChangeKeys)
                 if !extraChangeKeys.isEmpty {
                     throw SyncProtocolError(
@@ -1253,6 +1314,7 @@ public enum ClipboardWSMessage: Equatable, Sendable {
                     requestId: requestId,
                     action: .update,
                     changes: changes,
+                    sessionId: sessionId,
                     timestamp: ts
                 ))
             }
@@ -1553,7 +1615,7 @@ public extension IPCErrorCode {
              .ipcDisplayCreateFailed, .ipcDisplayNotActive,
              .ipcTimeout, .authTLSFingerprintMismatch, .clipboardWriteFailed:
             return 500
-        case .ipcPermissionDenied, .licenseProRequired:
+        case .ipcPermissionDenied, .licenseProRequired, .sessionNotOwner:
             return 403
         }
     }
@@ -1771,6 +1833,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
     public var portConflictError: String?
     public var certSHA256: String
     public var clipboardSyncEnabled: Bool
+    public var remoteDataPaused: Bool
     public var connectedClientCount: Int
     public var connectedClientIds: Set<String>
     public var pairedClients: [PairedClientSummary]
@@ -1788,6 +1851,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         portConflictError: String? = nil,
         certSHA256: String = "",
         clipboardSyncEnabled: Bool = true,
+        remoteDataPaused: Bool = false,
         connectedClientCount: Int = 0,
         connectedClientIds: Set<String> = [],
         pairedClients: [PairedClientSummary] = [],
@@ -1804,6 +1868,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         self.portConflictError = portConflictError
         self.certSHA256 = certSHA256
         self.clipboardSyncEnabled = clipboardSyncEnabled
+        self.remoteDataPaused = remoteDataPaused
         self.connectedClientCount = connectedClientCount
         self.connectedClientIds = connectedClientIds
         self.pairedClients = pairedClients

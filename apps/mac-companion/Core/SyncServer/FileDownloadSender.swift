@@ -403,6 +403,22 @@ public final class FileDownloadSender: @unchecked Sendable {
         return true
     }
 
+    func cancelAllActiveOffers() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let active = entries.compactMap { transferId, entry in
+            (entry.state == .offered || entry.state == .streaming) ? transferId : nil
+        }
+        for transferId in active {
+            entries.removeValue(forKey: transferId)
+            updateRecordLocked(transferId: transferId) { record in
+                record.phase = .cancelled
+                record.errorMessage = SunDeckL10n.t("Transfer cancelled", zh: "已取消发送")
+            }
+        }
+        return active
+    }
+
     public func handleClientAck(_ ack: FileTransferAck) {
         let transferId = ack.transferId.lowercased()
         lock.lock()

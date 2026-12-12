@@ -146,11 +146,11 @@ final class RemoteControlAndScaleTests: XCTestCase {
 
     func testStrictWebSocketMessageDecodeValidation() throws {
         // Empty changes rejected
-        let emptyChanges = #"{"type":"remote_control_request","request_id":"550e8400-e29b-41d4-a716-446655440101","action":"update","changes":{},"timestamp":1733100000}"#
+        let emptyChanges = #"{"type":"remote_control_request","request_id":"550e8400-e29b-41d4-a716-446655440101","action":"update","session_id":"550e8400-e29b-41d4-a716-446655440102","changes":{},"timestamp":1733100000}"#
         XCTAssertThrowsError(try ClipboardWSMessage.decodeStrict(from: Data(emptyChanges.utf8)))
 
         // Unknown field inside changes -> CONTROL_UNSUPPORTED_FIELD
-        let unknownField = #"{"type":"remote_control_request","request_id":"550e8400-e29b-41d4-a716-446655440101","action":"update","changes":{"unknown_knob":true},"timestamp":1733100000}"#
+        let unknownField = #"{"type":"remote_control_request","request_id":"550e8400-e29b-41d4-a716-446655440101","action":"update","session_id":"550e8400-e29b-41d4-a716-446655440102","changes":{"unknown_knob":true},"timestamp":1733100000}"#
         do {
             _ = try ClipboardWSMessage.decodeStrict(from: Data(unknownField.utf8))
             XCTFail("Expected unknown field inside changes to fail")

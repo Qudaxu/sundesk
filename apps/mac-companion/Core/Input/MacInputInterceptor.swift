@@ -309,7 +309,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
         notifyStateChange()
     }
 
-    public func setMode(_ mode: MacKeymapMode) {
+    public func setMode(_ mode: MacKeymapMode, persist: Bool = true) {
         var released: [SyntheticMacKeyEvent] = []
         var updatedConfig: MacKeymapConfig?
 
@@ -321,7 +321,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
         if !released.isEmpty {
             postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
         }
-        if let updatedConfig {
+        if persist, let updatedConfig {
             persistConfigAsync(updatedConfig)
         }
         logger.info("input.mode_changed", "Keymap mode switched.", fields: [

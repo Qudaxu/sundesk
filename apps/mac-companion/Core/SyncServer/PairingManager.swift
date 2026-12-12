@@ -215,8 +215,8 @@ public final class PairingManager: @unchecked Sendable {
         )
 
         if let maxControllers = licenseInfo.maxControllers {
-            let distinctOtherClients = Set(clientsByTokenHash.values.map(\.clientId))
-                .subtracting([request.clientId])
+            let distinctOtherClients = Set(clientsByTokenHash.values.map { $0.clientId.lowercased() })
+                .subtracting([request.clientId.lowercased()])
             if distinctOtherClients.count >= maxControllers {
                 logger?.warn("sync.pair_controller_limit", "Rejected pairing due to license max_controllers limit.", fields: [
                     "max_controllers": .int(maxControllers)
@@ -242,7 +242,7 @@ public final class PairingManager: @unchecked Sendable {
 
         // Replace any older token belonging to the same client_id.
         let existingKeys = clientsByTokenHash
-            .filter { $0.value.clientId == request.clientId }
+            .filter { $0.value.clientId.caseInsensitiveCompare(request.clientId) == .orderedSame }
             .map(\.key)
         for oldHash in existingKeys {
             clientsByTokenHash.removeValue(forKey: oldHash)
@@ -359,7 +359,7 @@ public final class PairingManager: @unchecked Sendable {
         var didRevoke = false
         lock.lock()
         let matchingHashes = clientsByTokenHash
-            .filter { $0.value.clientId == clientId }
+            .filter { $0.value.clientId.caseInsensitiveCompare(clientId) == .orderedSame }
             .map(\.key)
         for hash in matchingHashes {
             clientsByTokenHash.removeValue(forKey: hash)
