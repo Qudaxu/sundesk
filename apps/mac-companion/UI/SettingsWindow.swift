@@ -381,7 +381,7 @@ private struct PairingSettingsView: View {
                 }
             }
 
-            // T11: Shared folder settings
+            SharedFolderSettingsView(model: model, delegate: delegate)
 
             Button(t("Add device…", zh: "添加设备…")) {
                 pairingDevice = .windows
