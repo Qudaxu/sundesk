@@ -135,7 +135,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(statusHTTP.statusCode, 200)
         let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
-        XCTAssertEqual(statusResp.licenseTier, "free")
+        XCTAssertEqual(statusResp.licenseTier, "trial")
         XCTAssertFalse(String(decoding: statusHTTP.body, as: UTF8.self).contains("license_key"))
 
         // 3) Connect WSS /api/v1/ws, push Chinese text & image blob from Win -> Mac, and receive Mac -> Win text.
@@ -155,6 +155,14 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(initialSync.status, .sync)
         XCTAssertEqual(initialSync.reason, .initialSync)
         XCTAssertNil(initialSync.requestId)
+        for data in [pairHTTP.body, statusHTTP.body, initialSyncData] {
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let snapshot = obj["state"] as? [String: Any] ?? obj
+            XCTAssertEqual(snapshot["server_id"] as? String, config.serverId)
+            XCTAssertEqual(snapshot["license_tier"] as? String, "trial")
+            XCTAssertEqual(snapshot["trial_days_remaining"] as? Int, 7)
+            XCTAssertNotNil(snapshot["trial_expires_at"] as? Int)
+        }
 
         let (normText, textSha) = ClipboardMonitor.normalizeTextAndHash("跨端同步测试 🚀")
         let textMsg = ClipboardTextSync(
@@ -278,6 +286,90 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(revokeErr.error.code, .authTokenRevoked)
     }
 
+    func testDayEightColdStartActivationAndReadbackOverTLS() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let signing = Curve25519.Signing.PrivateKey()
+        let verifier = try Ed25519LicenseVerifier(publicKeyRaw: signing.publicKey.rawRepresentation)
+        func key(_ tier: String = "pro", expiry: String = "null") throws -> String {
+            let payload = """
+            {"license_id":"\(UUID().uuidString)","tier":"\(tier)","issued_at":1700000000,"expires_at":\(expiry),"max_mac_hosts":1,"max_controllers":null}
+            """
+            let prefix = "SUNDECK1." + Base64URLCodec.encodeUnpadded(Data(payload.utf8))
+            return prefix + "." + Base64URLCodec.encodeUnpadded(try signing.signature(for: Data(prefix.utf8)))
+        }
+        let dir = root.appendingPathComponent("keys")
+        let file = dir.appendingPathComponent("license.key")
+        let authority = LicenseManager(storageURL: file, verifier: verifier,
+            trialKeychainStore: InMemoryTrialAnchorStore(initialTimestamp: 1_750_000_000),
+            trialDefaultsStore: InMemoryTrialAnchorStore(),
+            now: { Date(timeIntervalSince1970: 1_750_604_800) })
+        let config = SyncServerConfig(listenPort: 0, inboxPath: root.path)
+        let server = try SyncServer(config: config, configURL: root.appendingPathComponent("config"),
+            tlsDirectoryURL: root.appendingPathComponent("tls"), pairingStorageURL: root.appendingPathComponent("pair"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()), licenseManager: authority)
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Day 8")
+        XCTAssertEqual(pair.licenseTier, "expired")
+        XCTAssertEqual(pair.trialExpiresAt, 1_750_604_800)
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pair.token, clientId: id)
+        defer { ws.close() }
+        func nextState() throws -> RemoteStateSync {
+            let data = try ws.receiveNextTextMessage(timeout: 3)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("SUNDECK1."))
+            guard case .remoteStateSync(let msg) = try ClipboardWSMessage.decodeStrict(from: data)
+            else { throw CocoaError(.coderInvalidValue) }
+            return msg
+        }
+        XCTAssertEqual(try nextState().state.licenseTier, "expired")
+        @discardableResult
+        func request(_ method: String, _ path: String, key: String? = nil, target: String? = nil,
+                     authenticated: Bool = true, status: Int = 200, error: String? = nil) throws -> Data {
+            let body = try key.map { try JSONEncoder().encode(["server_id": target ?? pair.serverId, "license_key": $0]) }
+            var headers = ["Content-Type": "application/json"]
+            if authenticated { headers["Authorization"] = "Bearer " + pair.token }
+            let res = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest:
+                buildHTTPRequest(method: method, path: "/api/v1/" + path, headers: headers, body: body ?? Data()))
+            XCTAssertEqual(res.statusCode, status)
+            let text = String(decoding: res.body, as: UTF8.self)
+            XCTAssertFalse(text.contains("SUNDECK1."))
+            if let error { XCTAssertTrue(text.contains(error)) }
+            return res.body
+        }
+        let endpoint = "license/activate", valid = try key()
+        try request("POST", endpoint, key: valid, authenticated: false, status: 401)
+        try request("POST", endpoint, key: valid, target: UUID().uuidString, status: 409, error: "LICENSE_TARGET_MISMATCH")
+        try request("POST", endpoint, key: valid + "x", status: 422, error: "LICENSE_KEY_INVALID")
+        try request("POST", endpoint, key: key(expiry: "1700000001"), status: 422, error: "LICENSE_KEY_INVALID")
+        try Data().write(to: dir)
+        try request("POST", endpoint, key: valid, status: 500, error: "LICENSE_STORAGE_FAILED")
+        try FileManager.default.removeItem(at: dir)
+        func status() throws -> ServerStatusResponse {
+            try JSONDecoder().decode(ServerStatusResponse.self, from: request("GET", "status"))
+        }
+        XCTAssertEqual(try status().licenseTier, "expired")
+        // Treat the first successful reply as lost. Recover from the durable state.
+        try request("POST", endpoint, key: valid)
+        let changed = try nextState()
+        XCTAssertEqual(changed.reason, .licenseChanged)
+        XCTAssertEqual(changed.state.licenseTier, "pro")
+        XCTAssertTrue(LicenseManager(storageURL: file, verifier: verifier).currentSnapshot().isPro)
+        XCTAssertEqual(try status().licenseTier, "pro")
+        let replay = try request("POST", endpoint, key: valid)
+        XCTAssertTrue(try XCTUnwrap(JSONSerialization.jsonObject(with: replay) as? [String: Any])["trial_expires_at"] is NSNull)
+        try request("POST", endpoint, key: key("free"), status: 422, error: "LICENSE_KEY_INVALID")
+        try request("POST", endpoint, key: key(expiry: "4102444800"), status: 422, error: "LICENSE_KEY_INVALID")
+        XCTAssertEqual(try status().licenseTier, "pro")
+        try ws.sendText(ClipboardWSMessage.remoteControlRequest(RemoteControlRequest(
+            requestId: UUID().uuidString, action: .getState)).encode())
+        XCTAssertEqual(try nextState().reason, .query)
+        try request("DELETE", "pair")
+        try request("GET", "status", status: 401)
+    }
+
     func testPairAndStatusNeverExposeSignedLicense() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sync-lic-it-\(UUID().uuidString)", isDirectory: true)
@@ -317,7 +409,7 @@ final class SyncServerIntegrationTests: XCTestCase {
             tlsDirectoryURL: tmpRoot.appendingPathComponent("tls", isDirectory: true),
             pairingStorageURL: tmpRoot.appendingPathComponent("paired_clients.json"),
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
-            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+            licenseManager: licenseManager
         )
         try server.start()
         defer { server.stop() }
@@ -529,7 +621,7 @@ final class SyncServerIntegrationTests: XCTestCase {
             pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
             remoteControlBridge: bridge,
-            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+            licenseManager: licenseManager
         )
         try server.start()
         defer { server.stop() }
@@ -719,7 +811,7 @@ final class SyncServerIntegrationTests: XCTestCase {
             tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
             pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
-            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+            licenseManager: licenseManager
         )
         try server.start()
         defer { server.stop() }

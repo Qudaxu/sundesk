@@ -970,10 +970,13 @@ private struct LicenseSettingsView: View {
                             case .activated:
                                 licenseInput = ""
                                 feedback = t(
-                                    "Activated! Lifetime access unlocked and ready to sync to Windows.",
-                                    zh: "激活成功，已解锁全部功能并支持同步到 Windows。"
+                                    "Host Pro is active on this Mac.",
+                                    zh: "此 Mac 已激活 Host Pro。"
                                 )
                                 isError = false
+                            case .storageFailed:
+                                feedback = t("Could not save license. Check disk access and retry.", zh: "无法保存授权，请检查磁盘权限后重试。")
+                                isError = true
                             case .rejected(let reason):
                                 feedback = t("Activation failed: \(reason)", zh: "激活失败：\(reason)")
                                 isError = true

@@ -209,7 +209,7 @@ public final class PairingManager: @unchecked Sendable {
         }
 
         let licenseInfo = licenseInfoProvider?() ?? SyncLicenseInfo(
-            tier: "free",
+            tier: "trial",
             capabilities: SyncCapabilities(),
             maxControllers: nil
         )
@@ -270,7 +270,7 @@ public final class PairingManager: @unchecked Sendable {
             serverId: serverId,
             serverName: serverName,
             certSHA256: certSHA256,
-            capabilities: licenseInfo.capabilities,
+            license: licenseInfo,
             networkProfile: NetworkAddressDiscovery.buildNetworkProfile(
                 remoteAccessIntent: remoteAccessIntentProvider?()
             )
