@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/ws-envelope.schema.json",
+  "oneOf": [
+    {"$ref": "../clipboard.schema.json#/$defs/ClipboardTextSync"},
+    {"$ref": "../clipboard.schema.json#/$defs/ClipboardImageRefSync"},
+    {"$ref": "../clipboard.schema.json#/$defs/ClipboardAck"},
+    {"$ref": "../clipboard.schema.json#/$defs/PingFrame"},
+    {"$ref": "../clipboard.schema.json#/$defs/PongFrame"},
+    {
+      "type": "object",
+      "required": ["type", "error"],
+      "additionalProperties": false,
+      "properties": {"type": {"const": "error"}, "error": {"$ref": "common-error.schema.json#/$defs/ErrorDetail"}}
+    },
+    {"$ref": "remote-control.schema.json"},
+    {"$ref": "session.schema.json"}
+  ]
+}
