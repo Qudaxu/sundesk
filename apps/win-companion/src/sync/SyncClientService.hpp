@@ -58,8 +58,7 @@ public:
     void BindLegacyLicense();
     void SetClipboardPaused(bool paused) noexcept;
     void SetStrictLicenseEnforcement(bool enabled);
-    void ImportManualLicense(std::string rawKey);
-    void ClearLocalLicense();
+    void ActivateHost(std::string serverId, std::uint64_t generation, std::string rawKey);
     void RefreshServerStatus();
 
     void SendLocalText(std::string text, std::string sha256);
@@ -115,14 +114,12 @@ private:
     void EnqueueDownloadJob(std::function<void()> job);
     void UploadLoop();
     void DownloadLoop();
-    [[nodiscard]] license::LicenseEntitlements CurrentEntitlements();
-    void ApplyLicenseKey(const std::string& rawKey, const std::string& source,
-                         bool persist, bool emitFeedback);
+    [[nodiscard]] Capabilities CurrentEntitlements();
+    void SetHostEntitlement(std::optional<HostEntitlement> host);
     void EmitLicenseState();
 
     CredentialStore store_;
     license::LicenseStore licenseStore_;
-    license::LicenseVerifier licenseVerifier_;
     Callbacks callbacks_;
     boost::asio::io_context io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> workGuard_;
@@ -137,12 +134,12 @@ private:
     std::mutex credentialsMutex_;
     std::optional<SyncCredentials> credentials_;
     std::mutex licenseMutex_;
-    license::LicenseVerificationResult licenseResult_;
-    std::string licenseSource_ = "none";
+    std::optional<HostEntitlement> hostEntitlement_;
+    std::uint64_t statusRevision_ = 0;
+    bool activating_ = false;
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
     std::atomic<bool> strictLicenseEnforced_ = license::IsStrictLicenseEnforcementEnabled();
-    std::atomic<bool> hostTrialExpired_ = false;
 
     std::mutex jobsMutex_;
     std::condition_variable jobsReady_;

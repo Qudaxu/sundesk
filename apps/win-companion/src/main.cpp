@@ -154,8 +154,8 @@ struct AppContext {
     nlohmann::json remoteState = nullptr;
     nlohmann::json remoteControlFeedback = nullptr;
     nlohmann::json license = {
-        {"status", "unlicensed"},
-        {"tier", "free"},
+        {"status", "unknown"},
+        {"tier", "unknown"},
         {"perpetual", false},
         {"expires_at", nullptr},
         {"license_id", nullptr},
@@ -163,11 +163,11 @@ struct AppContext {
         {"strict_gate_enforced", false},
         {"message", ""},
         {"capabilities", {
-            {"dynamic_hidpi", true},
-            {"uu_office_keymap", true},
-            {"clipboard_image", true},
-            {"file_upload", true},
-            {"file_download", true}
+            {"dynamic_hidpi", false},
+            {"uu_office_keymap", false},
+            {"clipboard_image", false},
+            {"file_upload", false},
+            {"file_download", false}
         }}
     };
     nlohmann::json licenseFeedback = nullptr;
@@ -270,6 +270,7 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"theme_preference", themePreference.empty() ? nlohmann::json(nullptr)
                                                           : nlohmann::json(themePreference)},
             {"strict_license_forced", strictLicenseForced},
+            {"device_generation", sync ? sync->DeviceGeneration() : 0},
             {"paired_devices", pairedDevices}, {"active_device_id", activeDeviceId},
             {"pairing_result", pairingResult}, {"legacy_license_available", legacyLicenseAvailable},
             {"moonlight_focused", moonlightFocused},
@@ -1071,9 +1072,8 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             candidate.virtualKey = VirtualKeyFromName(message.at("key").get<std::string>());
             (void)ApplyHotkey(ctx, candidate);
         } else if (type == "import_license") {
-            ctx.sync->ImportManualLicense(message.at("key").get<std::string>());
-        } else if (type == "clear_license") {
-            ctx.sync->ClearLocalLicense();
+            ctx.sync->ActivateHost(message.at("server_id").get<std::string>(),
+                message.at("device_generation").get<std::uint64_t>(), message.at("key").get<std::string>());
         } else if (type == "set_strict_license") {
             if (ctx.strictLicenseForced) return;
             const bool enabled = message.at("enabled").get<bool>();

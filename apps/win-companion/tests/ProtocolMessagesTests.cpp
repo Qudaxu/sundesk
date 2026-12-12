@@ -26,10 +26,14 @@ TEST_CASE("pairing messages round trip with schema fields") {
     response.server_id = kOtherId;
     response.server_name = "Mac-mini.local";
     response.cert_sha256 = kDigest;
-    response.license_key = std::nullopt;
+    response.license_tier = "pro";
     response.capabilities = Caps();
     const auto responseJson = ToJson(response);
-    REQUIRE(responseJson.at("license_key").is_null());
+    REQUIRE_FALSE(responseJson.contains("license_key"));
+    REQUIRE(responseJson.at("trial_expires_at").is_null());
+    auto invalid = responseJson;
+    invalid["license_key"] = nullptr;
+    REQUIRE_THROWS(PairResponseFromJson(invalid));
     REQUIRE(PairResponseFromJson(responseJson).capabilities.max_upload_file_bytes == 4294967296ULL);
 }
 
@@ -38,7 +42,8 @@ TEST_CASE("server status round trip includes nullable optional fields") {
     status.server_id = kOtherId;
     status.server_name = "Mac mini";
     status.server_version = "0.1.0";
-    status.license_tier = "free";
+    status.license_tier = "expired";
+    status.trial_expires_at = 1750000000;
     status.virtual_display_active = false;
     status.capabilities = Caps();
     const auto encoded = ToJson(status);
@@ -101,7 +106,7 @@ TEST_CASE("unknown fields malformed UUIDs and invalid enums are rejected") {
     REQUIRE_THROWS(ErrorDetailFromJson(json{{"code", "MADE_UP"}, {"message", "bad"}, {"retryable", false}}));
 }
 
-TEST_CASE("v1.0 capabilities and network profile parse backward-compatibly and strictly") {
+TEST_CASE("G2 requires complete capabilities and consistent host trial state") {
     const json legacyCaps = {
         {"clipboard_text", true},
         {"clipboard_image", true},
@@ -137,12 +142,17 @@ TEST_CASE("v1.0 capabilities and network profile parse backward-compatibly and s
         {"license_key", nullptr},
         {"capabilities", legacyCaps}
     };
-    const auto parsedLegacy = PairResponseFromJson(pairLegacy);
-    REQUIRE(parsedLegacy.capabilities.file_download == true);
-    REQUIRE(parsedLegacy.capabilities.remote_control == true);
-    REQUIRE_FALSE(parsedLegacy.network_profile.has_value());
+    REQUIRE_THROWS(PairResponseFromJson(pairLegacy));
+
 
     json pairWithProfile = pairLegacy;
+    pairWithProfile.erase("license_key");
+    pairWithProfile["license_tier"] = "trial";
+    pairWithProfile["trial_expires_at"] = 1750000000;
+    pairWithProfile["trial_days_remaining"] = 0;
+    REQUIRE_THROWS(PairResponseFromJson(pairWithProfile));
+    pairWithProfile["trial_days_remaining"] = 7;
+    REQUIRE_THROWS(PairResponseFromJson(pairWithProfile));
     pairWithProfile["capabilities"] = fullCaps;
     pairWithProfile["network_profile"] = ToJson(profile);
     const auto parsedFull = PairResponseFromJson(pairWithProfile);
@@ -199,6 +209,8 @@ TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shap
     stateSync.status = "applied";
     stateSync.reason = "control_request";
     stateSync.timestamp = 1732500103;
+    stateSync.state.server_id = kOtherId;
+    stateSync.state.license_tier = "pro";
     stateSync.state.keymap_mode = "uu_office";
     stateSync.state.display_scale_mode = "hidpi_2x";
     stateSync.state.virtual_display.active = true;

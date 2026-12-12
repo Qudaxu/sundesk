@@ -63,18 +63,6 @@ std::string FilenameUtf8(const std::filesystem::path& path) {
     return std::string(value.begin(), value.end());
 }
 
-std::string LicenseStatusString(sundeck::license::LicenseValidationStatus status) {
-    using sundeck::license::LicenseValidationStatus;
-    switch (status) {
-        case LicenseValidationStatus::Unlicensed: return "unlicensed";
-        case LicenseValidationStatus::Valid: return "valid";
-        case LicenseValidationStatus::Expired: return "expired";
-        case LicenseValidationStatus::InvalidSignature: return "invalid_signature";
-        case LicenseValidationStatus::Malformed: return "malformed";
-    }
-    return "unlicensed";
-}
-
 }  // namespace
 
 class SyncClientService::WebSocketSession : public std::enable_shared_from_this<WebSocketSession> {
@@ -755,6 +743,12 @@ void SyncClientService::DoPair(PairingTarget target, std::string pin,
                                            : CertPinning::TrustOnFirstUse());
         SyncHttpClient client;
         const auto response = client.Pair(target, pin, request, tls);
+        if (known != savedDevices_.devices.end() && known->second.cert_sha256 == response.cert_sha256 &&
+            known->second.server_id != response.server_id)
+            throw SyncError("LICENSE_TARGET_MISMATCH", "Mac identity changed.");
+        if (auto saved = savedDevices_.devices.find(response.server_id);
+            saved != savedDevices_.devices.end() && saved->second.cert_sha256 != response.cert_sha256)
+            throw SyncError("AUTH_TLS_FINGERPRINT_MISMATCH", "Mac certificate changed.");
         SyncCredentials credentials{response.token, response.server_id, response.server_name,
                                     target.host, target.port, response.cert_sha256, request.client_id,
                                     response.network_profile};
@@ -766,14 +760,6 @@ void SyncClientService::DoPair(PairingTarget target, std::string pin,
         next.devices.insert_or_assign(id, std::move(credentials));
         CommitDevices(std::move(next));
 
-        if (response.license_key && !response.license_key->empty() &&
-            licenseVerifier_.Verify(*response.license_key).status == license::LicenseValidationStatus::Valid) {
-            try {
-                licenseStore_.ForDevice(id).Save({*response.license_key, "mac_sync"});
-            } catch (const std::exception& error) {
-                sundeck::log::Log()->warn("device license could not be cached: {}", error.what());
-            }
-        }
         if (first || refreshActive) {
             LoadActiveDevice();
             CreateSession();
@@ -793,7 +779,7 @@ void SyncClientService::DoPair(PairingTarget target, std::string pin,
 }
 
 bool SyncClientService::CanChangeDevice() {
-    if (activeWork_ == 0) return true;
+    if (!activating_ && activeWork_ == 0) return true;
     EmitError("DEVICE_BUSY", "正在同步数据。请等待传输完成或取消可取消的传输后重试。");
     return false;
 }
@@ -970,31 +956,12 @@ license::LicenseStore SyncClientService::ActiveLicenseStore() const {
 }
 
 void SyncClientService::LoadActiveLicense() {
-    {
-        std::lock_guard lock(licenseMutex_);
-        licenseResult_ = {};
-        licenseSource_ = "none";
-    }
-    try {
-        auto record = savedDevices_.activeId.empty() && !legacyLicenseAvailable_
-            ? std::nullopt : ActiveLicenseStore().Load();
-        if (!record && !savedDevices_.activeId.empty() &&
-            (savedDevices_.legacy || savedDevices_.legacyLicenseTarget == savedDevices_.activeId)) {
-            record = licenseStore_.Load();
-        }
-        if (record) {
-            ApplyLicenseKey(record->license_key, record->source, false, false);
-            return;
-        }
-    } catch (const std::exception& error) {
-        sundeck::log::Log()->warn("cached license load failed: {}", error.what());
-    }
-    EmitLicenseState();
+    SetHostEntitlement(std::nullopt);
 }
 
 void SyncClientService::LoadActiveDevice() {
     ++deviceGeneration_;
-    hostTrialExpired_.store(false);
+    activating_ = false;
     {
         std::lock_guard lock(activeDownloadsMutex_);
         for (const auto& [id, flag] : activeDownloads_) {
@@ -1080,6 +1047,7 @@ void SyncClientService::CreateSession() {
     WebSocketSession::SessionCallbacks callbacks;
     callbacks.state = [this, generation](const std::string& state, const std::string& code) {
         if (stopped_ || generation != deviceGeneration_) return;
+        if (state != "connected") SetHostEntitlement(std::nullopt);
         Emit("sync_state", {{"state", state}, {"code", code}});
         if (state == "connected") {
             RefreshServerStatus();
@@ -1247,12 +1215,9 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     }
     if (type == "remote_state_sync") {
         const auto sync = RemoteStateSyncFromJson(message);
-        const bool expiredOnHost = !sync.state.capabilities.file_upload &&
-                                   sync.state.strict_gate_enforced &&
-                                   sync.state.license_tier != "pro";
-        if (hostTrialExpired_.exchange(expiredOnHost) != expiredOnHost) {
-            EmitLicenseState();
-        }
+        if (sync.state.server_id != savedDevices_.activeId) return;
+        SetHostEntitlement(sync.state);
+        if (sync.reason == "license_changed") RefreshServerStatus();
         nlohmann::json payload = {
             {"status", sync.status},
             {"reason", sync.reason},
@@ -1604,14 +1569,12 @@ void SyncClientService::DownloadLoop() {
     }
 }
 
-license::LicenseEntitlements SyncClientService::CurrentEntitlements() {
-    license::LicenseVerificationResult current;
-    {
-        std::lock_guard lock(licenseMutex_);
-        current = licenseResult_;
-    }
-    const bool gateEnforced = strictLicenseEnforced_.load() || hostTrialExpired_.load();
-    return license::LicenseEntitlements::Compute(current, gateEnforced);
+Capabilities SyncClientService::CurrentEntitlements() {
+    std::lock_guard lock(licenseMutex_);
+    if (hostEntitlement_ && hostEntitlement_->license_tier != "expired") return hostEntitlement_->capabilities;
+    Capabilities disabled{};
+    disabled.file_download = disabled.remote_control = disabled.dynamic_hidpi = disabled.uu_office_keymap = false;
+    return disabled;
 }
 
 void SyncClientService::UploadLoop() {
@@ -1651,169 +1614,94 @@ void SyncClientService::UploadLoop() {
     }
 }
 
-void SyncClientService::ImportManualLicense(std::string rawKey) {
-    asio::post(io_, [this, rawKey = std::move(rawKey)] {
-        if (savedDevices_.activeId.empty()) {
-            Emit("license_feedback", {{"ok", false}, {"message", "请先选择一台已配对的 Mac，再导入授权。"}});
+void SyncClientService::ActivateHost(std::string serverId, std::uint64_t generation, std::string key) {
+    asio::post(io_, [this, serverId = std::move(serverId), generation, key = std::move(key)] {
+        const auto device = Credentials();
+        if (stopped_ || generation != deviceGeneration_ || !device || device->server_id != serverId ||
+            activating_ || key.empty() || key.size() > 8192) {
+            Emit("license_feedback", {{"ok", false}, {"message", "请重新确认目标 Mac 和激活码。"}});
             return;
         }
-        const auto trimmed = license::LicenseVerifier::TrimWhitespace(rawKey);
-        ApplyLicenseKey(trimmed, "manual", true, true);
-    });
-}
-
-void SyncClientService::ClearLocalLicense() {
-    if (stopped_.load()) return;
-    asio::post(io_, [this] {
-        if (stopped_.load()) return;
-        try {
-            ActiveLicenseStore().Clear();
-            if (savedDevices_.activeId.empty()) {
-                legacyLicenseAvailable_ = false;
-                EmitDeviceList();
-            }
-        } catch (const std::exception&) {
-            Emit("license_feedback", {{"ok", false}, {"message", "无法清除本地离线授权。"}});
-            return;
-        } catch (...) {
-            Emit("license_feedback", {{"ok", false}, {"message", "无法清除本地离线授权。"}});
-            return;
-        }
-        {
-            std::lock_guard lock(licenseMutex_);
-            licenseResult_ = {};
-            licenseSource_ = "none";
-        }
+        activating_ = true;
         EmitLicenseState();
-        Emit("license_feedback", {{"ok", true}, {"message", "已清除本地离线授权缓存，恢复未激活状态。"}});
-    });
-}
-
-void SyncClientService::RefreshServerStatus() {
-    if (stopped_.load()) return;
-    asio::post(io_, [this, generation = EventGeneration()]() mutable {
-        if (stopped_.load() || generation != deviceGeneration_) return;
-        auto credentials = Credentials();
-        if (!credentials) return;
-        EnqueueJob([this, credentials = *credentials, generation] {
-            if (stopped_.load() || generation != deviceGeneration_) return;
+        EnqueueJob([this, device = *device, generation, key] {
+            std::string failure;
+            std::optional<ServerStatusResponse> verified;
             try {
                 SyncHttpClient client;
-                const auto status = client.Status(credentials);
-                if (stopped_.load()) return;
-                asio::post(io_, [this, generation, status] {
-                    if (stopped_.load() || generation != deviceGeneration_) return;
-                    if (status.license_key && !status.license_key->empty()) {
-                        ApplyLicenseKey(*status.license_key, "mac_sync", true, false);
-                    } else {
-                        const bool expiredOnHost = !status.capabilities.file_upload &&
-                                                   status.license_tier != "pro";
-                        if (hostTrialExpired_.exchange(expiredOnHost) != expiredOnHost) {
-                            EmitLicenseState();
-                        }
-                    }
-                    if (status.network_profile) UpdateNetworkProfile(*status.network_profile);
-                });
-            } catch (const std::exception& error) {
-                sundeck::log::Log()->warn("status license sync failed: {}", error.what());
+                // Verify identity before forwarding any key. A lost reply must not cause another POST.
+                (void)client.Status(device);
+                try {
+                    (void)client.Activate(device, key);
+                } catch (const SyncError& error) {
+                    if (error.code != "NETWORK_UNAVAILABLE") throw;
+                }
+                verified = client.Status(device);
+            } catch (const SyncError& error) {
+                if (error.code == "LICENSE_KEY_INVALID") failure = "激活码无效或已过期。";
+                else if (error.code == "LICENSE_STORAGE_FAILED") failure = "Mac 无法保存授权，请检查存储后重试。";
+                else if (error.code == "LICENSE_TARGET_MISMATCH") failure = "目标 Mac 身份不符，请重新选择。";
+                else failure = "未确认激活结果，请检查连接并刷新状态。";
             } catch (...) {
-                sundeck::log::Log()->warn("status license sync failed with unknown exception");
+                failure = "未确认激活结果，请刷新状态。";
             }
+            asio::post(io_, [this, generation, verified, failure] {
+                if (stopped_ || generation != deviceGeneration_) return;
+                activating_ = false;
+                if (verified) SetHostEntitlement(*verified);
+                else EmitLicenseState();
+                const bool ok = verified && verified->license_tier == "pro";
+                Emit("license_feedback", {{"ok", ok}, {"message", ok ? "已确认此 Mac 的 Host Pro 授权。" :
+                    failure.empty() ? "尚未确认授权，请刷新状态。" : failure}});
+            });
         });
     });
 }
 
-void SyncClientService::ApplyLicenseKey(
-    const std::string& rawKey,
-    const std::string& source,
-    bool persist,
-    bool emitFeedback) {
-    const auto result = licenseVerifier_.Verify(rawKey);
-    if (result.status == license::LicenseValidationStatus::Valid) {
-        if (persist) {
+void SyncClientService::RefreshServerStatus() {
+    asio::post(io_, [this, generation = EventGeneration()] {
+        const auto device = Credentials();
+        if (stopped_ || generation != deviceGeneration_ || !device) return;
+        EnqueueJob([this, device = *device, generation, revision = ++statusRevision_] {
+            std::optional<ServerStatusResponse> result;
             try {
-                ActiveLicenseStore().Save({rawKey, source});
-            } catch (const std::exception& error) {
-                sundeck::log::Log()->error("license DPAPI save failed: {}", error.what());
-                if (emitFeedback) {
-                    Emit("license_feedback", {{"ok", false}, {"message", std::string("DPAPI 保存授权失败：") + error.what()}});
-                }
-                return;
+                result = SyncHttpClient().Status(device);
+            } catch (...) {
+                sundeck::log::Log()->warn("Host status unavailable");
             }
-        }
-        {
-            std::lock_guard lock(licenseMutex_);
-            licenseResult_ = result;
-            licenseSource_ = source;
-        }
-        if (result.IsValidPro()) {
-            hostTrialExpired_.store(false);
-        }
-        sundeck::log::Log()->info("offline license verified tier={} source={}",
-                                  result.EffectiveTier(), source);
-        EmitLicenseState();
-        if (emitFeedback) {
-            Emit("license_feedback", {
-                {"ok", true},
-                {"message", result.IsValidPro()
-                    ? "Ed25519 验签通过，永久离线授权已 DPAPI 加密保存（无网重启仍生效）。"
-                    : "Ed25519 验签通过。"}
+            asio::post(io_, [this, generation, revision, result] {
+                if (stopped_ || generation != deviceGeneration_ || revision != statusRevision_) return;
+                if (result && result->network_profile) UpdateNetworkProfile(*result->network_profile);
+                SetHostEntitlement(result);
             });
-        }
-        return;
-    }
+        }, false);
+    });
+}
 
-    sundeck::log::Log()->warn("offline license rejected status={} reason={}",
-                              LicenseStatusString(result.status), result.message);
-
-    // If loading from disk on startup (persist == false), reflect the downgraded state in UI.
-    // If importing a new bad key over an existing valid key (persist == true), preserve the valid one.
-    if (!persist) {
-        {
-            std::lock_guard lock(licenseMutex_);
-            licenseResult_ = result;
-            licenseSource_ = source;
-        }
-        EmitLicenseState();
-    } else if (emitFeedback) {
-        Emit("license_feedback", {{"ok", false}, {"message", result.message}});
+void SyncClientService::SetHostEntitlement(std::optional<HostEntitlement> host) {
+    if (host && host->server_id != savedDevices_.activeId) return;
+    ++statusRevision_;
+    {
+        std::lock_guard lock(licenseMutex_);
+        hostEntitlement_ = std::move(host);
     }
+    EmitLicenseState();
 }
 
 void SyncClientService::EmitLicenseState() {
-    license::LicenseVerificationResult current;
-    std::string source;
-    {
-        std::lock_guard lock(licenseMutex_);
-        current = licenseResult_;
-        source = licenseSource_;
-    }
-
-    const bool gateEnforced = strictLicenseEnforced_.load() || hostTrialExpired_.load();
-    const auto entitlements = license::LicenseEntitlements::Compute(current, gateEnforced);
-
-    nlohmann::json payload = {
-        {"status", LicenseStatusString(current.status)},
-        {"tier", entitlements.effective_tier},
-        {"perpetual", current.payload.has_value() ? current.payload->IsPerpetual() : false},
-        {"expires_at", (current.payload.has_value() && current.payload->expires_at.has_value())
-                           ? nlohmann::json(*current.payload->expires_at)
-                           : nlohmann::json(nullptr)},
-        {"license_id", current.payload.has_value()
-                           ? nlohmann::json(current.payload->license_id)
-                           : nlohmann::json(nullptr)},
-        {"source", source},
-        {"strict_gate_enforced", entitlements.strict_gate_enforced},
-        {"message", current.message},
-        {"capabilities", {
-            {"dynamic_hidpi", entitlements.dynamic_hidpi},
-            {"uu_office_keymap", entitlements.uu_office_keymap},
-            {"clipboard_image", entitlements.clipboard_image},
-            {"file_upload", entitlements.file_upload},
-            {"file_download", entitlements.file_download}
-        }}
-    };
-    Emit("license", std::move(payload));
+    const auto caps = CurrentEntitlements();
+    const auto tier = hostEntitlement_ ? hostEntitlement_->license_tier : "unknown";
+    Emit("license", {
+        {"status", tier == "pro" ? "valid" : tier}, {"tier", tier},
+        {"perpetual", tier == "pro"}, {"activating", activating_},
+        {"expires_at", hostEntitlement_ ? hostEntitlement_->trial_expires_at : std::nullopt},
+        {"trial_days_remaining", hostEntitlement_ ? hostEntitlement_->trial_days_remaining : 0},
+        {"license_id", nullptr}, {"source", hostEntitlement_ ? "mac_sync" : "none"},
+        {"strict_gate_enforced", true}, {"message", ""},
+        {"capabilities", {{"dynamic_hidpi", caps.dynamic_hidpi}, {"uu_office_keymap", caps.uu_office_keymap},
+            {"clipboard_image", caps.clipboard_image}, {"file_upload", caps.file_upload},
+            {"file_download", caps.file_download}}}
+    });
 }
 
 }  // namespace sundeck::sync
