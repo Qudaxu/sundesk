@@ -1,0 +1,29 @@
+{
+  "active_display_id": null,
+  "capabilities": {
+    "clipboard_image": true,
+    "clipboard_text": true,
+    "dynamic_hidpi": true,
+    "file_download": true,
+    "file_upload": true,
+    "max_clipboard_image_bytes": 10485760,
+    "max_download_file_bytes": 4294967296,
+    "max_upload_file_bytes": 4294967296,
+    "remote_control": true,
+    "uu_office_keymap": true
+  },
+  "license_key": "SUNDECK1.eyJleHBpcmVzX2F0IjpudWxsLCJpc3N1ZWRfYXQiOjE3MzI1MDAwMDAsImxpY2Vuc2VfaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJtYXhfY29udHJvbGxlcnMiOm51bGwsIm1heF9tYWNfaG9zdHMiOjEsInRpZXIiOiJwcm8ifQ.qELK7FdL7aG0DcTlj9lnVwUfPn0wv6DXNPG83-gUCLZ4jS95USmDvnwRkj6vr3rLKcjfHmZn-2ZrJQTzJFdJCw",
+  "license_tier": "pro",
+  "network_profile": {
+    "lan_hosts": [
+      "192.0.2.1"
+    ],
+    "remote_access_enabled": false
+  },
+  "ok": true,
+  "protocol_version": "v1",
+  "server_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "server_name": "Beta Mac",
+  "server_version": "1.0.0-beta.1",
+  "virtual_display_active": false
+}
