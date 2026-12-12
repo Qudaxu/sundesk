@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/pairing.schema.json",
+  "$defs": {
+    "PairRequest": {"$ref": "../pairing.schema.json#/$defs/PairRequest"},
+    "Capabilities": {"$ref": "../remote-control.schema.json#/$defs/RemoteCapabilities"},
+    "NetworkProfile": {"$ref": "../pairing.schema.json#/$defs/NetworkProfile"},
+    "TierRules": {
+      "oneOf": [
+        {
+          "properties": {
+            "license_tier": {"const": "trial"},
+            "trial_days_remaining": {"minimum": 1},
+            "trial_expires_at": {"type": "integer"}
+          }
+        },
+        {
+          "properties": {
+            "license_tier": {"const": "expired"},
+            "trial_days_remaining": {"const": 0},
+            "trial_expires_at": {"type": "integer"}
+          }
+        },
+        {
+          "properties": {
+            "license_tier": {"const": "pro"},
+            "trial_days_remaining": {"const": 0},
+            "trial_expires_at": {"type": "null"}
+          }
+        }
+      ]
+    },
+    "PairResponse": {
+      "type": "object",
+      "required": [
+        "ok",
+        "token",
+        "server_id",
+        "server_name",
+        "cert_sha256",
+        "protocol_version",
+        "capabilities",
+        "license_tier",
+        "trial_days_remaining",
+        "trial_expires_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {"const": true},
+        "token": {"type": "string", "minLength": 43, "maxLength": 128},
+        "server_id": {"type": "string", "format": "uuid"},
+        "server_name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "cert_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "protocol_version": {"const": "v1"},
+        "capabilities": {"$ref": "#/$defs/Capabilities"},
+        "network_profile": {"$ref": "#/$defs/NetworkProfile"},
+        "license_tier": {"enum": ["pro", "trial", "expired"]},
+        "trial_days_remaining": {"type": "integer", "minimum": 0, "maximum": 7},
+        "trial_expires_at": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9223372036854775807}, {"type": "null"}]}
+      },
+      "allOf": [{"$ref": "pairing.schema.json#/$defs/TierRules"}]
+    },
+    "ServerStatusResponse": {
+      "type": "object",
+      "required": [
+        "ok",
+        "server_id",
+        "server_name",
+        "server_version",
+        "protocol_version",
+        "license_tier",
+        "virtual_display_active",
+        "capabilities",
+        "trial_days_remaining",
+        "trial_expires_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ok": {"const": true},
+        "server_id": {"type": "string", "format": "uuid"},
+        "server_name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "server_version": {"type": "string", "minLength": 1, "maxLength": 64},
+        "protocol_version": {"const": "v1"},
+        "license_tier": {"enum": ["pro", "trial", "expired"]},
+        "virtual_display_active": {"type": "boolean"},
+        "active_display_id": {"type": ["integer", "null"], "minimum": 1},
+        "capabilities": {"$ref": "#/$defs/Capabilities"},
+        "network_profile": {"$ref": "#/$defs/NetworkProfile"},
+        "trial_days_remaining": {"type": "integer", "minimum": 0, "maximum": 7},
+        "trial_expires_at": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 9223372036854775807}, {"type": "null"}]}
+      },
+      "allOf": [{"$ref": "pairing.schema.json#/$defs/TierRules"}]
+    },
+    "Activation": {
+      "type": "object",
+      "required": ["server_id", "license_key"],
+      "additionalProperties": false,
+      "properties": {
+        "server_id": {"type": "string", "format": "uuid"},
+        "license_key": {"$ref": "../license.schema.json#/$defs/LicenseKeyString", "maxLength": 8192}
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/PairRequest"},
+    {"$ref": "#/$defs/PairResponse"},
+    {"$ref": "#/$defs/ServerStatusResponse"},
+    {"$ref": "#/$defs/Activation"}
+  ]
+}

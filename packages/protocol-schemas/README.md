@@ -4,7 +4,11 @@ Authoritative JSON Schema (Draft 2020-12) definitions shared across `apps/mac-co
 
 See [docs/PROTOCOL.md](../../docs/PROTOCOL.md) for wire transport, TLS pinning, anti-loop state rules, remote control semantics, bidirectional file transfer, and HTTP headers.
 
-## Schema Index
+## Generation 2
+
+Use [g2](g2/) for network traffic. Validate [samples](samples/) from the repository root with `uv run --with jsonschema==4.26.0 scripts/verify-protocol.py`. The root schemas retain beta payloads, IPC, license format and definitions explicitly referenced by G2.
+
+## Beta Schema Index
 
 | File | Scope |
 | :--- | :--- |

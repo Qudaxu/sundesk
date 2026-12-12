@@ -1,4 +1,67 @@
-# SunDeck 跨端通信与本地 IPC 协议规范
+# SunDeck 第 2 代协议（G2）
+
+本节与 [G2 Schema](../packages/protocol-schemas/g2/) 是 [#11](baseline/archive/issue-11-r3.txt) 的冻结约定。下方 beta 存档仅沿用基础传输、IPC、凭据保护、剪贴板防循环、Blob、四位审批及签名格式。旧授权下发、远程写入范围、文件接口和可选门控全部失效。未完成双端验证前禁止分发中间版本。
+
+## 先探测再配对或恢复连接
+
+沿用 HTTPS/WSS 与路径前缀。新配对先按配对串固定指纹或手输首次信任，重连必须核对已绑定指纹。仅允许无凭据、无请求体的 `GET /api/v1/protocol`，成功返回 HTTP 200。
+
+```json
+{"protocol_version":"v1","generation":2,"features":["host_license","session_owner","fs"]}
+```
+
+特性集合须完整、无重复，顺序不限。其余请求（含 PIN 配对和 WS Upgrade）必须带唯一的 `X-SunDeck-Generation: 2`，按大小写无关的头名提取，规范化后仅校验该头。先判代际，再鉴权和解析业务体。除探测与配对外均须 Bearer。未知字段按各端点指定定义拒绝，禁止用其他消息类型兜底。
+
+| 双端组合 | 首次配对与重连 |
+|---|---|
+| 同为 G2 | 探测成功再发送 PIN 或使用现有凭据，核实 server_id 后发送业务数据 |
+| Windows 先升级 | 旧 Mac 不识别探测（如 404）或特性不全，Windows 提示升级 Mac，不尝试旧配对 |
+| Mac 先升级 | 代际头缺失或不匹配，Mac 返回 400 PROTO_UNSUPPORTED_VERSION 并在本机提示升级控制伴侣 |
+| 超时、证书不符 | 分别提示重试或核对身份，权益未知，停止业务，禁止降级 |
+| 旧版或单端回退 | beta 样例仅供回归。混版按上两种升级路径处理，保留配对、文件和可恢复旧码，再升级后重探 |
+
+## 权益与激活
+
+`POST /api/v1/pair` 使用 PairRequest / PairResponse。`GET /api/v1/status` 返回 ServerStatusResponse。两者与 WSS remote_state_sync.state 一律包含 server_id、完整 capabilities 及下表字段。能力位不能代替逐次鉴权。未知状态只在本地表示。
+
+| license_tier | trial_days_remaining | trial_expires_at |
+|---|---|---|
+| trial | 首次启动起 7 天，剩余时间按天向上取整 1–7 | Unix 秒 |
+| expired | 0 | 原截止秒 |
+| pro | 0 | null |
+
+仅 `POST /api/v1/license/activate` 的请求体允许原码，传入 server_id、license_key。锁定已核实的 Mac，基座独立验签、验期、拒绝降级并原子存储。成功返回 200 ServerStatusResponse，变更时广播 license_changed。同码幂等，断线先重查状态。禁止回显、记录原码。失败保留原授权，指定目标成功回读前不清理唯一旧码。
+
+## 会话关联与补查
+
+控制伴侣发送 WS session_intent，包含 server_id、client_id、单次 session_id。基座比对凭据并独立核实 Sunshine UUID 和真实串流，发送 session_state。意图、同名、在线均不能证明归属。仅 confirmed 的唯一所有者可双向收发剪贴板及携带 session_id 写入 keymap_mode、keymap_paused、display_scale_mode。重连待确认期间停用，暂停不跨会话。
+
+收回先停数据，保留配对。无法证明结束时返回 unknown，提示手动核对。确证后才发送 session_terminated_by_host。重连通过 `GET /api/v1/session/<session_id>` 读取相同身份的 session_state，ended + host_reclaim 才按收回处理，丢弃旧会话事件。详见[实测范围](baseline/stream-matrix.md)，未验证时不自动接管、关窗或锁屏。
+
+## 指定目录与普通文件
+
+[fs.schema.json](../packages/protocol-schemas/g2/fs.schema.json) 按下表选定义。前缀 `/api/v1/fs/`。仅显式授权的 custom_folder，未设置或旧配对无授权返回空根。路径为根下相对路径，空串仅表示列表起点。虚拟根不可写。逐级拒绝符号链接、逃逸和敏感目录，含基座数据、钥匙串、SSH、GnuPG、AWS。
+
+| 方法与路径 | 请求 | 成功响应 |
+|---|---|---|
+| GET roots | 无 | Roots |
+| POST list | List | Entries，可列出超限项 |
+| POST stat-batch | StatBatch | Entries，按请求顺序 |
+| POST mkdir | Mkdir | Entry |
+| POST download | Download | application/octet-stream，Content-Length 与 revision 对应的长度一致 |
+| POST upload | X-SunDeck-Metadata 为 Upload 的 UTF-8 JSON 经无填充 base64url 编码，正文为原始字节 | Receipt，completed |
+
+双向取协商较小值，上限含 4 GiB。请求、流和提交复核权限。到期保护已有画面与已接纳且开传的单文件，拒绝准备、排队、待确认及新操作。收回、撤权或范围收窄优先，取消流、删除临时文件、清空视图。下载前后核对源身份、大小与修改时间。上传边写边验长度和 SHA-256。预检空间，同目录临时写后原子提交。默认保留两者，明确覆盖须复核 revision。跳过在本地记录 skipped 回执，无网络写入。失败从头重试。旧 files 路由、file_offer 和 file_transfer_ack 停用，保留剪贴板 Blob。
+
+## 错误与复跑
+
+沿用 ok=false 和 error 对象。400 PROTO_BAD_REQUEST 表示格式错误。422 LICENSE_KEY_INVALID、409 LICENSE_TARGET_MISMATCH、500 LICENSE_STORAGE_FAILED 分别提示换码、核对 Mac、检查存储。403 FS_PATH_FORBIDDEN、FS_TCC_PERMISSION_REQUIRED、LICENSE_PRO_REQUIRED、SESSION_NOT_OWNER 分别提示返回共享根、修复权限、激活、核对会话。409 FS_SOURCE_CHANGED 或 FS_CONFLICT 须刷新重选。其余通用错误见旧注册表。
+
+在仓库根运行 `uv run --with jsonschema==4.26.0 scripts/verify-protocol.py`。macOS 27.2.1 arm64 离线复核 19 个 Schema、全部引用与 [55 个正反样例](../packages/protocol-schemas/samples/)。模拟密钥仅测格式。样例验证消息形状，时序、加密、授权执行、磁盘和真实传输另需双端回归。冻结版本以首次引入 g2/protocol.schema.json 的提交为准。
+
+---
+
+# 历史存档 · beta 跨端通信与本地 IPC 协议规范
 
 > **版本**: `v1`（含 V1.0 增量扩展：远程控制与状态同步、Mac → Win 双向文件下发；Draft 2020-12 Schema 对齐）  
 > **参考依据**: [SunDeck_PRD.md](./SunDeck_PRD.md) 第 6 节、[V1_COMMERCIAL_ROADMAP.md](./V1_COMMERCIAL_ROADMAP.md) Phase 1  

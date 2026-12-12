@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/generation.schema.json",
+  "type": "object",
+  "required": ["X-SunDeck-Generation"],
+  "additionalProperties": false,
+  "properties": {"X-SunDeck-Generation": {"const": "2"}}
+}
