@@ -30,10 +30,10 @@ class SyncClientService {
 public:
     using Event = std::function<void(const nlohmann::json& event)>;
     using RemoteText = std::function<void(const std::string& text, const std::string& sha256,
-                                         std::uint64_t generation)>;
+                                         std::uint64_t generation, std::uint64_t clipboardEpoch)>;
     using RemoteImage = std::function<void(const std::vector<std::byte>& bytes,
                                            const std::string& mime, const std::string& sha256,
-                                           std::uint64_t generation)>;
+                                           std::uint64_t generation, std::uint64_t clipboardEpoch)>;
 
     struct Callbacks {
         Event onEvent;
@@ -55,6 +55,8 @@ public:
     void SelectDevice(std::string serverId);
     void RemoveDevice(std::string serverId);
     void SetClipboardPaused(bool paused) noexcept;
+    [[nodiscard]] bool CanExchangeClipboard();
+    [[nodiscard]] bool CanApplyClipboard(std::uint64_t epoch);
     void MigrateLegacyLicense(std::string serverId, std::uint64_t generation,
                               std::uint64_t connection, std::string slot, std::string revision);
     void ActivateHost(std::string serverId, std::uint64_t generation,
@@ -96,7 +98,7 @@ private:
     [[nodiscard]] std::uint64_t EventGeneration() const noexcept;
     void UpdateNetworkProfile(NetworkProfile profile);
     void UpdateActiveRoute(const std::string& host, const std::string& route);
-    void SendJson(nlohmann::json message);
+    void SendJson(nlohmann::json message, std::optional<std::uint64_t> clipboardEpoch = std::nullopt);
     void HandleWsMessage(const nlohmann::json& message);
     void ApplySessionState(const CompanionSessionState& state);
     void RefreshCompanionSession();
@@ -145,6 +147,9 @@ private:
     std::uint64_t sessionRevision_ = 0;
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
+    std::atomic<bool> ownsClipboardSession_ = false;
+    std::atomic<bool> hostClipboardEnabled_ = false;
+    std::atomic<std::uint64_t> clipboardEpoch_ = 0;
     bool licenseConnected_ = false;
     std::atomic<std::uint64_t> licenseConnectionGeneration_ = 0;
 

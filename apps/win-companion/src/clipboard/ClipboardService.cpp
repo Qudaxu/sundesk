@@ -95,7 +95,15 @@ void ClipboardService::Stop() {
     onImage_ = {};
 }
 
-void ClipboardService::SetPaused(bool paused) noexcept { paused_ = paused; }
+void ClipboardService::SetPaused(bool paused) noexcept {
+    if (paused_ != paused) suppressedSequence_ = ::GetClipboardSequenceNumber();
+    paused_ = paused;
+}
+
+void ClipboardService::SetPeerEligible(bool eligible) noexcept {
+    if (peerEligible_ != eligible) suppressedSequence_ = ::GetClipboardSequenceNumber();
+    peerEligible_ = eligible;
+}
 
 bool ClipboardService::OpenWithRetry() {
     for (int attempt = 0; attempt < 5; ++attempt) {
@@ -121,8 +129,10 @@ bool ClipboardService::HasSensitiveMarkers() const {
 }
 
 void ClipboardService::HandleClipboardUpdate() {
-    if (paused_ || !listening_) return;
+    if (paused_ || !peerEligible_ || !listening_) return;
     const auto sequence = ::GetClipboardSequenceNumber();
+    if (suppressedSequence_ == sequence) return;
+    suppressedSequence_.reset();
     if (antiLoop_.ShouldIgnoreLocalEvent(sequence)) return;
     if (!OpenWithRetry()) return;
     try {

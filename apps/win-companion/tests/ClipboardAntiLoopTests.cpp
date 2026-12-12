@@ -34,3 +34,10 @@ TEST_CASE("failed apply releases lock while retaining content suppression") {
     REQUIRE_FALSE(state.applyingRemote());
     REQUIRE(state.ShouldSuppressByHash(std::string(64, 'b')));
 }
+
+TEST_CASE("clipboard filters pairing links and license codes anywhere in copied text") {
+    using sundeck::clipboard::ContainsPairingOrLicense;
+    CHECK(ContainsPairingOrLicense("Invite: SUndeck://Pair?pin=000000"));
+    CHECK(ContainsPairingOrLicense("Setup note\nSUNDECK1.example.placeholder"));
+    CHECK_FALSE(ContainsPairingOrLicense("Open SunDeck and pair your Mac."));
+}
