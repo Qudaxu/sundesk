@@ -38,6 +38,7 @@ public:
     void PushState(const nlohmann::json& state);
     void PostDockEvent(const nlohmann::json& event);
     void Destroy();
+    void FocusForInput();
 
     [[nodiscard]] DockMode mode() const noexcept { return mode_; }
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }

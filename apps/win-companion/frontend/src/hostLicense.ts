@@ -14,3 +14,15 @@ export function fileSendAvailability(state: SundeckState): 'available' | 'expire
   if (state.license.tier !== 'unknown' && state.license.capabilities.file_upload) return 'available';
   return 'unavailable';
 }
+
+export function hostEntitlementLabel(
+  state: SundeckState, t: (english: string, chinese: string) => string,
+): string {
+  if (state.sync_state !== 'connected' || !state.paired) return t('Entitlement unknown', '权益未知');
+  switch (state.license.tier) {
+    case 'pro': return 'Host Pro';
+    case 'trial': return t(`Trial · ${state.license.trial_days_remaining} days left`, `试用剩余 ${state.license.trial_days_remaining} 天`);
+    case 'expired': return t('Trial ended', '试用已到期');
+    default: return t('Entitlement unknown', '权益未知');
+  }
+}
