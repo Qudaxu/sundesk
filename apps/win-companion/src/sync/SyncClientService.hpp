@@ -62,17 +62,20 @@ public:
     void ActivateHost(std::string serverId, std::uint64_t generation,
                       std::uint64_t connection, std::string rawKey);
     void RefreshServerStatus();
+    void CheckConnection();
 
     void SendLocalText(std::string text, std::string sha256);
     void SendLocalImage(std::vector<std::byte> png, std::string sha256);
     void EnqueueFiles(std::vector<std::filesystem::path> files);
     [[nodiscard]] bool CanUploadFiles();
     void BeginStreamIntent();
+    void CancelStreamIntent();
     void RequestRemoteState();
     void SendRemoteControlUpdate(RemoteControlChanges changes);
     void CancelFileDownload(const std::string& transferId);
 
-    bool SubmitSunshinePin(const std::string& pin, std::string& errorOut);
+    bool SubmitSunshinePin(const SyncCredentials& target, std::uint64_t generation,
+                          const std::string& pin, std::string& errorOut);
     [[nodiscard]] std::optional<SyncCredentials> CurrentCredentialsCopy();
     [[nodiscard]] std::uint64_t DeviceGeneration() const noexcept { return deviceGeneration_; }
 
