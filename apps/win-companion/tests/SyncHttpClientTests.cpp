@@ -22,6 +22,7 @@
 
 #include "sync/Sha256.hpp"
 #include "sync/SyncHttpClient.hpp"
+#include "sync/SyncClientService.hpp"
 
 namespace {
 
@@ -66,6 +67,45 @@ Certificate MakeCertificate() {
     return result;
 }
 
+constexpr auto kSupported = R"({"generation":2,"features":["fs","session_owner","host_license"],"protocol_version":"v1"})";
+
+void Accept(tcp::acceptor& acceptor, tcp::socket& socket) {
+    acceptor.non_blocking(true);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    for (;;) {
+        boost::system::error_code ec;
+        acceptor.accept(socket, ec);
+        if (!ec) return;
+        if (ec != asio::error::would_block || std::chrono::steady_clock::now() >= end)
+            throw boost::system::system_error(ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+void ServeProbe(tcp::acceptor& acceptor, asio::ssl::context& context,
+                http::status status = http::status::ok, std::string body = kSupported) {
+    asio::ssl::stream<tcp::socket> stream(acceptor.get_executor(), context);
+    Accept(acceptor, stream.next_layer());
+    stream.handshake(asio::ssl::stream_base::server);
+    beast::flat_buffer buffer;
+    http::request<http::string_body> request;
+    http::read(stream, buffer, request);
+    if (request.method() != http::verb::get || request.target() != "/api/v1/protocol" ||
+        !request.body().empty() || request.count(http::field::authorization) ||
+        request.count("X-Client-Id") || request.count("X-SunDeck-Generation")) {
+        throw std::runtime_error("expected anonymous protocol probe");
+    }
+    if (status == http::status::unknown) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+        return;
+    }
+    http::response<http::string_body> response{status, 11};
+    response.set(http::field::content_type, "application/json");
+    response.body() = std::move(body);
+    response.prepare_payload();
+    http::write(stream, response);
+}
+
 class LoopbackUploadServer {
 public:
     LoopbackUploadServer(asio::ssl::context& context, std::string responseBody)
@@ -87,14 +127,17 @@ public:
 private:
     void Run() {
         try {
+            ServeProbe(acceptor_, context_);
             asio::ssl::stream<tcp::socket> stream(io_, context_);
-            acceptor_.accept(stream.next_layer());
+            Accept(acceptor_, stream.next_layer());
             stream.handshake(asio::ssl::stream_base::server);
             beast::flat_buffer buffer;
             http::request_parser<http::dynamic_body> parser;
             parser.body_limit(64 * 1024 * 1024);
             http::read(stream, buffer, parser);
             auto request = parser.release();
+            if (request["X-SunDeck-Generation"] != "2" || request.count("X-SunDeck-Generation") != 1)
+                throw std::runtime_error("missing generation");
             body_ = beast::buffers_to_string(request.body().data());
             digestHeader_ = std::string(request["X-File-SHA256"]);
             http::response<http::string_body> response{http::status::created, 11};
@@ -173,12 +216,15 @@ public:
 private:
     void Run() {
         try {
+            ServeProbe(acceptor_, context_);
             asio::ssl::stream<tcp::socket> stream(io_, context_);
-            acceptor_.accept(stream.next_layer());
+            Accept(acceptor_, stream.next_layer());
             stream.handshake(asio::ssl::stream_base::server);
             beast::flat_buffer buffer;
             http::request<http::empty_body> request;
             http::read(stream, buffer, request);
+            if (request["X-SunDeck-Generation"] != "2" || request.count("X-SunDeck-Generation") != 1)
+                throw std::runtime_error("missing generation");
             requestTarget_ = std::string(request.target());
 
             if (!slowChunks_) {
@@ -251,6 +297,89 @@ sundeck::sync::FileOffer MakeOffer(const std::string& transferId,
 }
 
 }  // namespace
+
+TEST_CASE("TLS generation probe withholds PIN and bearer on incompatible or silent hosts") {
+    using namespace sundeck::sync;
+    auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get());
+    asio::io_context io;
+    tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+    const auto credentials = LoopbackCreds(acceptor.local_endpoint().port(), certificate.fingerprint);
+    auto status = http::status::not_found;
+    std::string body = "old Mac";
+    bool pair = false;
+    SECTION("first manual pair") { pair = true; }
+    SECTION("saved pairing") {}
+    SECTION("duplicate feature") {
+        status = http::status::ok;
+        body = R"({"generation":2,"features":["fs","fs","session_owner","host_license"],"protocol_version":"v1"})";
+    }
+    SECTION("timeout") { status = http::status::unknown; }
+
+    std::string error;
+    std::jthread peer([&] {
+        try { ServeProbe(acceptor, context, status, body); }
+        catch (const std::exception& ex) { error = ex.what(); }
+        acceptor.close();
+    });
+    SyncHttpClient client;
+    try {
+        if (pair) {
+            TlsContext tls(CertPinning::TrustOnFirstUse());
+            (void)client.Pair(credentials.Target(), "123456",
+                {"123456", credentials.client_id, "Windows", "windows", "0.1.0"}, tls);
+        } else {
+            (void)client.Status(credentials);
+        }
+        FAIL("probe should have stopped the operation");
+    } catch (const SyncError& ex) {
+        const bool timeout = status == http::status::unknown;
+        CHECK(ex.code == (timeout ? "NETWORK_UNAVAILABLE" : "PROTO_UNSUPPORTED_VERSION"));
+        CHECK(ex.retryable == timeout);
+    }
+    peer.join();
+    REQUIRE(error.empty());
+}
+
+TEST_CASE("saved pairing survives Mac rollback and the next WSS upgrade negotiates again") {
+    using namespace sundeck::sync;
+    auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get());
+    asio::io_context io;
+    tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+    const auto credentials = LoopbackCreds(acceptor.local_endpoint().port(), certificate.fingerprint);
+    TemporaryInboxDir dir(CredentialStore::NewUuid());
+    CredentialStore store(dir.path / "devices.dat");
+    SavedDevices saved;
+    saved.activeId = credentials.server_id;
+    saved.devices.emplace(saved.activeId, credentials);
+    store.Save(saved);
+    std::atomic<bool> updateMac = false;
+    SyncClientService::Callbacks callbacks;
+    callbacks.onEvent = [&](const nlohmann::json& event) {
+        if (event.value("code", "") == "PROTO_UNSUPPORTED_VERSION") updateMac = true;
+    };
+    SyncClientService service(store, callbacks, sundeck::license::LicenseStore(dir.path / "license.dat"));
+    service.Start();
+    ServeProbe(acceptor, context, http::status::not_found, "legacy");
+    ServeProbe(acceptor, context);
+    CHECK(updateMac.load());
+    asio::ssl::stream<tcp::socket> stream(io, context);
+    Accept(acceptor, stream.next_layer());
+    stream.handshake(asio::ssl::stream_base::server);
+    beast::flat_buffer buffer;
+    http::request<http::empty_body> upgrade;
+    http::read(stream, buffer, upgrade);
+    CHECK(upgrade.target() == "/api/v1/ws");
+    CHECK(upgrade["X-SunDeck-Generation"] == "2");
+    CHECK(upgrade.count("X-SunDeck-Generation") == 1);
+    CHECK(upgrade[http::field::authorization] == "Bearer " + credentials.token);
+    CHECK(store.Load().devices.at(saved.activeId).token == credentials.token);
+}
 
 TEST_CASE("loopback file upload streams a multipart body without needing another buffer") {
     const std::string payload(50 * 1024 * 1024, 'x');
@@ -415,4 +544,44 @@ TEST_CASE("loopback DownloadFile streams chunks, avoids overwrite, verifies SHA-
         REQUIRE_FALSE(std::filesystem::exists(inbox.path / "cancel.bin"));
         REQUIRE_FALSE(std::filesystem::exists(inbox.path / (".sundeck-download-" + transferId + ".tmp")));
     }
+}
+
+TEST_CASE("manual pairing refuses a replacement certificate after an anonymous probe") {
+    using namespace sundeck::sync;
+    auto first = MakeCertificate();
+    auto second = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), first.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), first.key.get());
+    asio::io_context io;
+    tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+    const auto credentials = LoopbackCreds(acceptor.local_endpoint().port(), first.fingerprint);
+    std::string error;
+    std::jthread peer([&] {
+        try {
+            ServeProbe(acceptor, context);
+            SSL_CTX_use_certificate(context.native_handle(), second.certificate.get());
+            SSL_CTX_use_PrivateKey(context.native_handle(), second.key.get());
+            asio::ssl::stream<tcp::socket> stream(io, context);
+            Accept(acceptor, stream.next_layer());
+            boost::system::error_code ec;
+            stream.handshake(asio::ssl::stream_base::server, ec);
+            if (!ec) error = "client trusted the second certificate";
+        } catch (const std::exception& ex) {
+            error = ex.what();
+        }
+        acceptor.close();
+    });
+    TlsContext tls(CertPinning::TrustOnFirstUse());
+    SyncHttpClient client;
+    try {
+        (void)client.Pair(credentials.Target(), "123456",
+            {"123456", credentials.client_id, "Windows", "windows", "0.1.0"}, tls);
+        FAIL("replacement certificate must abort pairing");
+    } catch (const SyncError& ex) {
+        CHECK(ex.code == "AUTH_TLS_FINGERPRINT_MISMATCH");
+        CHECK(tls.pinnedFingerprint() == first.fingerprint);
+    }
+    peer.join();
+    CHECK(error.empty());
 }

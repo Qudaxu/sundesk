@@ -18,6 +18,7 @@
 #include "sync/ConnectionRoutes.hpp"
 #include "sync/MultipartBuilder.hpp"
 #include "sync/Sha256.hpp"
+#include "sync/ProtocolProbe.hpp"
 
 namespace sundeck::sync {
 namespace {
@@ -30,10 +31,10 @@ using sslStream = asio::ssl::stream<tcp::socket>;
 
 std::unique_ptr<sslStream> ConnectTls(asio::io_context& io, TlsContext& tls,
                                       const std::string& host,
-                                      const tcp::resolver::results_type& endpoints) {
+                                      const std::vector<ConnectionRoute>& routes, ConnectionRoute& selected) {
     boost::system::error_code error = asio::error::host_unreachable;
     bool tcpConnected = false;
-    for (const auto& route : ConnectionRoutes(endpoints)) {
+    for (const auto& route : routes) {
         auto stream = std::make_unique<sslStream>(io, tls.nativeContext());
         tls.Configure(*stream, host);
         OpenRouteSocket(stream->next_layer(), route, error);
@@ -59,7 +60,10 @@ std::unique_ptr<sslStream> ConnectTls(asio::io_context& io, TlsContext& tls,
         });
         io.restart();
         io.run();
-        if (!error) return stream;
+        if (!error) {
+            selected = route;
+            return stream;
+        }
         if (tls.fingerprintMismatch() || tls.peerFingerprint()) break;
     }
     if (tls.fingerprintMismatch()) throw boost::system::system_error(error, "handshake");
@@ -67,6 +71,59 @@ std::unique_ptr<sslStream> ConnectTls(asio::io_context& io, TlsContext& tls,
                     tcpConnected ? "已建立 TCP 连接，但无法完成与 Mac 的安全握手。"
                                  : "无法连接 Mac。请检查路由器是否允许两个网段互通。",
                     0, true);
+}
+
+struct ProbeExchange {
+    http::request<http::empty_body> request{http::verb::get, "/api/v1/protocol", 11};
+    beast::flat_buffer buffer;
+    http::response_parser<http::string_body> response;
+
+    ProbeResult Result() const {
+        const auto& reply = response.get();
+        if (reply.result_int() >= 500 || reply.result_int() == 429) return ProbeResult::Unavailable;
+        if (reply.result() != http::status::ok) return ProbeResult::Incompatible;
+        const auto json = nlohmann::json::parse(reply.body(), nullptr, false);
+        return SupportsGeneration2(json) ? ProbeResult::Supported : ProbeResult::Incompatible;
+    }
+};
+
+std::unique_ptr<sslStream> ConnectNegotiated(asio::io_context& io, TlsContext& tls,
+                                              const PairingTarget& target) {
+    tcp::resolver resolver(io);
+    tcp::resolver::results_type endpoints;
+    asio::steady_timer deadline(io, std::chrono::seconds(3));
+    deadline.async_wait([&](boost::system::error_code ec) { if (!ec) resolver.cancel(); });
+    resolver.async_resolve(target.host, target.PortString(),
+        [&](boost::system::error_code ec, tcp::resolver::results_type resolved) {
+            deadline.cancel();
+            if (!ec) endpoints = std::move(resolved);
+        });
+    io.restart();
+    io.run();
+    if (endpoints.empty()) throw SyncError("NETWORK_UNAVAILABLE", "无法解析 Mac 地址，请检查网络后重试。", 0, true);
+
+    ConnectionRoute selected;
+    auto probe = ConnectTls(io, tls, target.host, ConnectionRoutes(endpoints), selected);
+    ProbeResult result = ProbeResult::Unavailable;
+    deadline.expires_after(std::chrono::seconds(3));
+    deadline.async_wait([&](boost::system::error_code ec) {
+        if (ec) return;
+        boost::system::error_code ignored;
+        probe->next_layer().close(ignored);
+    });
+    AsyncProbe(*probe, target.HostHeader(), [&](ProbeResult outcome) {
+        deadline.cancel();
+        result = outcome;
+    });
+    io.restart();
+    io.run();
+    probe.reset();
+    if (result == ProbeResult::Incompatible)
+        throw SyncError("PROTO_UNSUPPORTED_VERSION", "请更新 Mac 上的 SunDeck 受控基座后重试，已有配对将保留。");
+    if (result != ProbeResult::Supported)
+        throw SyncError("NETWORK_UNAVAILABLE", "无法确认 Mac 版本，请检查网络后重试。", 0, true);
+    // Pin the second handshake to the same route and TLS identity, including manual TOFU.
+    return ConnectTls(io, tls, target.host, {selected}, selected);
 }
 
 constexpr std::uint64_t kMaxImageBytes = 10485760;
@@ -98,6 +155,22 @@ void CheckJsonStatus(const HttpResponse& response) {
 
 }  // namespace
 
+void AsyncProbe(sslStream& stream, const std::string& hostHeader,
+                std::function<void(ProbeResult)> done) {
+    auto exchange = std::make_shared<ProbeExchange>();
+    exchange->request.set(http::field::host, hostHeader);
+    exchange->request.keep_alive(false);
+    exchange->response.body_limit(4096);
+    http::async_write(stream, exchange->request,
+        [exchange, &stream, done](boost::system::error_code ec, std::size_t) {
+            if (ec) return done(ProbeResult::Unavailable);
+            http::async_read(stream, exchange->buffer, exchange->response,
+                [exchange, done](boost::system::error_code readError, std::size_t) {
+                    done(readError ? ProbeResult::Unavailable : exchange->Result());
+                });
+        });
+}
+
 SyncHttpClient::SyncHttpClient() = default;
 
 std::vector<std::byte> SyncHttpClient::Bytes(std::string_view value) {
@@ -116,10 +189,7 @@ HttpResponse SyncHttpClient::Perform(
     const std::vector<std::byte>& body,
     const std::vector<std::pair<std::string, std::string>>& headers) {
     try {
-        io_.restart();
-        tcp::resolver resolver(io_);
-        const auto endpoints = resolver.resolve(target.host, target.PortString());
-        auto connection = ConnectTls(io_, tls, target.host, endpoints);
+        auto connection = ConnectNegotiated(io_, tls, target);
         auto& stream = *connection;
 
         http::request<http::string_body> request;
@@ -128,6 +198,7 @@ HttpResponse SyncHttpClient::Perform(
                        method == "DELETE" ? http::verb::delete_ : http::verb::get);
         request.target(path);
         request.set(http::field::host, target.HostHeader());
+        request.set("X-SunDeck-Generation", "2");
         request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
         request.set(http::field::accept, "application/json");
         if (!token.empty()) request.set(http::field::authorization, "Bearer " + token);
@@ -145,8 +216,6 @@ HttpResponse SyncHttpClient::Perform(
         result.contentType = std::string(response[http::field::content_type]);
         const auto responseText = beast::buffers_to_string(response.body().data());
         result.body = Bytes(responseText);
-        boost::system::error_code ignored;
-        stream.shutdown(ignored);
         return result;
     } catch (const SyncError&) {
         throw;
@@ -270,10 +339,7 @@ FileUploadResponse SyncHttpClient::UploadFile(const SyncCredentials& credentials
     MultipartStream multipartStream(multipart, input);
     TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
     try {
-        io_.restart();
-        tcp::resolver resolver(io_);
-        const auto endpoints = resolver.resolve(credentials.host, credentials.Target().PortString());
-        auto connection = ConnectTls(io_, tls, credentials.host, endpoints);
+        auto connection = ConnectNegotiated(io_, tls, credentials.Target());
         auto& stream = *connection;
 
         http::request<http::buffer_body> request;
@@ -281,6 +347,7 @@ FileUploadResponse SyncHttpClient::UploadFile(const SyncCredentials& credentials
         request.method(http::verb::post);
         request.target("/api/v1/files/upload");
         request.set(http::field::host, credentials.Target().HostHeader());
+        request.set("X-SunDeck-Generation", "2");
         request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
         request.set(http::field::authorization, "Bearer " + credentials.token);
         request.set(http::field::content_type, multipart.contentType());
@@ -358,14 +425,12 @@ FileDownloadCommitResult SyncHttpClient::DownloadFile(
 
     TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
     try {
-        io_.restart();
-        tcp::resolver resolver(io_);
-        const auto endpoints = resolver.resolve(credentials.host, credentials.Target().PortString());
-        auto connection = ConnectTls(io_, tls, credentials.host, endpoints);
+        auto connection = ConnectNegotiated(io_, tls, credentials.Target());
         auto& stream = *connection;
 
         http::request<http::empty_body> request{http::verb::get, offer.download_url, 11};
         request.set(http::field::host, credentials.Target().HostHeader());
+        request.set("X-SunDeck-Generation", "2");
         request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
         request.set(http::field::authorization, "Bearer " + credentials.token);
         request.set(http::field::connection, "close");
@@ -440,8 +505,6 @@ FileDownloadCommitResult SyncHttpClient::DownloadFile(
         }
 
         auto committed = writer.Commit(offer.size_bytes, offer.sha256);
-        boost::system::error_code ignored;
-        stream.shutdown(ignored);
         return committed;
     } catch (const SyncError&) {
         throw;

@@ -11,6 +11,8 @@ namespace sundeck::sync {
 
 inline constexpr std::uint64_t kMaxFileTransferBytes = 4294967296ULL;
 
+[[nodiscard]] bool SupportsGeneration2(const nlohmann::json& probe);
+
 struct Capabilities {
     bool clipboard_text = false;
     bool clipboard_image = false;
