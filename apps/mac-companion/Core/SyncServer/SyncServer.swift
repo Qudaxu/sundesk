@@ -35,6 +35,8 @@ public struct SyncRemoteControlBridge: Sendable {
         _ setClipboardSyncEnabled: @escaping @Sendable (Bool) -> Void
     ) -> Result<Void, RemoteControlApplyFailure>
 
+    public let restoreSessionBaseline: @Sendable (SyncLicenseInfo) -> Void
+
     public init(
         currentState: @escaping @Sendable (_ clipboardSyncEnabled: Bool, _ licenseInfo: SyncLicenseInfo) -> RemoteHostState,
         applyChanges: @escaping @Sendable (
@@ -42,10 +44,12 @@ public struct SyncRemoteControlBridge: Sendable {
             _ currentClipboardSyncEnabled: Bool,
             _ licenseInfo: SyncLicenseInfo,
             _ setClipboardSyncEnabled: @escaping @Sendable (Bool) -> Void
-        ) -> Result<Void, RemoteControlApplyFailure>
+        ) -> Result<Void, RemoteControlApplyFailure>,
+        restoreSessionBaseline: @escaping @Sendable (SyncLicenseInfo) -> Void = { _ in }
     ) {
         self.currentState = currentState
         self.applyChanges = applyChanges
+        self.restoreSessionBaseline = restoreSessionBaseline
     }
 
     public static func live(
@@ -167,7 +171,7 @@ public struct SyncRemoteControlBridge: Sendable {
                 }
 
                 if let mode = changes.keymapMode {
-                    inputInterceptor.setMode(mode)
+                    inputInterceptor.setMode(mode, persist: false)
                 }
                 if let paused = changes.keymapPaused {
                     inputInterceptor.setPaused(paused)
@@ -183,6 +187,14 @@ public struct SyncRemoteControlBridge: Sendable {
                 }
 
                 return .success(())
+            },
+            restoreSessionBaseline: { license in
+                inputInterceptor.flushSyntheticKeys(reason: "session_ownership_lost")
+                inputInterceptor.setMode(license.capabilities.uuOfficeKeymap ? .uuOffice : .bypass, persist: false)
+                inputInterceptor.setPaused(false)
+                if license.capabilities.dynamicHiDPI {
+                    _ = displayManager.applyScaleMode(.auto)
+                }
             }
         )
     }
@@ -213,6 +225,7 @@ public final class SyncServer: @unchecked Sendable {
     private let advertiseBonjour: Bool
     private let queue = DispatchQueue(label: "com.sundeck.sync.server", qos: .userInitiated)
     private let lock = NSLock()
+    private let queueKey = DispatchSpecificKey<Void>()
 
     private var listener: NWListener?
     private var actualPort: UInt16
@@ -220,9 +233,24 @@ public final class SyncServer: @unchecked Sendable {
     private var portConflictError: String?
     private var connections: [UUID: SyncConnectionSession] = [:]
     private var recentFiles: [ReceivedFileRecord] = []
+    private var remoteDataPaused = false
+    private var remoteDataGeneration: UInt64 = 0
     private var pingTimer: DispatchSourceTimer?
     private var lastSweepAt = Date()
     private var lastBroadcastHostState: RemoteHostState?
+
+    private struct SessionResult {
+        let connectionId: UUID
+        var state: SessionState
+    }
+
+    // Accessed on the network queue. Keep recent results for reconnect queries.
+    private var sessionResults: [SessionResult] = []
+    // An older confirmed run cannot regain authority after its query result ages out.
+    private var previouslyConfirmedSessionIds: Set<String> = []
+    // Test fixtures may inject an independent observation before starting the server.
+    var sessionOwnershipEvidence: (@Sendable (SessionIntent, UUID) -> Bool)?
+    private static let retainedSessionCount = 128
 
     public var onGenerationMismatch: (@Sendable () -> Void)?
     public var onSnapshotChange: ((SyncServerSnapshot) -> Void)?
@@ -276,12 +304,19 @@ public final class SyncServer: @unchecked Sendable {
         self.clipboardMonitor = clipboardMonitor ?? ClipboardMonitor(logger: logger)
         self.clipboardMonitor.setEnabled(resolvedConfig.clipboardSyncEnabled)
 
+        queue.setSpecific(key: queueKey, value: ())
         self.pairingManager.onClientRevoked = { [weak self] clientId in
-            self?.disconnectClient(clientId: clientId, reason: "Token revoked")
-            self?.emitSnapshot()
+            self?.queue.async { [weak self] in
+                self?.disconnectClient(clientId: clientId, reason: "Token revoked")
+                self?.emitSnapshot()
+            }
         }
         self.clipboardMonitor.onLocalClipboardChanged = { [weak self] payload in
-            self?.handleLocalClipboardChange(payload)
+            guard let self, let generation = self.remoteDataTicket() else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.remoteDataTicket() == generation else { return }
+                self.handleLocalClipboardChange(payload)
+            }
         }
     }
 
@@ -302,7 +337,17 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func stop() {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            stopOnQueue()
+        } else {
+            queue.sync(execute: stopOnQueue)
+        }
+    }
+
+    private func stopOnQueue() {
         clipboardMonitor.stop()
+        invalidateConfirmedSession()
+
 
         lock.lock()
         let activeListener = listener
@@ -340,18 +385,81 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     public func setClipboardSyncEnabled(_ enabled: Bool) {
-        applyClipboardSyncEnabled(enabled)
-        broadcastHostState(reason: .hostChanged)
+        queue.async { [weak self] in
+            self?.applyClipboardSyncEnabled(enabled)
+            self?.broadcastHostState(reason: .hostChanged)
+        }
     }
 
     private func applyClipboardSyncEnabled(_ enabled: Bool) {
         lock.lock()
         config.clipboardSyncEnabled = enabled
+        let canSync = enabled && !remoteDataPaused
         try? SyncServerConfigStore.save(config, to: configURL)
         lock.unlock()
 
-        clipboardMonitor.setEnabled(enabled)
+        clipboardMonitor.setEnabled(canSync)
         emitSnapshot()
+    }
+
+    public func reclaimRemoteData() {
+        queue.async { [weak self] in self?.pauseRemoteDataOnQueue() }
+    }
+
+    private func pauseRemoteDataOnQueue() {
+        lock.lock()
+        guard !remoteDataPaused else {
+            lock.unlock()
+            return
+        }
+        remoteDataPaused = true
+        remoteDataGeneration &+= 1
+        let currentConnections = Array(connections.values)
+        lock.unlock()
+
+        clipboardMonitor.setEnabled(false)
+        blobStore.removeAll()
+        let cancelledOffers = fileDownloadSender.cancelAllActiveOffers()
+        for connection in currentConnections where connection.isRemoteDataRequest {
+            connection.close(sendWSClose: false, reason: "Mac paused remote data")
+        }
+        invalidateConfirmedSession()
+
+        // Keep the authenticated control channel open for truthful feedback and requery.
+        for connection in currentConnections where connection.isWebSocketActive {
+            if let result = sessionResults.last(where: { $0.connectionId == connection.id }) {
+                connection.sendSessionState(result.state)
+            }
+        }
+        for transferId in cancelledOffers {
+            broadcast(.fileTransferAck(FileTransferAck(transferId: transferId, status: .cancelled)),
+                excludingClientId: nil)
+        }
+        broadcastHostState(reason: .sessionChanged)
+        emitSnapshot()
+    }
+
+    public func resumeRemoteData() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.remoteDataPaused else {
+                self.lock.unlock()
+                return
+            }
+            self.remoteDataPaused = false
+            let enableClipboard = self.config.clipboardSyncEnabled
+            self.lock.unlock()
+            self.clipboardMonitor.setEnabled(enableClipboard)
+            self.broadcastHostState(reason: .hostChanged)
+            self.emitSnapshot()
+        }
+    }
+
+    fileprivate func remoteDataTicket() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return remoteDataPaused ? nil : remoteDataGeneration
     }
 
     @discardableResult
@@ -377,9 +485,10 @@ public final class SyncServer: @unchecked Sendable {
         let port = actualPort
         let conflict = portConflictError
         let clipEnabled = config.clipboardSyncEnabled
+        let dataPaused = remoteDataPaused
         let activeSessions = connections.values.filter { $0.isWebSocketActive }
         let wsCount = activeSessions.count
-        let connectedIds = Set(activeSessions.compactMap { $0.authenticatedPairedClientId ?? $0.authenticatedClientId })
+        let connectedIds = Set(activeSessions.compactMap { $0.authenticatedClientId })
         let files = recentFiles
         let inbox = config.inboxPath
         lock.unlock()
@@ -390,6 +499,7 @@ public final class SyncServer: @unchecked Sendable {
             portConflictError: conflict,
             certSHA256: identityBundle.certSHA256,
             clipboardSyncEnabled: clipEnabled,
+            remoteDataPaused: dataPaused,
             connectedClientCount: wsCount,
             connectedClientIds: connectedIds,
             pairedClients: paired,
@@ -513,6 +623,7 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     fileprivate func removeSession(id: UUID, wasWebSocketActive: Bool) {
+        invalidateConfirmedSession(connectionId: id)
         lock.lock()
         let existed = connections.removeValue(forKey: id)
         lock.unlock()
@@ -522,6 +633,9 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     fileprivate func markWebSocketActivated(session: SyncConnectionSession) {
+        if let id = session.authenticatedClientId {
+            disconnectClient(clientId: id, except: session.id, webSocketsOnly: true, reason: "WebSocket replaced")
+        }
         let state = currentHostState()
         lock.lock()
         lastBroadcastHostState = state
@@ -537,7 +651,7 @@ public final class SyncServer: @unchecked Sendable {
 
     public func currentHostState() -> RemoteHostState {
         lock.lock()
-        let clipEnabled = config.clipboardSyncEnabled
+        let clipEnabled = config.clipboardSyncEnabled && !remoteDataPaused
         lock.unlock()
         let lic = currentLicenseInfo()
         if let remoteControlBridge {
@@ -585,6 +699,10 @@ public final class SyncServer: @unchecked Sendable {
         fileURL: URL,
         completion: (@Sendable (Result<FileOffer, IPCErrorResponse>) -> Void)? = nil
     ) {
+        guard let dataGeneration = remoteDataTicket() else {
+            completion?(.failure(Self.remoteDataPausedError))
+            return
+        }
         let lic = currentLicenseInfo()
         guard lic.capabilities.fileDownload else {
             let err = IPCErrorResponse(
@@ -621,14 +739,19 @@ public final class SyncServer: @unchecked Sendable {
                 completion?(res)
                 return
             }
-            switch res {
-            case .success(let offer):
-                self.broadcast(.fileOffer(offer), excludingClientId: nil)
+            self.queue.async {
+                guard self.remoteDataTicket() == dataGeneration else {
+                    if case .success(let offer) = res {
+                        self.cancelOutgoingTransfer(transferId: offer.transferId)
+                    }
+                    completion?(.failure(Self.remoteDataPausedError))
+                    return
+                }
+                if case .success(let offer) = res {
+                    self.broadcast(.fileOffer(offer), excludingClientId: nil)
+                }
                 self.emitSnapshot()
-                completion?(.success(offer))
-            case .failure(let err):
-                self.emitSnapshot()
-                completion?(.failure(err))
+                completion?(res)
             }
         }
     }
@@ -643,21 +766,17 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
-    private func disconnectClient(clientId: String, reason: String) {
+    fileprivate func disconnectClient(
+        clientId: String, except connectionId: UUID? = nil, webSocketsOnly: Bool = false, reason: String
+    ) {
         lock.lock()
-        let matching = connections.values.filter { session in
-            if let pairedId = session.authenticatedPairedClientId,
-               pairedId.caseInsensitiveCompare(clientId) == .orderedSame {
-                return true
-            }
-            if let authId = session.authenticatedClientId,
-               authId.caseInsensitiveCompare(clientId) == .orderedSame {
-                return true
-            }
-            return false
+        let matching = connections.values.filter {
+            $0.id != connectionId && (!webSocketsOnly || $0.isWebSocketActive) &&
+                $0.authenticatedClientId?.caseInsensitiveCompare(clientId) == .orderedSame
         }
         lock.unlock()
         for session in matching {
+            invalidateConfirmedSession(connectionId: session.id)
             session.close(sendWSClose: true, reason: reason)
         }
     }
@@ -708,6 +827,11 @@ public final class SyncServer: @unchecked Sendable {
     ) {
         switch message {
         case .textSync(let textMsg):
+            guard remoteDataTicket() != nil else {
+                session.sendWebSocketMessage(.ack(ClipboardAck(id: textMsg.id, status: .rejected,
+                    error: Self.remoteDataPausedError.error)))
+                return
+            }
             guard currentLicenseInfo().tier != "expired" else {
                 session.sendWebSocketMessage(.ack(ClipboardAck(id: textMsg.id, status: .rejected,
                     error: IPCErrorDetail(code: .licenseProRequired,
@@ -731,6 +855,11 @@ public final class SyncServer: @unchecked Sendable {
             }
 
         case .imageSync(let imgMsg):
+            guard remoteDataTicket() != nil else {
+                session.sendWebSocketMessage(.ack(ClipboardAck(id: imgMsg.id, status: .rejected,
+                    error: Self.remoteDataPausedError.error)))
+                return
+            }
             guard currentLicenseInfo().capabilities.clipboardImage else {
                 session.sendWebSocketMessage(.ack(ClipboardAck(
                     id: imgMsg.id,
@@ -769,10 +898,14 @@ public final class SyncServer: @unchecked Sendable {
                 )))
             }
 
+        case .sessionIntent(let intent):
+            handleSessionIntent(intent, from: session)
+
         case .remoteControlRequest(let req):
             handleRemoteControlRequest(req, from: session)
 
         case .fileTransferAck(let ack):
+            guard remoteDataTicket() != nil else { return }
             fileDownloadSender.handleClientAck(ack)
             emitSnapshot()
 
@@ -783,6 +916,83 @@ public final class SyncServer: @unchecked Sendable {
             break
         }
     }
+
+    private func handleSessionIntent(_ intent: SessionIntent, from session: SyncConnectionSession) {
+        guard let clientId = session.authenticatedClientId,
+              clientId.caseInsensitiveCompare(intent.clientId) == .orderedSame,
+              config.serverId.caseInsensitiveCompare(intent.serverId) == .orderedSame else {
+            session.sendWebSocketMessage(.error(WsErrorFrame(error: Self.sessionOwnershipError.error)))
+            return
+        }
+
+        let sessionId = intent.sessionId.lowercased()
+        if let result = sessionResults.first(where: { $0.state.identity.sessionId.lowercased() == sessionId }) {
+            guard result.state.identity.clientId.caseInsensitiveCompare(clientId) == .orderedSame else {
+                session.sendWebSocketMessage(.error(WsErrorFrame(error: Self.sessionOwnershipError.error)))
+                return
+            }
+            // A repeated intent retrieves the result and never starts another session.
+            session.sendSessionState(result.state)
+            return
+        }
+
+        invalidateConfirmedSession(connectionId: session.id)
+        var state = SessionState(identity: intent, status: .pending)
+        session.sendSessionState(state)
+
+        // Production has no independent evidence that can confirm the viewing device.
+        if remoteDataTicket() != nil,
+           !previouslyConfirmedSessionIds.contains(sessionId),
+           !sessionResults.contains(where: { $0.state.status == .confirmed }),
+           sessionOwnershipEvidence?(intent, session.id) == true {
+            previouslyConfirmedSessionIds.insert(sessionId)
+            state.status = .confirmed
+        } else {
+            state.status = .unknown
+        }
+        if sessionResults.count >= Self.retainedSessionCount,
+           let oldestUnknown = sessionResults.firstIndex(where: { $0.state.status == .unknown }) {
+            sessionResults.remove(at: oldestUnknown)
+        }
+        sessionResults.append(SessionResult(connectionId: session.id, state: state))
+        session.sendSessionState(state)
+    }
+
+    private func invalidateConfirmedSession(connectionId: UUID? = nil) {
+        guard let index = sessionResults.firstIndex(where: {
+            $0.state.status == .confirmed && (connectionId == nil || $0.connectionId == connectionId)
+        }) else { return }
+        sessionResults[index].state.status = .unknown
+        remoteControlBridge?.restoreSessionBaseline(currentLicenseInfo())
+    }
+
+    private func isConfirmedSessionOwner(_ session: SyncConnectionSession, sessionId: String? = nil) -> Bool {
+        session.isWebSocketActive && sessionResults.contains {
+            $0.connectionId == session.id && $0.state.status == .confirmed &&
+            (sessionId == nil || $0.state.identity.sessionId.lowercased() == sessionId?.lowercased())
+        }
+    }
+
+    fileprivate func confirmedSessionOwner(clientId: String) -> SyncConnectionSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        return connections.values.first {
+            $0.authenticatedClientId?.caseInsensitiveCompare(clientId) == .orderedSame && isConfirmedSessionOwner($0)
+        }
+    }
+
+    fileprivate func sessionState(sessionId: String, clientId: String) -> SessionState? {
+        sessionResults.first {
+            $0.state.identity.sessionId.caseInsensitiveCompare(sessionId) == .orderedSame &&
+            $0.state.identity.clientId.caseInsensitiveCompare(clientId) == .orderedSame
+        }?.state
+    }
+
+    fileprivate static let remoteDataPausedError = IPCErrorResponse(code: .sessionNotOwner,
+        message: "Remote data is paused. Resume it on the Mac.")
+
+    fileprivate static let sessionOwnershipError = IPCErrorResponse(code: .sessionNotOwner,
+        message: "Verify the current session on the Mac.")
 
     private func handleRemoteControlRequest(_ req: RemoteControlRequest, from session: SyncConnectionSession) {
         switch req.action {
@@ -813,22 +1023,27 @@ public final class SyncServer: @unchecked Sendable {
                 return
             }
 
+            let fields: [(RemoteControlField, Bool)] = [
+                (.keymapMode, changes.keymapMode != nil),
+                (.keymapPaused, changes.keymapPaused != nil),
+                (.displayScaleMode, changes.displayScaleMode != nil)
+            ]
             let lic = currentLicenseInfo()
+            let rejection: IPCErrorDetail?
             if lic.tier == "expired" {
-                let fields: [(RemoteControlField, Bool)] = [
-                    (.keymapMode, changes.keymapMode != nil), (.keymapPaused, changes.keymapPaused != nil),
-                    (.cursorGuardEnabled, changes.cursorGuardEnabled != nil),
-                    (.terminalBypassEnabled, changes.terminalBypassEnabled != nil),
-                    (.preventSleepEnabled, changes.preventSleepEnabled != nil),
-                    (.displayScaleMode, changes.displayScaleMode != nil),
-                    (.clipboardSyncEnabled, changes.clipboardSyncEnabled != nil)
-                ]
-                let rejection = RemoteStateSync(requestId: req.requestId, status: .rejected,
-                    reason: .controlRequest, state: currentHostState(),
-                    rejectedFields: fields.filter { $0.1 }.map { $0.0 },
-                    error: IPCErrorDetail(code: .licenseProRequired,
-                        message: "Session changes require an active trial or Host Pro.", retryable: false))
-                session.sendWebSocketMessage(.remoteStateSync(rejection))
+                rejection = IPCErrorDetail(code: .licenseProRequired,
+                    message: "Session changes require an active trial or Host Pro.", retryable: false)
+            } else if !isConfirmedSessionOwner(session, sessionId: req.sessionId) {
+                rejection = Self.sessionOwnershipError.error
+            } else {
+                rejection = nil
+            }
+            if let rejection {
+                session.sendWebSocketMessage(.remoteStateSync(RemoteStateSync(
+                    requestId: req.requestId, status: .rejected, reason: .controlRequest,
+                    state: currentHostState(), rejectedFields: fields.filter { $0.1 }.map { $0.0 },
+                    error: rejection
+                )))
                 return
             }
             lock.lock()
@@ -876,7 +1091,8 @@ public final class SyncServer: @unchecked Sendable {
                     reason: .controlRequest,
                     state: authoritativeState,
                     rejectedFields: failure.rejectedFields,
-                    error: failure.error
+                    error: IPCErrorDetail(code: failure.error.code, message: failure.error.message,
+                        retryable: failure.error.retryable)
                 )))
             }
         }
@@ -1034,14 +1250,15 @@ private final class SyncConnectionSession: @unchecked Sendable {
     private weak var server: SyncServer?
     private let queue: DispatchQueue
     private let logger: StructuredLogger?
+    private let remoteDataGeneration: UInt64?
 
     private var mode: Mode = .readingHead
     private var headBuffer = Data()
     private let wsCodec = WebSocketCodec()
 
     private(set) var isWebSocketActive = false
+    private(set) var isRemoteDataRequest = false
     private(set) var authenticatedClientId: String?
-    private(set) var authenticatedPairedClientId: String?
     private(set) var lastPongAt = Date()
 
     init(
@@ -1054,6 +1271,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
         self.server = server
         self.queue = queue
         self.logger = logger
+        self.remoteDataGeneration = server.remoteDataTicket()
     }
 
     func start() {
@@ -1080,6 +1298,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
     func sendWebSocketMessage(_ message: ClipboardWSMessage) {
         guard isWebSocketActive, let data = try? message.encode() else { return }
+        sendRaw(WebSocketCodec.encodeServerFrame(opcode: .text, payload: data))
+    }
+
+    func sendSessionState(_ state: SessionState) {
+        guard isWebSocketActive, let data = try? JSONEncoder().encode(state) else { return }
         sendRaw(WebSocketCodec.encodeServerFrame(opcode: .text, payload: data))
     }
 
@@ -1251,6 +1474,18 @@ private final class SyncConnectionSession: @unchecked Sendable {
             return
         }
 
+        isRemoteDataRequest = head.path == "/api/v1/blobs" || head.path.hasPrefix("/api/v1/blobs/") ||
+            head.path.hasPrefix("/api/v1/files/") || head.path.hasPrefix("/api/v1/fs/")
+        if isRemoteDataRequest, remoteDataGeneration == nil || server.remoteDataTicket() != remoteDataGeneration {
+            let error: IPCErrorResponse
+            switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+            case .error(let authError): error = authError
+            case .authorized: error = SyncServer.remoteDataPausedError
+            }
+            sendHTTPAndClose(HTTPResponseBuilder.error(error))
+            return
+        }
+
         if head.method == "GET" && head.path.hasPrefix("/api/v1/files/download/") {
             handleStreamingDownload(head: head, server: server)
             return
@@ -1416,6 +1651,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
             switch server.pairingManager.pair(request: pairReq, remoteIP: remoteIPString()) {
             case .success(let resp):
+                server.disconnectClient(clientId: pairReq.clientId, except: id, reason: "Pairing replaced")
                 server.emitSnapshot()
                 sendHTTPAndClose(HTTPResponseBuilder.json(resp, statusCode: 200))
             case .failure(let err):
@@ -1463,6 +1699,24 @@ private final class SyncConnectionSession: @unchecked Sendable {
             case .rejected:
                 sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
                     code: .licenseKeyInvalid, message: "Invalid Host Pro key.")))
+            }
+
+        case ("GET", let path) where path.hasPrefix("/api/v1/session/"):
+            switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+            case .error(let err):
+                sendHTTPAndClose(HTTPResponseBuilder.error(err))
+            case .authorized(let client):
+                let sessionId = String(path.dropFirst("/api/v1/session/".count))
+                guard body.isEmpty, !head.isChunked, SyncValidation.isValidUUID(sessionId) else {
+                    sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                        code: .protoBadRequest, message: "Provide a session UUID and an empty request.")))
+                    return
+                }
+                guard let state = server.sessionState(sessionId: sessionId, clientId: client.id) else {
+                    sendHTTPAndClose(HTTPResponseBuilder.error(SyncServer.sessionOwnershipError))
+                    return
+                }
+                sendHTTPAndClose(HTTPResponseBuilder.json(state, statusCode: 200))
             }
 
         case ("GET", "/api/v1/status"):
@@ -1573,8 +1827,13 @@ private final class SyncConnectionSession: @unchecked Sendable {
             sendHTTPAndClose(HTTPResponseBuilder.error(err))
             return
         case .authorized(let client):
-            authenticatedPairedClientId = client.id
-            authenticatedClientId = head.headers["x-client-id"] ?? client.id
+            if let claimedId = head.headers["x-client-id"],
+               claimedId.caseInsensitiveCompare(client.id) != .orderedSame {
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .sessionNotOwner, message: "Client identity must match the bearer token.")))
+                return
+            }
+            authenticatedClientId = client.id
         }
 
         guard head.isWebSocketUpgrade,

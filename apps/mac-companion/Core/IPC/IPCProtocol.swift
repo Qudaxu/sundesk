@@ -237,6 +237,7 @@ public enum IPCErrorCode: String, Codable, Sendable {
     case authPinExpired = "AUTH_PIN_EXPIRED"
     case authRateLimited = "AUTH_RATE_LIMITED"
     case authTokenMissing = "AUTH_TOKEN_MISSING"
+    case sessionNotOwner = "SESSION_NOT_OWNER"
     case authTokenInvalid = "AUTH_TOKEN_INVALID"
     case authTokenRevoked = "AUTH_TOKEN_REVOKED"
     case authTLSFingerprintMismatch = "AUTH_TLS_FINGERPRINT_MISMATCH"

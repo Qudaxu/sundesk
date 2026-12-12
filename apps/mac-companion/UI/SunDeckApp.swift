@@ -90,7 +90,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
     private var trialCheckTimer: DispatchSourceTimer?
     private var wakeObserver: NSObjectProtocol?
-    private var wasStreamingSession = false
+    private var hadActiveVirtualDisplay = false
 
     private var currentBundleCLIPath: String {
         let bundleURL = Bundle.main.bundleURL
@@ -178,11 +178,11 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         manager.onStateChange = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let isStreamingNow = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
-                if self.wasStreamingSession && !isStreamingNow {
+                let hasActiveVirtualDisplay = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
+                if self.hadActiveVirtualDisplay && !hasActiveVirtualDisplay {
                     self.inputInterceptor?.flushSyntheticKeys(reason: "session_ended")
                 }
-                self.wasStreamingSession = isStreamingNow
+                self.hadActiveVirtualDisplay = hasActiveVirtualDisplay
                 self.model.updateDisplayState(snapshot)
                 self.syncServer?.broadcastHostState(reason: .sessionChanged)
             }
@@ -402,6 +402,14 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         let snap = syncServer.currentSnapshot()
         model.updateSyncState(snap)
         fileDropDockController?.update(syncState: snap, licenseState: model.licenseState)
+    }
+
+    func reclaimRemoteData() {
+        syncServer?.reclaimRemoteData()
+    }
+
+    func resumeRemoteData() {
+        syncServer?.resumeRemoteData()
     }
 
     func toggleClipboardSync() {

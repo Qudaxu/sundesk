@@ -28,6 +28,169 @@ private final class TestPasteboard: PasteboardAccessing {
 }
 
 final class SyncServerIntegrationTests: XCTestCase {
+    func testWebSocketRejectsAnIdentityDifferentFromTheBearer() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let token = try pairSessionClient(server, id: UUID().uuidString)
+        let request = Data(("GET /api/v1/ws HTTP/1.1\r\nHost: localhost\r\nX-SunDeck-Generation: 2\r\n" +
+            "Authorization: Bearer \(token)\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+            "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Client-Id: \(UUID().uuidString)\r\n\r\n").utf8)
+        let response = try sendTLSHTTPRequestFull(port: server.currentListeningPort(),
+            expectedCertSHA256: server.identityBundle.certSHA256, rawRequest: request)
+        XCTAssertEqual(response.statusCode, 403)
+        XCTAssertTrue(String(decoding: response.body, as: UTF8.self).contains("SESSION_NOT_OWNER"))
+    }
+
+    func testSessionIntentWithoutEvidenceStaysUnknownAndOnlyItsBearerCanRequery() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let firstId = UUID().uuidString
+        let secondId = UUID().uuidString
+        let firstToken = try pairSessionClient(server, id: firstId)
+        let secondToken = try pairSessionClient(server, id: secondId)
+        let serverId = server.config.serverId
+        let sessionId = UUID().uuidString
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: firstToken, clientId: firstId)
+        defer { ws.close() }
+        _ = try ws.receiveNextTextMessage(timeout: 3)
+        try sendSessionIntent(ws, serverId: serverId, clientId: secondId, sessionId: sessionId)
+        XCTAssertEqual(try readObject(ws)["type"] as? String, "error")
+        try sendSessionIntent(ws, serverId: serverId, clientId: firstId, sessionId: sessionId)
+        let pending = try readObject(ws)
+        XCTAssertEqual(pending["status"] as? String, "pending")
+        XCTAssertTrue(pending["reason"] is NSNull)
+        let unknown = try readObject(ws)
+        XCTAssertEqual(unknown["status"] as? String, "unknown")
+        XCTAssertEqual(unknown["reason"] as? String, "unknown")
+
+        let update: [String: Any] = [
+            "type": "remote_control_request", "request_id": UUID().uuidString, "action": "update",
+            "timestamp": 25, "session_id": sessionId, "changes": ["keymap_paused": true]
+        ]
+        try ws.sendText(JSONSerialization.data(withJSONObject: update))
+        let rejected = try readObject(ws)
+        XCTAssertEqual(rejected["status"] as? String, "rejected")
+        XCTAssertEqual((rejected["error"] as? [String: Any])?["code"] as? String, "SESSION_NOT_OWNER")
+        XCTAssertEqual((rejected["state"] as? [String: Any])?["keymap_paused"] as? Bool, false)
+
+        let own = try querySession(server, token: firstToken, id: sessionId)
+        XCTAssertEqual(own.statusCode, 200)
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: own.body) as? [String: String])
+        XCTAssertEqual(state["type"], "session_state")
+        XCTAssertEqual(state["server_id"], serverId)
+        XCTAssertEqual(state["client_id"], firstId)
+        XCTAssertEqual(state["session_id"], sessionId)
+        XCTAssertEqual(state["status"], "unknown")
+        let other = try querySession(server, token: secondToken, id: sessionId)
+        XCTAssertEqual(other.statusCode, 403)
+        XCTAssertFalse(String(decoding: other.body, as: UTF8.self).contains(firstId.lowercased()))
+    }
+
+    func testLocalReclaimReportsUnknownAndPausesDataUntilLocalResume() throws {
+        let sessionId = UUID().uuidString.lowercased()
+        let newSessionId = UUID().uuidString.lowercased()
+        let (server, root) = try makeSessionServer(confirming: [sessionId, newSessionId])
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let clientId = UUID().uuidString
+        let token = try pairSessionClient(server, id: clientId)
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: token, clientId: clientId)
+        defer { ws.close() }
+        _ = try readObject(ws)
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+
+        server.reclaimRemoteData()
+        let recovered = try readObject(ws)
+        XCTAssertEqual(recovered["type"] as? String, "session_state")
+        XCTAssertEqual(recovered["status"] as? String, "unknown")
+        XCTAssertEqual(recovered["reason"] as? String, "unknown")
+        XCTAssertEqual(recovered["session_id"] as? String, sessionId)
+        XCTAssertTrue(server.currentSnapshot().remoteDataPaused)
+        XCTAssertEqual(server.currentSnapshot().connectedClientCount, 1)
+
+        let readback = try querySession(server, token: token, id: sessionId)
+        XCTAssertEqual(readback.statusCode, 200)
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: readback.body) as? [String: Any])?["status"] as? String,
+            "unknown")
+
+        let blocked = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+            method: "POST", path: "/api/v1/blobs", headers: [
+                "Authorization": "Bearer \(token)", "Content-Type": "image/png"
+            ], body: Data([0x01])))
+        XCTAssertEqual(blocked.statusCode, 403)
+        XCTAssertTrue(String(decoding: blocked.body, as: UTF8.self).contains("SESSION_NOT_OWNER"))
+
+        // Resuming data does not reactivate the old session.
+        server.resumeRemoteData()
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+        let resumed = try readObject(ws)
+        // A local settings update may be sent before the intent response.
+        let replay = resumed["type"] as? String == "remote_state_sync" ? try readObject(ws) : resumed
+        let oldSession = replay["type"] as? String == "remote_state_sync" ? try readObject(ws) : replay
+        XCTAssertEqual(oldSession["status"] as? String, "unknown")
+        XCTAssertFalse(server.currentSnapshot().remoteDataPaused)
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: newSessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+    }
+
+    private func sendSessionIntent(_ ws: LoopbackWSClient, serverId: String, clientId: String, sessionId: String) throws {
+        try ws.sendText(JSONSerialization.data(withJSONObject: [
+            "type": "session_intent", "server_id": serverId, "client_id": clientId, "session_id": sessionId
+        ]))
+    }
+
+    private func readObject(_ ws: LoopbackWSClient) throws -> [String: Any] {
+        let data = try ws.receiveNextTextMessage(timeout: 3)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func querySession(_ server: SyncServer, token: String, id: String) throws -> (statusCode: Int, body: Data) {
+        try sendTLSHTTPRequest(port: server.currentListeningPort(),
+            expectedCertSHA256: server.identityBundle.certSHA256, rawRequest: buildHTTPRequest(
+                method: "GET", path: "/api/v1/session/\(id)", headers: ["Authorization": "Bearer \(token)"],
+                body: Data()))
+    }
+
+    private func makeSessionServer(confirming sessionIds: Set<String> = []) throws -> (SyncServer, URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: root.path),
+            configURL: root.appendingPathComponent("config.json"),
+            tlsDirectoryURL: root.appendingPathComponent("tls"),
+            pairingStorageURL: root.appendingPathComponent("pair.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()), advertiseBonjour: false)
+        if !sessionIds.isEmpty {
+            server.sessionOwnershipEvidence = { identity, _ in sessionIds.contains(identity.sessionId) }
+        }
+        try server.start()
+        return (server, root)
+    }
+
+    private func pairSessionClient(_ server: SyncServer, id: String) throws -> String {
+        let request = PairRequest(pin: server.refreshPairingPin().pin, clientId: id, clientName: "Shared name",
+            clientOS: .windows, clientVersion: "1.0")
+        let response = try sendTLSHTTPRequest(port: server.currentListeningPort(),
+            expectedCertSHA256: server.identityBundle.certSHA256, rawRequest: buildHTTPRequest(
+                method: "POST", path: "/api/v1/pair", headers: ["Content-Type": "application/json"],
+                body: JSONEncoder().encode(request)))
+        XCTAssertEqual(response.statusCode, 200)
+        return try JSONDecoder().decode(PairResponse.self, from: response.body).token
+    }
+
     func testNegotiationRejectsOldClientsBeforeBusinessParsing() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -341,7 +504,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         }
         try ws.sendText(ClipboardWSMessage.remoteControlRequest(RemoteControlRequest(
             requestId: UUID().uuidString, action: .update,
-            changes: RemoteControlChanges(keymapPaused: true))).encode())
+            changes: RemoteControlChanges(keymapPaused: true), sessionId: UUID().uuidString)).encode())
         let rejected = try nextState()
         XCTAssertEqual(rejected.status, .rejected)
         XCTAssertEqual(rejected.error?.code, .licenseProRequired)
@@ -506,6 +669,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
             remoteControlBridge: bridge
         )
+        let testSessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == testSessionId }
         try server.start()
         defer { server.stop() }
 
@@ -541,6 +706,20 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertTrue(querySync.state.virtualDisplay.active)
         XCTAssertEqual(querySync.state.virtualDisplay.logicalWidth, 1280)
 
+        try sendSessionIntent(wsA, serverId: server.config.serverId,
+            clientId: "550e8400-e29b-41d4-a716-446655440010", sessionId: testSessionId)
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "confirmed")
+
+        // Local Mac settings are outside the G2 write whitelist even for a confirmed owner.
+        let hostOnlyUpdate = RemoteControlRequest(action: .update,
+            changes: RemoteControlChanges(clipboardSyncEnabled: false), sessionId: testSessionId)
+        try wsA.sendText(ClipboardWSMessage.remoteControlRequest(hostOnlyUpdate).encode())
+        let hostOnlyRejection = try readObject(wsA)
+        XCTAssertEqual((hostOnlyRejection["error"] as? [String: Any])?["code"] as? String,
+            "CONTROL_UNSUPPORTED_FIELD")
+        XCTAssertTrue(server.currentSnapshot().clipboardSyncEnabled)
+
         // 2) update multiple fields from WinA -> applied to WinA + host_changed broadcast to WinB
         let updReqId = "550e8400-e29b-41d4-a716-446655440101"
         let updReq = RemoteControlRequest(
@@ -549,11 +728,9 @@ final class SyncServerIntegrationTests: XCTestCase {
             changes: RemoteControlChanges(
                 keymapMode: .macPhysical,
                 keymapPaused: true,
-                cursorGuardEnabled: false,
-                preventSleepEnabled: true,
-                displayScaleMode: .hidpi1_5x,
-                clipboardSyncEnabled: false
-            )
+                displayScaleMode: .hidpi1_5x
+            ),
+            sessionId: testSessionId
         )
         try wsA.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
 
@@ -566,11 +743,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(appliedA.reason, .controlRequest)
         XCTAssertEqual(appliedA.state.keymapMode, .macPhysical)
         XCTAssertTrue(appliedA.state.keymapPaused)
-        XCTAssertFalse(appliedA.state.cursorGuardEnabled)
-        XCTAssertTrue(appliedA.state.preventSleepEnabled)
         XCTAssertEqual(appliedA.state.displayScaleMode, .hidpi1_5x)
         XCTAssertEqual(appliedA.state.virtualDisplay.logicalWidth, 1706)
-        XCTAssertFalse(appliedA.state.clipboardSyncEnabled)
 
         let pushBData = try wsB.receiveNextTextMessage(timeout: 3.0)
         guard case .remoteStateSync(let hostChangedB) = try ClipboardWSMessage.decodeStrict(from: pushBData) else {
@@ -582,6 +756,11 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(hostChangedB.state.displayScaleMode, .hidpi1_5x)
         XCTAssertEqual(hostChangedB.state.keymapMode, .macPhysical)
 
+        // A standby companion cannot update even when it knows the owner's session ID.
+        try wsB.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
+        let standbyRejection = try readObject(wsB)
+        XCTAssertEqual((standbyRejection["error"] as? [String: Any])?["code"] as? String, "SESSION_NOT_OWNER")
+
         // 3) Host-initiated change on Mac -> proactively broadcast to both WinA and WinB
         inputInterceptor.setMode(.bypass)
         server.broadcastHostState(reason: .hostChanged)
@@ -590,6 +769,19 @@ final class SyncServerIntegrationTests: XCTestCase {
             return XCTFail("Expected proactive host_changed on WinA")
         }
         XCTAssertEqual(syncA.state.keymapMode, .bypass)
+
+        // Replacing the WebSocket voids the former connection's confirmed session.
+        let replacement = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairA.token,
+            clientId: "550e8400-e29b-41d4-a716-446655440010")
+        defer { replacement.close() }
+        let replacementInitial = try readObject(replacement)
+        XCTAssertEqual((replacementInitial["state"] as? [String: Any])?["keymap_paused"] as? Bool, false)
+        try sendSessionIntent(replacement, serverId: server.config.serverId,
+            clientId: "550e8400-e29b-41d4-a716-446655440010", sessionId: testSessionId)
+        XCTAssertEqual(try readObject(replacement)["status"] as? String, "unknown")
+        try replacement.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
+        let staleRejection = try readObject(replacement)
+        XCTAssertEqual((staleRejection["error"] as? [String: Any])?["code"] as? String, "SESSION_NOT_OWNER")
     }
 
     func testRemoteControlAtomicPreValidationAndStrictLicenseGate() throws {
@@ -631,6 +823,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             remoteControlBridge: bridge,
             licenseManager: licenseManager
         )
+        let testSessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == testSessionId }
         try server.start()
         defer { server.stop() }
 
@@ -643,13 +837,17 @@ final class SyncServerIntegrationTests: XCTestCase {
         defer { ws.close() }
         _ = try ws.receiveNextTextMessage(timeout: 3.0)
 
-        // 1) Atomic All-or-Nothing rejection: {keymap_mode: "uu_office", prevent_sleep_enabled: true}
-        // Must reject entire request with LICENSE_PRO_REQUIRED AND NOT mutate prevent_sleep_enabled.
+        try sendSessionIntent(ws, serverId: server.config.serverId,
+            clientId: "550e8400-e29b-41d4-a716-446655440020", sessionId: testSessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+
+        // A license rejection must leave pause unchanged.
         let reqId1 = "550e8400-e29b-41d4-a716-446655440201"
         let req1 = RemoteControlRequest(
             requestId: reqId1,
             action: .update,
-            changes: RemoteControlChanges(keymapMode: .uuOffice, preventSleepEnabled: true)
+            changes: RemoteControlChanges(keymapMode: .uuOffice, keymapPaused: true), sessionId: testSessionId
         )
         try ws.sendText(ClipboardWSMessage.remoteControlRequest(req1).encode())
         let resp1Data = try ws.receiveNextTextMessage(timeout: 3.0)
@@ -660,15 +858,14 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(rej1.status, .rejected)
         XCTAssertEqual(rej1.error?.code, .licenseProRequired)
         XCTAssertEqual(rej1.rejectedFields, [.keymapMode])
-        XCTAssertFalse(rej1.state.preventSleepEnabled)
-        XCTAssertFalse(powerMgr.isIdleKeepAwakeEnabled)
+        XCTAssertFalse(rej1.state.keymapPaused)
 
         // 2) Display scale change while standby -> CONTROL_DISPLAY_NOT_ACTIVE
         let reqId2 = "550e8400-e29b-41d4-a716-446655440202"
         let req2 = RemoteControlRequest(
             requestId: reqId2,
             action: .update,
-            changes: RemoteControlChanges(displayScaleMode: .native1x)
+            changes: RemoteControlChanges(displayScaleMode: .native1x), sessionId: testSessionId
         )
         try ws.sendText(ClipboardWSMessage.remoteControlRequest(req2).encode())
         let resp2Data = try ws.receiveNextTextMessage(timeout: 3.0)

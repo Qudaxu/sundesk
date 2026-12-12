@@ -86,6 +86,21 @@ struct SunDeckMenuBarView: View {
         // Status header + real-time Virtual Display spec line (no polling flicker; updates only on state change)
         Text(statusHeaderText)
         Text(virtualDisplayStatusText)
+        if model.syncState.remoteDataPaused {
+            Text(t("Remote data paused. Check the video in Moonlight.", zh: "远程数据已暂停。请在 Moonlight 中核对画面。"))
+            Button(t("Resume Remote Data", zh: "恢复远程数据")) {
+                delegate.resumeRemoteData()
+            }
+        } else {
+            if model.displayState.activeDisplayId != nil && !model.displayState.isStandby {
+                Text(t("Viewer unverified. Check Moonlight.", zh: "观看者待确认。请检查 Moonlight。"))
+            }
+            if model.syncState.isListening {
+                Button(t("Reclaim Mac", zh: "本机收回")) {
+                    delegate.reclaimRemoteData()
+                }
+            }
+        }
         if model.controllerUpdateNeeded {
             Button(t("Update the Windows companion · Dismiss", zh: "请更新 Windows 控制伴侣 · 知道了")) {
                 model.controllerUpdateNeeded = false
@@ -139,7 +154,7 @@ struct SunDeckMenuBarView: View {
                 delegate.chooseAndSendFilesToWindows()
             }
         }
-        .disabled(!hasConnectedClient && !fileSendLocked)
+        .disabled(model.syncState.remoteDataPaused || (!hasConnectedClient && !fileSendLocked))
 
         // Recent transfers & inbox folder
         Menu(t("Recent Transfers", zh: "最近互传")) {
