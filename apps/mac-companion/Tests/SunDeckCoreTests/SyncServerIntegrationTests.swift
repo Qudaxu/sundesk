@@ -148,6 +148,148 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
     }
 
+    func testClipboardIsExchangedOnlyWithTheConfirmedSameNameCompanion() throws {
+        let sessionId = UUID().uuidString.lowercased()
+        let nextSessionId = UUID().uuidString.lowercased()
+        let pasteboard = TestPasteboard()
+        let monitor = ClipboardMonitor(pasteboard: pasteboard)
+        let (server, root) = try makeSessionServer(confirming: [sessionId, nextSessionId], clipboardMonitor: monitor)
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let a = UUID().uuidString
+        let b = UUID().uuidString
+        let tokenA = try pairSessionClient(server, id: a)
+        let tokenB = try pairSessionClient(server, id: b)
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let wsA = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenA, clientId: a)
+        let wsB = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenB, clientId: b)
+        defer { wsA.close(); wsB.close() }
+        _ = try readObject(wsA)
+        _ = try readObject(wsB)
+
+        func confirm(_ ws: LoopbackWSClient, clientId: String, sessionId: String, status: String) throws {
+            try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+            XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+            XCTAssertEqual(try readObject(ws)["status"] as? String, status)
+        }
+        func sendText(_ text: String, from ws: LoopbackWSClient, origin: String) throws -> ClipboardAck {
+            let frame = ClipboardTextSync(sha256: ClipboardMonitor.normalizeTextAndHash(text).sha256,
+                payloadUTF8: text, originDeviceId: origin)
+            try ws.sendText(ClipboardWSMessage.textSync(frame).encode())
+            let data = try ws.receiveNextTextMessage(timeout: 3)
+            guard case .ack(let ack) = try ClipboardWSMessage.decodeStrict(from: data) else {
+                return try XCTUnwrap(nil as ClipboardAck?, "Expected clipboard_ack")
+            }
+            XCTAssertEqual(ack.id, frame.id)
+            return ack
+        }
+        func assertNoClipboard(_ ws: LoopbackWSClient, file: StaticString = #filePath, line: UInt = #line) throws {
+            try ws.sendText(ClipboardWSMessage.ping(WsPingFrame(timestamp: 1)).encode())
+            XCTAssertEqual(try readObject(ws)["type"] as? String, "pong", file: file, line: line)
+        }
+
+        XCTAssertEqual(try sendText("Standby", from: wsB, origin: b).error?.code, .sessionNotOwner)
+        XCTAssertNil(pasteboard.text)
+        try confirm(wsB, clientId: b, sessionId: UUID().uuidString, status: "unknown")
+        try confirm(wsA, clientId: a, sessionId: sessionId, status: "confirmed")
+        XCTAssertEqual(try sendText("Spoofed identity", from: wsA, origin: b).error?.code, .sessionNotOwner)
+        XCTAssertEqual(try sendText("Unknown owner", from: wsB, origin: b).error?.code, .sessionNotOwner)
+        XCTAssertEqual(try sendText("A to Mac", from: wsA, origin: a).status, .applied)
+        XCTAssertEqual(pasteboard.text, "A to Mac")
+        monitor.pollOnce()
+        try assertNoClipboard(wsA)
+        try assertNoClipboard(wsB)
+
+        _ = pasteboard.writeText("Mac to A")
+        monitor.pollOnce()
+        XCTAssertEqual(try readObject(wsA)["payload_utf8"] as? String, "Mac to A")
+        try assertNoClipboard(wsB)
+
+        func blobRequest(_ method: String, _ path: String, token: String, body: Data = Data()) throws
+            -> (statusCode: Int, body: Data) {
+            try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+                method: method, path: path,
+                headers: ["Authorization": "Bearer \(token)", "Content-Type": "image/png"], body: body))
+        }
+        func sendImage(_ data: Data, from ws: LoopbackWSClient, origin: String) throws -> ClipboardAckStatus {
+            let hash = ClipboardMonitor.sha256Hex(data)
+            let frame = ClipboardImageRefSync(mime: "image/png", sha256: hash,
+                fileURL: "/api/v1/blobs/\(hash)", sizeBytes: data.count, originDeviceId: origin)
+            try ws.sendText(ClipboardWSMessage.imageSync(frame).encode())
+            let ack = try readObject(ws)
+            XCTAssertEqual(ack["id"] as? String, frame.id)
+            return try XCTUnwrap(ClipboardAckStatus(rawValue: ack["status"] as? String ?? ""))
+        }
+
+        let remoteImage = Data([1, 2, 3, 4])
+        XCTAssertEqual(try blobRequest("POST", "/api/v1/blobs", token: tokenB, body: remoteImage).statusCode, 403)
+        XCTAssertEqual(try blobRequest("POST", "/api/v1/blobs", token: tokenA, body: remoteImage).statusCode, 201)
+        XCTAssertEqual(try sendImage(remoteImage, from: wsB, origin: b), .rejected)
+        XCTAssertNil(pasteboard.png)
+        XCTAssertEqual(try sendImage(remoteImage, from: wsA, origin: a), .applied)
+        XCTAssertEqual(pasteboard.png, remoteImage)
+        monitor.pollOnce()
+        try assertNoClipboard(wsA)
+        try assertNoClipboard(wsB)
+
+        let localImage = Data([4, 3, 2, 1])
+        _ = pasteboard.writeImage(localImage, mime: "image/png")
+        monitor.pollOnce()
+        let path = try XCTUnwrap(try readObject(wsA)["file_url"] as? String)
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenB).statusCode, 403)
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenA).body, localImage)
+        try assertNoClipboard(wsB)
+
+        for secret in ["sundeck://pair?host=mac&pin=123456", "Activation: SUNDECK1.payload.signature"] {
+            let priorText = pasteboard.text
+            XCTAssertEqual(try sendText(secret, from: wsA, origin: a).status, .rejected)
+            XCTAssertEqual(pasteboard.text, priorText)
+            _ = pasteboard.writeText(secret)
+            monitor.pollOnce()
+            try assertNoClipboard(wsA)
+            try assertNoClipboard(wsB)
+        }
+
+        server.setClipboardSyncEnabled(false)
+        XCTAssertEqual(try readObject(wsA)["type"] as? String, "remote_state_sync")
+        XCTAssertEqual(try readObject(wsB)["type"] as? String, "remote_state_sync")
+        XCTAssertEqual(try sendText("Paused remote copy", from: wsA, origin: a).error?.code, .sessionNotOwner)
+        _ = pasteboard.writeText("Paused local copy")
+        server.setClipboardSyncEnabled(true)
+        XCTAssertEqual(try readObject(wsA)["type"] as? String, "remote_state_sync")
+        XCTAssertEqual(try readObject(wsB)["type"] as? String, "remote_state_sync")
+        monitor.pollOnce()
+        try assertNoClipboard(wsA)
+        try assertNoClipboard(wsB)
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenA).statusCode, 404)
+
+        _ = pasteboard.writeImage(localImage, mime: "image/png")
+        monitor.pollOnce()
+        XCTAssertEqual(try readObject(wsA)["file_url"] as? String, path)
+
+        let revoked = expectation(description: "Only A's file authorization is notified of revocation")
+        server.onRemoteClientRevoked = { clientId in
+            XCTAssertEqual(clientId, a)
+            revoked.fulfill()
+        }
+        server.revokePairedClient(clientId: a)
+        wait(for: [revoked], timeout: 3)
+        let rejected = try blobRequest("GET", path, token: tokenA)
+        XCTAssertEqual(rejected.statusCode, 401)
+        XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: rejected.body).error.code, .authTokenRevoked)
+        XCTAssertEqual(server.currentSnapshot().pairedClients.map(\.id), [b])
+        XCTAssertEqual(server.currentSnapshot().connectedClientIds, [b])
+        try confirm(wsB, clientId: b, sessionId: nextSessionId, status: "confirmed")
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenB).statusCode, 404)
+        monitor.pollOnce()
+        try assertNoClipboard(wsB)
+        XCTAssertEqual(try sendText("B to Mac", from: wsB, origin: b).status, .applied)
+    }
+
     private func sendSessionIntent(_ ws: LoopbackWSClient, serverId: String, clientId: String, sessionId: String) throws {
         try ws.sendText(JSONSerialization.data(withJSONObject: [
             "type": "session_intent", "server_id": serverId, "client_id": clientId, "session_id": sessionId
@@ -166,13 +308,15 @@ final class SyncServerIntegrationTests: XCTestCase {
                 body: Data()))
     }
 
-    private func makeSessionServer(confirming sessionIds: Set<String> = []) throws -> (SyncServer, URL) {
+    private func makeSessionServer(
+        confirming sessionIds: Set<String> = [], clipboardMonitor: ClipboardMonitor? = nil
+    ) throws -> (SyncServer, URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: root.path),
             configURL: root.appendingPathComponent("config.json"),
             tlsDirectoryURL: root.appendingPathComponent("tls"),
             pairingStorageURL: root.appendingPathComponent("pair.json"),
-            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()), advertiseBonjour: false)
+            clipboardMonitor: clipboardMonitor ?? ClipboardMonitor(pasteboard: TestPasteboard()), advertiseBonjour: false)
         if !sessionIds.isEmpty {
             server.sessionOwnershipEvidence = { identity, _ in sessionIds.contains(identity.sessionId) }
         }
@@ -247,6 +391,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             pairingStorageURL: tmpRoot.appendingPathComponent("paired_clients.json"),
             clipboardMonitor: clipboardMonitor
         )
+        let sessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == sessionId }
         try server.start()
         defer { server.stop() }
 
@@ -326,6 +472,10 @@ final class SyncServerIntegrationTests: XCTestCase {
             XCTAssertEqual(snapshot["trial_days_remaining"] as? Int, 7)
             XCTAssertNotNil(snapshot["trial_expires_at"] as? Int)
         }
+
+        try sendSessionIntent(wsClient, serverId: config.serverId, clientId: clientId, sessionId: sessionId)
+        XCTAssertEqual(try readObject(wsClient)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsClient)["status"] as? String, "confirmed")
 
         let (normText, textSha) = ClipboardMonitor.normalizeTextAndHash("跨端同步测试 🚀")
         let textMsg = ClipboardTextSync(
@@ -1018,6 +1168,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
             licenseManager: licenseManager
         )
+        let sessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == sessionId }
         try server.start()
         defer { server.stop() }
 
@@ -1094,6 +1246,17 @@ final class SyncServerIntegrationTests: XCTestCase {
         let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: "550e8400-e29b-41d4-a716-446655440040")
         defer { ws.close() }
         _ = try ws.receiveNextTextMessage(timeout: 3.0)
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: "550e8400-e29b-41d4-a716-446655440040",
+            sessionId: sessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+
+        let text = "Clipboard after expiry"
+        let textFrame = ClipboardTextSync(sha256: ClipboardMonitor.normalizeTextAndHash(text).sha256, payloadUTF8: text)
+        try ws.sendText(ClipboardWSMessage.textSync(textFrame).encode())
+        let textAck = try readObject(ws)
+        XCTAssertEqual(textAck["status"] as? String, "rejected")
+        XCTAssertEqual((textAck["error"] as? [String: Any])?["code"] as? String, "LICENSE_PRO_REQUIRED")
         let dummySha = String(repeating: "a", count: 64)
         try ws.sendText(ClipboardWSMessage.imageSync(ClipboardImageRefSync(
             mime: "image/png",
