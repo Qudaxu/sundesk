@@ -814,6 +814,23 @@ public final class SyncServer: @unchecked Sendable {
             }
 
             let lic = currentLicenseInfo()
+            if lic.tier == "expired" {
+                let fields: [(RemoteControlField, Bool)] = [
+                    (.keymapMode, changes.keymapMode != nil), (.keymapPaused, changes.keymapPaused != nil),
+                    (.cursorGuardEnabled, changes.cursorGuardEnabled != nil),
+                    (.terminalBypassEnabled, changes.terminalBypassEnabled != nil),
+                    (.preventSleepEnabled, changes.preventSleepEnabled != nil),
+                    (.displayScaleMode, changes.displayScaleMode != nil),
+                    (.clipboardSyncEnabled, changes.clipboardSyncEnabled != nil)
+                ]
+                let rejection = RemoteStateSync(requestId: req.requestId, status: .rejected,
+                    reason: .controlRequest, state: currentHostState(),
+                    rejectedFields: fields.filter { $0.1 }.map { $0.0 },
+                    error: IPCErrorDetail(code: .licenseProRequired,
+                        message: "Session changes require an active trial or Host Pro.", retryable: false))
+                session.sendWebSocketMessage(.remoteStateSync(rejection))
+                return
+            }
             lock.lock()
             let clipEnabled = config.clipboardSyncEnabled
             lock.unlock()

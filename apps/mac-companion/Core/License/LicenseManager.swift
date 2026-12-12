@@ -301,11 +301,11 @@ public struct LicenseEntitlements: Equatable, Sendable {
 
     public func toSyncCapabilities() -> SyncCapabilities {
         SyncCapabilities(
-            clipboardText: true,
+            clipboardText: isFullAccessUnlocked,
             clipboardImage: clipboardImage,
             fileUpload: fileUpload,
             fileDownload: fileDownload,
-            remoteControl: true,
+            remoteControl: isFullAccessUnlocked,
             dynamicHiDPI: dynamicHiDPI,
             uuOfficeKeymap: uuOfficeKeymap,
             maxClipboardImageBytes: SyncProtocolConstants.maxImageBlobBytes,
@@ -470,7 +470,7 @@ public final class LicenseManager: @unchecked Sendable {
         lock.unlock()
 
         return SyncLicenseInfo(
-            tier: snap.isPro ? "pro" : (snap.entitlements.isFullAccessUnlocked ? "trial" : "expired"),
+            tier: snap.isPro ? "pro" : (snap.trialState.isExpired ? "expired" : "trial"),
             trialDaysRemaining: snap.trialState.daysRemaining ?? 0,
             trialExpiresAt: snap.trialState.firstLaunchAt.map {
                 Int64($0.timeIntervalSince1970 + Double(TrialState.trialDurationDays) * TrialState.secondsPerDay)
