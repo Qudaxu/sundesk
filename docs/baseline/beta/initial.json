@@ -1,0 +1,47 @@
+{
+  "error": null,
+  "reason": "initial_sync",
+  "request_id": null,
+  "state": {
+    "accessibility_granted": true,
+    "capabilities": {
+      "clipboard_image": true,
+      "clipboard_text": true,
+      "dynamic_hidpi": true,
+      "file_download": true,
+      "file_upload": true,
+      "max_clipboard_image_bytes": 10485760,
+      "max_download_file_bytes": 4294967296,
+      "max_upload_file_bytes": 4294967296,
+      "remote_control": true,
+      "uu_office_keymap": true
+    },
+    "clipboard_sync_enabled": true,
+    "cursor_guard_enabled": true,
+    "display_scale_mode": "native_1x",
+    "input_engine_ready": true,
+    "keymap_mode": "uu_office",
+    "keymap_paused": false,
+    "license_tier": "pro",
+    "prevent_sleep_enabled": false,
+    "session_power_assertion_active": false,
+    "strict_gate_enforced": false,
+    "terminal_bypass_enabled": true,
+    "virtual_display": {
+      "active": false,
+      "app_name": null,
+      "available_scale_modes": [],
+      "display_id": null,
+      "hidpi": false,
+      "is_standby": false,
+      "logical_height": null,
+      "logical_width": null,
+      "physical_height": null,
+      "physical_width": null,
+      "refresh_rate": null
+    }
+  },
+  "status": "sync",
+  "timestamp": 1750000000,
+  "type": "remote_state_sync"
+}

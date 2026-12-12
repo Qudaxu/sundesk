@@ -1,0 +1,35 @@
+--- a/apps/mac-companion/Tests/SunDeckCoreTests/SyncServerIntegrationTests.swift
++++ b/apps/mac-companion/Tests/SunDeckCoreTests/SyncServerIntegrationTests.swift
+@@ -330,2 +330,32 @@
+         XCTAssertTrue(statusResp.capabilities.remoteControl)
++        let ws = try connectWebSocket(port: port, expectedCertSHA256: expectedFP,
++                                      token: pairResp.token, clientId: pairReq.clientId)
++        defer { ws.close() }
++        let output = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["CAPTURE_DIR"]))
++        let frames = [
++            "request": try JSONEncoder().encode(pairReq),
++            "pair": pairHTTP.body,
++            "status": statusHTTP.body,
++            "initial": try ws.receiveNextTextMessage(timeout: 3)
++        ]
++        for (name, frame) in frames {
++            var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: frame) as? [String: Any])
++            switch name {
++            case "request":
++                obj["pin"] = "000000"
++            case "pair", "status":
++                guard obj["license_key"] as? String == testVectorPro else { return XCTFail() }
++                obj["server_name"] = "Beta Mac"
++                obj["network_profile"] = ["remote_access_enabled": false, "lan_hosts": ["192.0.2.1"]]
++                if name == "pair" {
++                    obj["token"] = String(repeating: "0", count: 64)
++                    obj["cert_sha256"] = String(repeating: "0", count: 64)
++                }
++            default:
++                obj["timestamp"] = 1_750_000_000
++            }
++            let sanitized = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
++            try sanitized.write(to: output.appendingPathComponent(name + ".json"))
++        }
++
+     }
