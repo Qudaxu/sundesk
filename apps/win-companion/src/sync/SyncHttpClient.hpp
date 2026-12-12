@@ -35,6 +35,7 @@ public:
                                     const PairRequest& request, TlsContext& tls);
     [[nodiscard]] ServerStatusResponse Activate(const SyncCredentials& credentials, const std::string& key,
                                                  const std::function<bool()>& targetStillCurrent = {});
+    [[nodiscard]] CompanionSessionState SessionStatus(const SyncCredentials& credentials, const SessionIdentity& identity);
     void Unpair(const SyncCredentials& credentials);
     [[nodiscard]] ServerStatusResponse Status(const SyncCredentials& credentials);
     [[nodiscard]] SunshinePairResponse SubmitSunshinePin(

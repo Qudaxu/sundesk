@@ -113,7 +113,7 @@ public:
     void Send(nlohmann::json message) {
         auto self = shared_from_this();
         asio::post(io_, [self, text = std::make_shared<const std::string>(message.dump())]() mutable {
-            if (self->stopped_ || self->writes_.size() >= 128) return;
+            if (self->stopped_ || !self->connected_ || self->writes_.size() >= 128) return;
             self->writes_.push_back(std::move(text));
             self->WriteNext();
         });
@@ -397,8 +397,8 @@ private:
         buffer.consume(buffer.size());
         try {
             if (callbacks_.message) callbacks_.message(nlohmann::json::parse(text));
-        } catch (const std::exception& parseError) {
-            sundeck::log::Log()->warn("WebSocket frame rejected: {}", parseError.what());
+        } catch (const std::exception&) {
+            sundeck::log::Log()->warn("Malformed WebSocket frame rejected");
         } catch (...) {
             sundeck::log::Log()->warn("WebSocket frame rejected with unknown exception");
         }
@@ -491,6 +491,7 @@ private:
     }
 
     void CloseTransport() {
+        writes_.clear();
         connected_ = false;
         pingPending_ = false;
         lanTimer_.cancel();
@@ -892,6 +893,8 @@ void SyncClientService::EmitLegacyLicenses() {
 }
 
 void SyncClientService::LoadActiveDevice() {
+    streamIntent_.reset();
+    streamStatus_.clear();
     ++deviceGeneration_;
     ++licenseConnectionGeneration_;
     licenseConnected_ = false;
@@ -986,12 +989,16 @@ void SyncClientService::CreateSession() {
         if (connected != licenseConnected_) {
             ++licenseConnectionGeneration_;
             licenseConnected_ = connected;
+            if (!connected && streamIntent_ && streamStatus_ != "ended") {
+                ApplySessionState({*streamIntent_, "unknown", "unknown"});
+            }
             activating_ = false;
             SetHostEntitlement(std::nullopt);
             Emit("license_feedback_clear");
         }
         Emit("sync_state", {{"state", state}, {"code", code}});
         if (state == "connected") {
+            RefreshCompanionSession();
             RefreshServerStatus();
         }
     };
@@ -1108,6 +1115,43 @@ void SyncClientService::SendFileTransferAck(const std::string& transferId,
     SendJson(ToJson(ack));
 }
 
+void SyncClientService::BeginStreamIntent() {
+    asio::post(io_, [this, generation = EventGeneration()] {
+        const auto device = Credentials();
+        if (stopped_ || generation != deviceGeneration_ || !device) return;
+        streamIntent_ = SessionIdentity{device->server_id, device->client_id, CredentialStore::NewUuid()};
+        streamStatus_.clear();
+        ApplySessionState({*streamIntent_, licenseConnected_ ? "pending" : "unknown",
+                           licenseConnected_ ? std::nullopt : std::optional<std::string>("unknown")});
+        if (licenseConnected_) SendJson(SessionIntent(*streamIntent_));
+    });
+}
+
+void SyncClientService::ApplySessionState(const CompanionSessionState& state) {
+    if (!streamIntent_ || state.identity != *streamIntent_ || streamStatus_ == "ended") return;
+    ++sessionRevision_;
+    streamStatus_ = state.status;
+    Emit("companion_session", {{"status", state.status}, {"reason", state.reason},
+                               {"session_id", state.identity.session_id}});
+}
+
+void SyncClientService::RefreshCompanionSession() {
+    const auto device = Credentials();
+    if (!device || !streamIntent_ || streamStatus_ == "ended") return;
+    EnqueueJob([this, device = *device, identity = *streamIntent_,
+                connection = licenseConnectionGeneration_.load(), revision = sessionRevision_] {
+        try {
+            const auto state = SyncHttpClient().SessionStatus(device, identity);
+            asio::post(io_, [this, state, connection, revision] {
+                if (!stopped_ && licenseConnected_ && connection == licenseConnectionGeneration_ && revision == sessionRevision_)
+                    ApplySessionState(state);
+            });
+        } catch (...) {
+            // Initial connection state stays unknown if the host cannot corroborate it.
+        }
+    }, false);
+}
+
 void SyncClientService::RequestRemoteState() {
     if (!Credentials()) return;
     RemoteControlRequest req;
@@ -1118,17 +1162,25 @@ void SyncClientService::RequestRemoteState() {
 }
 
 void SyncClientService::SendRemoteControlUpdate(RemoteControlChanges changes) {
-    if (!Credentials()) {
-        EmitError("AUTH_TOKEN_MISSING", "请先配对 Mac 后再调整远程控制设置。");
-        return;
-    }
-    if (changes.Empty()) return;
-    RemoteControlRequest req;
-    req.request_id = CredentialStore::NewUuid();
-    req.action = "update";
-    req.changes = std::move(changes);
-    req.timestamp = Now();
-    SendJson(ToJson(req));
+    asio::post(io_, [this, generation = EventGeneration(), changes = std::move(changes)]() mutable {
+        if (stopped_ || generation != deviceGeneration_ || changes.Empty()) return;
+        if (!licenseConnected_ || !streamIntent_ || streamStatus_ != "confirmed") {
+            EmitError("SESSION_NOT_OWNER", "Session ownership has not been confirmed on the Mac.");
+            return;
+        }
+        if (changes.cursor_guard_enabled || changes.terminal_bypass_enabled ||
+            changes.prevent_sleep_enabled || changes.clipboard_sync_enabled) {
+            EmitError("CONTROL_UNSUPPORTED_FIELD", "This preference is managed on the Mac or locally.");
+            return;
+        }
+        RemoteControlRequest req;
+        req.request_id = CredentialStore::NewUuid();
+        req.action = "update";
+        req.changes = std::move(changes);
+        req.session_id = streamIntent_->session_id;
+        req.timestamp = Now();
+        SendJson(ToJson(req));
+    });
 }
 
 void SyncClientService::CancelFileDownload(const std::string& transferId) {
@@ -1153,6 +1205,10 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     if (type == "error") {
         const auto error = ErrorDetailFromJson(message.at("error"));
         EmitError(error.code, error.message);
+        return;
+    }
+    if (type == "session_state" || type == "session_terminated_by_host") {
+        ApplySessionState(SessionStateFromJson(message));
         return;
     }
     if (type == "remote_state_sync") {

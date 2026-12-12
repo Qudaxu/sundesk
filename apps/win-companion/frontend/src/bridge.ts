@@ -188,6 +188,7 @@ export interface SetupStatusSummary {
   tailscale_install_message: string;
   stream_launching: boolean;
   stream_status_message: string;
+  companion_session_status?: string;
   lan_return_available?: boolean;
   active_stream_route?: 'lan' | 'remote' | '';
   packetsize?: number;

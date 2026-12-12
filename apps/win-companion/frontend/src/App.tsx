@@ -900,6 +900,18 @@ export default function App() {
 
       {/* Main Content */}
       <div className="mx-auto flex w-full max-w-[540px] flex-1 flex-col px-5">
+        {state.setup_status.companion_session_status === 'unknown' && (
+          <p role="status" className="my-2 text-[12px]" style={{ color: 'var(--sd-text-secondary)' }}>
+            {t('Check the live picture in Moonlight. SunDeck could not verify this session.',
+              '请在 Moonlight 中核对画面。SunDeck 暂无法确认此次会话。')}
+          </p>
+        )}
+        {state.setup_status.companion_session_status === 'host_reclaim' && (
+          <p role="status" className="my-2 text-[12px]" style={{ color: 'var(--sd-text-secondary)' }}>
+            {t('Access was reclaimed on the Mac.', 'Mac 已收回此次会话。')}
+          </p>
+        )}
+
         {state.last_error && (
           <div
             className="mt-4 rounded-[8px] px-3 py-2 text-[12px]"

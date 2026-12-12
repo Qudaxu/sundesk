@@ -148,10 +148,28 @@ struct RemoteControlChanges {
     }
 };
 
+struct SessionIdentity {
+    std::string server_id;
+    std::string client_id;
+    std::string session_id;
+
+    bool operator==(const SessionIdentity&) const = default;
+};
+
+struct CompanionSessionState {
+    SessionIdentity identity;
+    std::string status;
+    std::optional<std::string> reason;
+};
+
+[[nodiscard]] nlohmann::json SessionIntent(const SessionIdentity& identity);
+[[nodiscard]] CompanionSessionState SessionStateFromJson(const nlohmann::json& value);
+
 struct RemoteControlRequest {
     std::string request_id;
     std::string action;  // "get_state" | "update"
     std::optional<RemoteControlChanges> changes;
+    std::optional<std::string> session_id;
     std::int64_t timestamp = 0;
 };
 

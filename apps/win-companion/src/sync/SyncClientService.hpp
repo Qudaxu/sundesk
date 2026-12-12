@@ -65,6 +65,7 @@ public:
     void SendLocalImage(std::vector<std::byte> png, std::string sha256);
     void EnqueueFiles(std::vector<std::filesystem::path> files);
     [[nodiscard]] bool CanUploadFiles();
+    void BeginStreamIntent();
     void RequestRemoteState();
     void SendRemoteControlUpdate(RemoteControlChanges changes);
     void CancelFileDownload(const std::string& transferId);
@@ -97,6 +98,8 @@ private:
     void UpdateActiveRoute(const std::string& host, const std::string& route);
     void SendJson(nlohmann::json message);
     void HandleWsMessage(const nlohmann::json& message);
+    void ApplySessionState(const CompanionSessionState& state);
+    void RefreshCompanionSession();
     void SendAck(const std::string& id, const std::string& status,
                  std::optional<ErrorDetail> error = std::nullopt);
     void SendFileTransferAck(const std::string& transferId,
@@ -137,6 +140,9 @@ private:
     std::optional<HostEntitlement> hostEntitlement_;
     std::uint64_t statusRevision_ = 0;
     bool activating_ = false;
+    std::optional<SessionIdentity> streamIntent_;
+    std::string streamStatus_;
+    std::uint64_t sessionRevision_ = 0;
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
     bool licenseConnected_ = false;

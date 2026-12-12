@@ -273,6 +273,17 @@ PairResponse SyncHttpClient::Pair(const PairingTarget& target, const std::string
     return parsed;
 }
 
+CompanionSessionState SyncHttpClient::SessionStatus(const SyncCredentials& credentials,
+                                                     const SessionIdentity& identity) {
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const auto reply = Perform(credentials.Target(), tls, "GET", "/api/v1/session/" + identity.session_id,
+                               credentials.token, "", {});
+    CheckStatus(reply);
+    auto state = SessionStateFromJson(nlohmann::json::parse(Text(reply.body)));
+    if (state.identity != identity) throw SyncError("SESSION_NOT_OWNER", "Stale or unrelated session status.");
+    return state;
+}
+
 void SyncHttpClient::Unpair(const SyncCredentials& credentials) {
     TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
     const auto response = Perform(credentials.Target(), tls, "DELETE", "/api/v1/pair",

@@ -167,7 +167,7 @@ TEST_CASE("G2 requires complete capabilities and consistent host trial state") {
     REQUIRE_THROWS(NetworkProfileFromJson(invalidProfile));
 }
 
-TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shapes") {
+TEST_CASE("remote_control_request and remote_state_sync enforce G2 shapes") {
     RemoteControlRequest queryReq;
     queryReq.request_id = kId;
     queryReq.action = "get_state";
@@ -179,13 +179,20 @@ TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shap
     RemoteControlRequest updateReq;
     updateReq.request_id = kId;
     updateReq.action = "update";
+    updateReq.session_id = kOtherId;
     RemoteControlChanges changes;
     changes.keymap_mode = "uu_office";
     changes.display_scale_mode = "hidpi_2x";
-    changes.prevent_sleep_enabled = true;
     updateReq.changes = changes;
     updateReq.timestamp = 1732500101;
     const auto updateDecoded = RemoteControlRequestFromJson(ToJson(updateReq));
+    CHECK(updateDecoded.session_id == kOtherId);
+    auto invalidUpdate = ToJson(updateReq);
+    invalidUpdate["changes"]["prevent_sleep_enabled"] = true;
+    CHECK_THROWS(RemoteControlRequestFromJson(invalidUpdate));
+    invalidUpdate = ToJson(updateReq);
+    invalidUpdate.erase("session_id");
+    CHECK_THROWS(RemoteControlRequestFromJson(invalidUpdate));
     REQUIRE(updateDecoded.changes->keymap_mode == "uu_office");
     REQUIRE(updateDecoded.changes->display_scale_mode == "hidpi_2x");
 
@@ -353,4 +360,21 @@ TEST_CASE("only a complete G2 protocol probe allows business requests") {
     SECTION("extra field") { probe["license_key"] = nullptr; }
     SECTION("invalid JSON") { probe = json::parse("invalid", nullptr, false); }
     CHECK_FALSE(SupportsGeneration2(probe));
+}
+
+TEST_CASE("session state applies only to the matching launch identity") {
+    const SessionIdentity launch{kOtherId, kId, "550e8400-e29b-41d4-a716-446655440009"};
+    const auto intent = SessionIntent(launch);
+    CHECK(intent.at("type") == "session_intent");
+    auto state = intent;
+    state["type"] = "session_state";
+    state["status"] = "unknown";
+    state["reason"] = "unknown";
+    CHECK(SessionStateFromJson(state).identity == launch);
+    state["session_id"] = kOtherId;
+    CHECK_FALSE(SessionStateFromJson(state).identity == launch);
+    state["status"] = "ended";
+    CHECK_THROWS(SessionStateFromJson(state));
+    state["reason"] = "host_reclaim";
+    CHECK(SessionStateFromJson(state).reason == "host_reclaim");
 }

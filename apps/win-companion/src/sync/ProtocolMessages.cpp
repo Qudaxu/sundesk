@@ -657,6 +657,31 @@ ErrorResponse ErrorResponseFromJson(const Json& value) {
     return {ErrorDetailFromJson(value.at("error"))};
 }
 
+Json SessionIntent(const SessionIdentity& identity) {
+    return {{"type", "session_intent"}, {"server_id", identity.server_id},
+            {"client_id", identity.client_id}, {"session_id", identity.session_id}};
+}
+
+CompanionSessionState SessionStateFromJson(const Json& value) {
+    const auto type = String(value, "type", 1, 64);
+    SessionIdentity identity{UuidField(value, "server_id"), UuidField(value, "client_id"),
+                             UuidField(value, "session_id")};
+    if (type == "session_terminated_by_host") {
+        KeysExactly(value, {"type", "server_id", "client_id", "session_id", "timestamp"});
+        (void)Timestamp(value);
+        return {std::move(identity), "ended", "host_reclaim"};
+    }
+    if (type != "session_state") BadMessage("invalid session state type");
+    KeysExactly(value, {"type", "server_id", "client_id", "session_id", "status", "reason"});
+    const auto status = String(value, "status", 1, 12);
+    auto reason = OptionalString(value, "reason", 1, 16);
+    if (!((status == "pending" || status == "confirmed") && !reason) &&
+        !(status == "unknown" && reason == "unknown") &&
+        !(status == "ended" && (reason == "normal" || reason == "host_reclaim")))
+        BadMessage("invalid session status and reason");
+    return {std::move(identity), status, std::move(reason)};
+}
+
 Json ToJson(const RemoteControlRequest& value) {
     Json result = {
         {"type", "remote_control_request"},
@@ -669,13 +694,11 @@ Json ToJson(const RemoteControlRequest& value) {
         Json changes = Json::object();
         if (value.changes->keymap_mode) changes["keymap_mode"] = *value.changes->keymap_mode;
         if (value.changes->keymap_paused) changes["keymap_paused"] = *value.changes->keymap_paused;
-        if (value.changes->cursor_guard_enabled) changes["cursor_guard_enabled"] = *value.changes->cursor_guard_enabled;
-        if (value.changes->terminal_bypass_enabled) {
-            changes["terminal_bypass_enabled"] = *value.changes->terminal_bypass_enabled;
-        }
-        if (value.changes->prevent_sleep_enabled) changes["prevent_sleep_enabled"] = *value.changes->prevent_sleep_enabled;
         if (value.changes->display_scale_mode) changes["display_scale_mode"] = *value.changes->display_scale_mode;
-        if (value.changes->clipboard_sync_enabled) changes["clipboard_sync_enabled"] = *value.changes->clipboard_sync_enabled;
+        if (value.changes->cursor_guard_enabled || value.changes->terminal_bypass_enabled ||
+            value.changes->prevent_sleep_enabled || value.changes->clipboard_sync_enabled)
+            BadMessage("settings are managed on the Mac or locally");
+        result["session_id"] = value.session_id;
         result["changes"] = std::move(changes);
     }
     (void)RemoteControlRequestFromJson(result);
@@ -693,22 +716,16 @@ RemoteControlRequest RemoteControlRequestFromJson(const Json& value) {
     if (action == "get_state") {
         KeysExactly(value, {"type", "request_id", "action", "timestamp"});
     } else if (action == "update") {
-        KeysExactly(value, {"type", "request_id", "action", "changes", "timestamp"});
+        KeysExactly(value, {"type", "request_id", "action", "changes", "timestamp", "session_id"});
+        result.session_id = UuidField(value, "session_id");
         const auto& c = value.at("changes");
-        KeysExactly(c, {}, {"keymap_mode", "keymap_paused", "cursor_guard_enabled",
-                            "terminal_bypass_enabled", "prevent_sleep_enabled",
-                            "display_scale_mode", "clipboard_sync_enabled"});
+        KeysExactly(c, {}, {"keymap_mode", "keymap_paused", "display_scale_mode"});
         RemoteControlChanges changes;
         if (c.contains("keymap_mode")) {
             changes.keymap_mode = String(c, "keymap_mode", 1, 32);
             ValidateKeymapMode(*changes.keymap_mode);
         }
         if (c.contains("keymap_paused")) changes.keymap_paused = Boolean(c, "keymap_paused");
-        if (c.contains("cursor_guard_enabled")) changes.cursor_guard_enabled = Boolean(c, "cursor_guard_enabled");
-        if (c.contains("terminal_bypass_enabled")) {
-            changes.terminal_bypass_enabled = Boolean(c, "terminal_bypass_enabled");
-        }
-        if (c.contains("prevent_sleep_enabled")) changes.prevent_sleep_enabled = Boolean(c, "prevent_sleep_enabled");
         if (c.contains("display_scale_mode")) {
             changes.display_scale_mode = String(c, "display_scale_mode", 1, 32);
             ValidateScaleMode(*changes.display_scale_mode);

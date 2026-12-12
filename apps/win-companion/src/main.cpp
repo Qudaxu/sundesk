@@ -142,6 +142,7 @@ struct AppContext {
     std::string tailscaleInstallMessage;
     bool streamLaunching = false;
     std::string streamStatusMessage;
+    std::string companionSessionStatus;
     std::vector<sundeck::setup::DiscoveredMacHost> discoveredLanMacs;
     sundeck::setup::LanDiscovery lanDiscovery;
     std::atomic<bool> shuttingDown = false;
@@ -312,6 +313,7 @@ nlohmann::json AppContext::BuildStateJson() const {
                 {"tailscale_install_message", tailscaleInstallMessage},
                 {"stream_launching", streamLaunching},
                 {"stream_status_message", streamStatusMessage},
+                {"companion_session_status", companionSessionStatus},
                 {"lan_return_available", lanReturnAvailable},
                 {"active_stream_route", activeStreamRoute},
                 {"packetsize", moonlightPacketSize},
@@ -824,6 +826,15 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
         return;
     }
 
+    if (sundeck::win::HasMoonlightStream()) {
+        ctx.lastErrorCode = "SESSION_NOT_OWNER";
+        ctx.lastError = sundeck::win::i18n::U8Str(
+            "Check the current Moonlight window. End that stream in Moonlight before starting another.",
+            "请先核对当前 Moonlight 窗口。在 Moonlight 中结束当前串流后再连接。");
+        RefreshUi(ctx);
+        return;
+    }
+    ctx.sync->BeginStreamIntent();
     ctx.streamLaunching = true;
     ctx.streamStatusMessage = isReconnect
                                   ? sundeck::win::i18n::U8Str("Applying new quality settings and reconnecting…", "正在应用新画质并重连远程画面…")
@@ -836,7 +847,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     const auto opts = CurrentPresetOptions(ctx);
     const auto monitor = ctx.monitorMetrics;
     const auto gpu = ctx.gpuCapability;
-    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu, isReconnect] {
+    SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu] {
         using sundeck::setup::MoonlightConfigurator;
         std::optional<sundeck::setup::ApplyPresetResult> applyRes;
         std::optional<sundeck::setup::EndpointCandidate> endpoint;
@@ -901,12 +912,6 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                 }
                 if (!pairRes.ok) {
                     launchErr = pairRes.message;
-                } else if (isReconnect) {
-                    launched = MoonlightConfigurator::ReconnectMoonlight(
-                        exePath, endpoint->host, "Desktop", applyRes->settings,
-                        [] { (void)sundeck::win::DisconnectMoonlight(); },
-                        [] { return sundeck::win::FindMoonlightWindow().has_value(); },
-                        &launchErr);
                 } else {
                     launched = MoonlightConfigurator::LaunchMoonlightStream(
                         exePath, endpoint->host, "Desktop", applyRes->settings, &launchErr);
@@ -1027,8 +1032,11 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
         } else if (type == "return_to_remote") {
             (void)sundeck::win::ReturnToMoonlight();
         } else if (type == "disconnect_remote") {
-            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
-            (void)sundeck::win::DisconnectMoonlight();
+            ctx.lastErrorCode = "SESSION_NOT_OWNER";
+            ctx.lastError = sundeck::win::i18n::U8Str(
+                "End the stream from its Moonlight window. SunDeck cannot verify that window's session.",
+                "请在相应的 Moonlight 窗口结束串流。SunDeck 无法确认该窗口对应的会话。");
+            RefreshUi(ctx);
         } else if (type == "open_settings") {
             if (ctx.moonlightFocused) {
                 if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
@@ -1201,6 +1209,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     } else if (type == "device_action_done") {
         ctx.deviceChanging = false;
     } else if (type == "credentials") {
+        ctx.companionSessionStatus.clear();
         ctx.deviceGeneration = JsonUint64(event, "device_generation", 0);
         ctx.legacyLicenses = nlohmann::json::array();
         ctx.activeDeviceId = JsonString(event, "server_id");
@@ -1288,6 +1297,14 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         }
     } else if (type == "sync_rtt") {
         ctx.rttMs = JsonInt(event, "rtt_ms", 0);
+    } else if (type == "companion_session") {
+        const auto status = JsonString(event, "status");
+        if (status == "ended" && JsonString(event, "reason") == "host_reclaim") {
+            ctx.reconnectPending = false;
+            ctx.companionSessionStatus = "host_reclaim";
+        } else {
+            ctx.companionSessionStatus = status;
+        }
     } else if (type == "remote_state_sync") {
         ctx.remoteState = JsonValueOrNull(event, "state");
         const auto status = JsonString(event, "status", "sync");
