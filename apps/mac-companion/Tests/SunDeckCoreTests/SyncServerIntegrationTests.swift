@@ -339,6 +339,14 @@ final class SyncServerIntegrationTests: XCTestCase {
             if let error { XCTAssertTrue(text.contains(error)) }
             return res.body
         }
+        try ws.sendText(ClipboardWSMessage.remoteControlRequest(RemoteControlRequest(
+            requestId: UUID().uuidString, action: .update,
+            changes: RemoteControlChanges(keymapPaused: true))).encode())
+        let rejected = try nextState()
+        XCTAssertEqual(rejected.status, .rejected)
+        XCTAssertEqual(rejected.error?.code, .licenseProRequired)
+        XCTAssertFalse(rejected.state.keymapPaused)
+        try request("POST", "files/upload", status: 403, error: "LICENSE_PRO_REQUIRED")
         let endpoint = "license/activate", valid = try key()
         try request("POST", endpoint, key: valid, authenticated: false, status: 401)
         try request("POST", endpoint, key: valid, target: UUID().uuidString, status: 409, error: "LICENSE_TARGET_MISMATCH")
