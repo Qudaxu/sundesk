@@ -1,0 +1,119 @@
+## Problem Statement
+
+在 V1 正式对外发包前，现有产品形态存在三处显著损害“小而美商业精品感”的结构性问题：
+
+1. **双端职责混杂与“叠罗汉”冗余**：全屏远程串流期间，用户同时面对控制伴侣右上角的 **悬浮控制坞 (Floating Dock)**、被控 Mac 画面右侧叠加的边缘发文件悬浮条，以及塞满 12+ 个会话操作项（发文件、最近互传、键位切换、防休眠、剪贴板开关、4 位码审批）的 Mac 菜单栏；同时双端设置窗与控制坞子面板重复摆放清晰度、键位、光标守护、终端保留 Ctrl 与防休眠开关，不仅造成视觉噪音与状态打架，还让在 Mac 上买断付费的用户产生“免费控制端什么都有、花钱买的 Mac 端反而像鸡肋”的价值归因错觉。
+2. **文件互传碎片化且违背全屏直觉**：控制坞菜单项名为“文件与剪贴板”，内部却毫无剪贴板控制，且在遮挡本地桌面的全屏串流下反直觉地引导用户“拖入本地文件发送”；文件收发被拆散在主控台拖放区、控制坞窄侧栏、托盘盲选、Mac 菜单栏与 Mac 边缘条共 5 个单向入口，且全部盲投进黑盒 `SunDeckInbox` 收件箱，不支持文件夹传输，下载前同步全盘预算哈希还会卡死大文件起速。
+3. **多端边界与授权存储不一致**：免费分发的 Windows 控制端遗留了本地独立授权槽位与原始激活码下发缓存逻辑，在连接多台不同授权状态的 Mac 时语义冲突；同时亟需在发包前清退移动端 Web PWA 历史预留包袱，用零配置原版串流客户端兼容与内置隐藏手势指南提供开箱即用的跨端体验。
+
+## Solution
+
+基于已锁定的不对称架构与商业锚点原则（ADR-0001），在正式发包前完成双端职责提纯、唯一双栏文件流转重构与服务端硬鉴权闭环：
+
+1. **受控基座 (Host) 极简守护与引擎主权化**：
+   - 彻底删除 Mac 桌面边缘发文件悬浮条及菜单栏所有会话期高频操作项；保留纯菜单栏静默守护形态与 macOS 原生 `.menu` 极简 4 动作（严格区分“活跃远程接管态”与“仅后台伴侣待命态”，提供不误锁面前屏幕、不吊销长期配对的“断开全部远端连接”）。
+   - 将原 6-Tab 技术设置窗重构为主从双塔结构的 4 页 **引擎中枢 (Host Console)**（左塔常驻本机身份、动态授权徽标、导航与实时断开卡；右栏呈现 `引擎概览` 四大闭源引擎只读看板、`设备与安全` 6 位伴侣码为主 + 4 位 Moonlight 审批为次双轨准入与断流锁屏开关、`本机偏好` 纯基座守护策略、`授权与诊断` 动态三态激活框/永久铭牌与折叠排障）。
+   - 彻底移除 Mac 界面中的清晰度与键位下拉框，实现与控制端控制坞 **100% 绝对零功能重复**；无伴侣客户端直连使用出厂 **默认会话基线 (Default Session Baseline)**，并在 4 处界面位置显式透出 `Ctrl+Alt+K / Ctrl+Alt+P` 远程热键，按键触发时在 Mac 画面弹出 1.5 秒无焦点穿透式屏幕 HUD 轻提示，同时在“多端连接与隐藏手势指南”内置 iPad 原版 Moonlight 4 条速查与 MacBook 控 Mac 最佳实践。
+2. **控制伴侣 (Controller) 提纯与引擎价值归因**：
+   - 提纯主控台首屏（移除下半屏单向拖放框、`SunDeckInbox` 列表、孤立底栏、设置页盲发热键区块与本地独立授权存储槽位），居中呈现远端 Mac 状态、显式 `由远端 SunDeck Host Pro 引擎驱动` 价值归因铭牌、`[连接我的 Mac]` 主按钮与 `[双向文件传输]` 次按钮（支持无头 Mac 试用到期时的激活码远程透传写入，以及收到本机主动断流信令时的温和回退）。
+   - 瘦身 **悬浮控制坞**：剥离 3 个基座底层守护开关（`键位` 面板仅留 3 模式 + 暂停，`会话` 面板仅留 `Host Pro` 状态头 + 仅作用于本控制端的 `双向剪贴板同步` 开关 + 打开主控台）；`文件与剪贴板` 正名为 **`文件传输`**，去抽屉化改为带传输计数角标的直开窗口动作。
+3. **唯一入口的置顶「双栏文件传输器 (Dual-Pane File Manager)」与 `/api/v1/fs/*` 零阻塞协议**：
+   - 全产品（主控台、悬浮控制坞、系统托盘、完成轻通知）100% 收口至同一个 `920×620` 独立双栏窗口：左栏固定为本机目录、右栏固定为远端 Mac 目录、底部常驻展开 `168px` 统一双向传输列表。
+   - 支持勾选双向发送、双栏间与外部资源管理器拖拽直传、新建文件夹、**原生递归文件夹目录树传输**（自动跳过符号链接）、行内同名冲突确认条（覆盖 / 保留两者自动编号 / 跳过 + 批量应用），刻意不提供删除与重命名以防误删。
+   - 全屏串流下作为稳固浮层居中置于远程画面上方（点击窗口外部不意外闪没）；点击右上角 `—`、`×` 或按 `Esc` 统一无感隐藏转入后台静默续传、自动归还串流窗口焦点并在右侧控制坞亮起进度角标。
+   - 底层彻底废弃旧 `SunDeckInbox / file_offer` 协议，启用 `/api/v1/fs/*` 纯二进制流协议（单文件上限放宽至 `64 GiB`，`< 64 MiB` 小文件 3 路并发 / `>= 64 MiB` 大文件单流独占，零预哈希阻塞毫秒级起速，内置符号链接硬拦截、高危凭据目录硬黑名单、`403 FS_TCC_PERMISSION_REQUIRED` 隐私授权引导与 `403 LICENSE_PRO_REQUIRED` 服务端硬鉴权）。
+
+## User Stories
+
+1. As a Mac workstation owner sitting physically at my Mac, I want the **受控基座** menu bar to stay silent and distinguish between "Active Remote Stream" and "Idle Companion Standby", so that background companion keepalives never make me anxious that someone is watching my screen.
+2. As a Mac workstation owner sitting physically at my Mac, I want a single "Disconnect All Remote Connections" menu action that terminates active video streaming, aborts active file streams, and restores my physical monitor without locking my local screen or revoking paired devices, so that I can reclaim my Mac instantly when sitting down.
+3. As a privacy-conscious headless Mac owner in a shared office, I want an optional "Auto-lock Mac screen when remote stream ends" toggle in **引擎中枢** that fires strictly on video stream stop (`session_stop`) and never on background data reconnects, so that my physical display never stays unlocked after I disconnect remotely.
+4. As a paying customer who bought a lifetime license on Mac, I want **引擎中枢** to present a refined dual-tower workstation console showcasing the live status of all four closed-source Pro engines and my permanent `Host Pro` seal, so that I clearly feel the value and sovereignty of the software I purchased.
+5. As a user configuring a new setup, I want the existing linear first-run onboarding wizards on both platforms to remain streamlined and retire permanently once completed, with the Mac wizard's final step prioritizing Windows **控制伴侣** 6-digit pairing while offering quick tips for companionless Moonlight devices, so that first-time setup is effortless.
+6. As a user adding devices in **引擎中枢** `设备与安全`, I want a clear primary card showing the 6-digit dynamic pairing code and one-click cross-network pairing link for Windows **控制伴侣**, alongside a secondary expandable entry to approve 4-digit Moonlight PINs without opening Sunshine's web UI, so that both companioned and companionless devices pair cleanly.
+7. As a user during my 7-day trial or after trial expiration, I want **引擎中枢** `授权与诊断` to dynamically render my remaining trial days or an amber suspended-engine notice with an immediate `SUNDECK1...` license activation input (and transform into an engraved `Host Pro` badge once activated), so that I always have a clear activation path and never see stale status.
+8. As a user switching between Mac **引擎中枢** and Windows **悬浮控制坞**, I want zero duplicated settings across the two UIs (removing resolution and keymap dropdowns from Mac preferences and removing host sleep, cursor guard, and terminal Ctrl toggles from the Windows dock), so that every setting has one unmistakable home.
+9. As a companionless client user (such as `Moonlight macOS` or iPad) without a **悬浮控制坞**, I want `Ctrl+Alt+K` (cycle keymap mode) and `Ctrl+Alt+P` (pause keymap) to be visibly documented across four Mac UI touchpoints and pop a 1.5-second click-through HUD toast on screen whenever pressed, so that I can discover and confirm keymap changes without any Mac GUI dropdowns.
+10. As a Windows **控制伴侣** user opening the main dashboard, I want a clean, spacious hero view displaying my Mac's online route, an explicit "Powered by SunDeck Host Pro" attribution badge, a primary `[Connect to My Mac]` button, and a secondary `[Bidirectional File Transfer]` button (with no cluttered dropzones, inbox lists, or bottom bars), so that launching a session or transferring files feels effortless and refined.
+11. As a Windows user controlling multiple Macs with different license states, I want **控制伴侣** to remain permanently free with zero local license key slots, reflecting each connected Mac's live `Host Pro` or trial entitlement directly from the host, so that multi-Mac authorization never conflicts.
+12. As a Windows user whose remote headless Mac's 7-day trial just expired, I want the option to paste my purchased `SUNDECK1...` key into a remote passthrough prompt on Windows that forwards and activates it directly on the connected Mac **受控基座**, so that I can unlock a headless Mac immediately without physical monitor access.
+13. As a Windows user in fullscreen remote desktop, I want **悬浮控制坞** to label the fourth item simply as `文件传输` (with a live active-job badge and no narrow hover drawer) and keep `双向剪贴板同步` inside `会话` (pausing only my local controller's clipboard sync), so that labels match actual behavior 100%.
+14. As a Windows user whose remote session is disconnected manually by someone at the Mac, I want **控制伴侣** to receive an explicit host-termination signal, close the stream cleanly back to the dashboard without auto-reconnecting, and show a calm informational banner rather than a red network error, so that I understand what happened immediately.
+15. As a Windows user connecting repeatedly to my Mac, I want **控制伴侣** to remember my preferred HiDPI scaling and keymap mode per paired Mac `server_id` and apply them on stream start—while the Mac **受控基座** automatically reverts to **默认会话基线** when my stream stops—so that my Windows preferences persist without polluting subsequent iPad connections.
+16. As a user transferring files either from fullscreen remote desktop or from the Windows dashboard/tray without streaming, I want every entry point to open the exact same **双栏文件传输器** window (left pane: local Windows filesystem; right pane: remote Mac filesystem; bottom pane: persistent bidirectional transfer queue), so that I only ever learn and use one unified interface.
+17. As a user in fullscreen Moonlight opening **双栏文件传输器** from **悬浮控制坞**, I want the `920×620` window to float steadily above the fullscreen stream without vanishing if I accidentally click outside its border, and to hide cleanly into the right-edge **悬浮控制坞** (continuing active transfers silently in the background and returning keyboard focus to Moonlight) whenever I press `Esc`, `—`, or `×`, so that managing large transfers in fullscreen is completely frictionless.
+18. As a user organizing and transferring project assets in **双栏文件传输器**, I want to browse directories, jump to quick locations (`此电脑/桌面/下载` on Windows, `~/桌面/文稿/下载/外接磁盘` on Mac), create new folders, drag-and-drop or checkbox-send entire folders recursively without zipping them first, and transfer single files up to `64 GiB` with instant first-byte startup, so that real creative and engineering workflows run at full network speed.
+19. As a user transferring files into an existing project folder, I want **双栏文件传输器** to precheck filename collisions and let me choose `Overwrite`, `Keep Both (auto-numbered)`, or `Skip` (with an "Apply to remaining conflicts in this queue" checkbox), while deliberately omitting file delete and rename buttons, so that I never lose data to silent overwrites or accidental remote deletions.
+20. As a Mac owner authorizing remote file browsing, I want **受控基座** to enforce my chosen root scope (`Home & External Volumes` vs `Single Custom Folder`), skip all symbolic links, unconditionally block high-risk credential directories (`SunDeck` app data, `Keychains`, `.ssh`, `.gnupg`, `.aws`), and return an actionable inline guide whenever macOS TCC folder permission has not yet been granted, so that remote file access is both secure and self-serviceable.
+21. As an iPad user with or without a Magic Keyboard, I want to connect directly via official Moonlight with zero extra companion apps or PWA setup—benefiting automatically from borderless Retina HiDPI virtual displays, native `⌘+*` passthrough, `Option+Tab` app switching, and a 4-bullet hidden-gesture quick card in Mac Help—so that mobile light office work is instant and zero-configuration.
+22. As a dual-Mac user controlling a remote Mac mini from a MacBook, I want clear built-in guidance recommending native macOS High Performance Screen Sharing on LAN and official `Moonlight macOS` + `Ctrl+Alt+K` direct passthrough over weak WAN links, knowing any future Mac controller app will remain physically separate from **受控基座**, so that I get the best tool for each network without bloating my host Mac.
+
+## Implementation Decisions
+
+- **Asymmetric Application & Licensing Architecture**:
+  - **受控基座** (macOS) owns all commercial engine execution and acts as the sole persistence and verification authority for Ed25519 licenses. It enforces server-side entitlement checks across virtual display dynamic HiDPI modes, `uu_office` keymap rewriting, clipboard image blobs, and all `/api/v1/fs/*` endpoints (`403 LICENSE_PRO_REQUIRED` when trial is expired and unlicensed).
+  - **控制伴侣** (Windows) removes its standalone local license store, activation/removal settings section, and raw `license_key` downlink caching. It renders read-only entitlement snapshots (`license_tier`, `trial_days_remaining`, `capabilities`) received from the active paired **受控基座**.
+  - Add Bearer-authenticated `POST /api/v1/license/activate` on **受控基座** accepting `{ "license_key": "SUNDECK1..." }`: verifies Ed25519 signature and expiration (`422 LICENSE_KEY_INVALID` on failure), persists on Mac, unlocks engines immediately, and broadcasts `remote_state_sync(reason: "license_changed")` to all connected controllers.
+
+- **Mac 受控基座 Menu Bar & 引擎中枢 (Variant C Dual-Tower)**:
+  - Retire and remove the Mac screen-edge floating file-drop dock, all Mac menu bar file-send/recent-transfer/keymap/sleep/clipboard items, and the standalone top-level 4-digit PIN menu item.
+  - Keep `LSUIElement` menu-bar-only daemon lifecycle using native macOS `.menu` style with a 2-line read-only header (distinguishing active stream/file takeover from idle paired standby), conditional single-line permission/trial alert, and 4 fixed actions: `打开引擎中枢… (⌘,)`, `断开全部远端连接` (enabled only when a video stream or `/api/v1/fs/*` transfer is active; stops active local Sunshine stream, aborts active file streams, destroys virtual display to restore physical display, and emits WebSocket `session_terminated_by_host` without locking local screen or revoking paired tokens), `帮助与反馈` submenu (`多端连接与隐藏手势指南`, `打开脱敏诊断日志目录`, `问题反馈…`), and `退出 SunDeck (⌘Q)`.
+  - Reorganize **引擎中枢** (`680×500pt`) into a Variant C Dual-Tower layout: persistent left tower (`224pt` host identity, dynamic `Host Pro` / trial badge, 4-page vertical navigation, and live session card with one-click disconnect) + single-column right detail pane across 4 pages:
+    1. `引擎概览`: 4 read-only `1px`-divided engine rows (Retina Virtual Display, B2 Keymap & Cursor Guard with explicit `Ctrl+Alt+K / Ctrl+Alt+P` subtitle, TLS File & Clipboard Gateway, Headless Power & Watchdog) with inline permission fix buttons.
+    2. `设备与安全`: primary pairing card displaying 6-digit dynamic PIN + countdown + one-click pairing URI copy for Windows **控制伴侣**; secondary expandable inline approval for 4-digit Moonlight PINs; unified authorized devices list (disconnect session / revoke pairing); and `远端画面串流断开时自动锁定 Mac 屏幕` toggle (fires strictly on `session_stop` stream teardown, never on WebSocket data reconnects).
+    3. `本机偏好`: language, appearance, launch at login, idle keep-awake, terminal raw-Ctrl preservation, remote cursor visibility guard, and remote filesystem boundary selector (`home_and_volumes` default vs `custom_folder` directory picker), plus a bottom caption surfacing `Ctrl+Alt+K / Ctrl+Alt+P`. Zero resolution or keymap dropdowns exist in Mac UI.
+    4. `授权与诊断`: dynamic 3-state license card (Trial Active with days left + key input; Trial Expired amber suspended warning + focused key input; Licensed Pro engraved badge) above a collapsed-by-default `高级与诊断` disclosure (rerun onboarding, port, cert fingerprint, `sunshine.conf.bak` restore, virtual display reset, open logs).
+  - Add a 1.5-second non-activating, click-through on-screen HUD toast on macOS whenever `Ctrl+Alt+K` or `Ctrl+Alt+P` changes keymap mode or pause state during a remote session.
+  - Retain existing 4-step Mac onboarding wizard, updating Step 4 to feature Windows **控制伴侣** 6-digit pairing as primary alongside the 4-bullet iPad Moonlight hidden-gesture and `Ctrl+Alt+K/P` quick guide.
+
+- **Windows 控制伴侣 Dashboard, 悬浮控制坞 & Session Handoff (Variant A)**:
+  - Retire and remove the dashboard bottom drag-and-drop upload zone, `SunDeckInbox` folder settings/history, dashboard footer bar, global `Ctrl+Alt+U` Explorer blind-send hotkey, `FilesPanel` narrow dock drawer, and collapsed dock strip file-drag listeners.
+  - Dashboard home renders centered vertical hierarchy (Variant A): device icon, Mac name, `由远端 SunDeck Host Pro 引擎驱动` attribution pill (or clickable trial-expired remote activation prompt), route/latency summary, primary `[连接我的 Mac / 返回远程桌面]` CTA, and secondary `[双向文件传输]` CTA (with active transfer count badge).
+  - Narrow WebSocket `remote_control_request(action: "update")` mutable fields strictly to `keymap_mode`, `keymap_paused`, and `display_scale_mode`. Controller persists preferred `display_scale_mode` and `keymap_mode` per paired `server_id` and applies them on stream launch; **受控基座** automatically resets to factory **默认会话基线** (`auto` HiDPI + `uu_office`) on `session_stop`.
+  - Purged **悬浮控制坞**: `显示屏幕`, `画质`, `键位` (3 modes + pause toggle only), `文件传输` (direct action item with active count badge, closing dock and opening/focusing **双栏文件传输器**), `会话` (host name + `Host Pro` badge + controller-local `双向剪贴板同步` toggle + open dashboard), `返回控制端`, `结束串流`.
+  - Upon receiving WebSocket `session_terminated_by_host`, **控制伴侣** closes **悬浮控制坞** and the local Moonlight stream window, suppresses auto-reconnect, brings the dashboard forward, and displays a calm neutral banner (`本次远程会话已由 Mac 本机主动结束`).
+
+- **双栏文件传输器 (Variant A) & `/api/v1/fs/*` Binary Streaming Protocol**:
+  - Built as a single reusable `920×620` (min `760×500`, resizable/maximizable) window hosted by **控制伴侣**: left pane fixed to local Windows filesystem (`此电脑` virtual root with `桌面/下载/文档` + drive letters, remembering last path), right pane fixed to remote Mac filesystem via `/api/v1/fs/*` (`~` default with quick roots, remembering last path per `server_id`, hiding dotfiles by default with toggle), and persistent `168px` bottom `传输列表` queue (`全部取消`, `清除完结任务`, per-row `取消` / `重试` / `定位文件`).
+  - Supported operations: multi-select checkboxes + `发送 →` / `← 发送`, cross-pane drag-and-drop, external Windows Explorer file/folder drop into right pane, double-click folder navigation, up/back/refresh, `新建文件夹`, column sorting, and native recursive directory transfer (creating empty folders and skipping symlinks). File/folder deletion and renaming are excluded.
+  - Fullscreen overlay windowing rule: when opened over an active fullscreen Moonlight stream, center on the stream monitor above Moonlight without `click-outside-to-dismiss` flash-hiding (`FocusMonitor` naturally hides **悬浮控制坞** while **双栏文件传输器** holds focus). Pressing `Esc`, minimize (`—`), or close (`×`) uniformly hides the window without interrupting active transfers, invokes `ReturnToMoonlight()` to restore stream keyboard focus, and illuminates the active transfer badge on **悬浮控制坞** (emitting a completion/error toast only while hidden).
+  - `/api/v1/fs/*` contract (validated against `fs.schema.json` and `common-error.schema.json`):
+    - `GET /api/v1/fs/roots`, `GET /api/v1/fs/list`, `GET /api/v1/fs/tree`, `POST /api/v1/fs/mkdir`, `POST /api/v1/fs/stat-batch` (preflight disk space & conflict detection powering inline `覆盖 / 保留两者 (1) / 跳过 + 应用到本次队列后续冲突` bar).
+    - `POST /api/v1/fs/upload`: raw `application/octet-stream` body (`<= 64 GiB`, `64 KiB` `O(1)` chunked write to `.sundeck-upload-<uuid>.tmp`, `X-Target-Dir`, `X-File-Name`, `X-File-SHA256`, `X-Conflict-Policy: overwrite|skip|rename`), incremental SHA-256 check, atomic POSIX `rename(2)`, immediate `.tmp` cleanup on disconnect/mismatch.
+    - `GET /api/v1/fs/download?path=...`: zero pre-hash blocking (`64 KiB` zero-copy stream starting immediately with `Content-Length` and source `size + mtime` mutation guard), Windows filename & reserved-device sanitization, `.tmp` download + atomic `MoveFileExW` commit.
+    - Security boundary: component-level symlink rejection + `realpath` containment within authorized roots + unconditional denylist (`~/Library/Application Support/SunDeck`, `~/Library/Keychains`, `~/.ssh`, `~/.gnupg`, `~/.aws` → `403 FS_PATH_FORBIDDEN`) + structured `403 FS_TCC_PERMISSION_REQUIRED` on macOS TCC denial.
+    - Adaptive controller transfer scheduler isolated from directory browsing calls: up to `3` concurrent streams for files `< 64 MiB`, `1` exclusive stream for files `>= 64 MiB`.
+
+  Prototype-validated state contract for unified fullscreen window hiding & conflict policy:
+  ```ts
+  // Derived from throwaway prototype (branch: prototype/v1-prelaunch-convergence)
+  type FsConflictPolicy = 'overwrite' | 'skip' | 'rename';
+  type DualPaneDismissTrigger = 'close_button' | 'minimize_button' | 'escape_key' | 'dock_toggle';
+  // All DualPaneDismissTrigger values hide window -> keep queue running -> ReturnToMoonlight()
+  ```
+
+## Testing Decisions
+
+- **Testing Philosophy**: Verify observable external behavior, wire contracts, filesystem side effects, and state transitions at the highest existing boundary seams—never coupling tests to private view layout internals or brittle mocks of internal helpers.
+- **Seam 1 — macOS 受控基座 End-to-End Loopback TLS/WSS & Session Seam** (extending the prior art in `SyncServerIntegrationTests` and `RemoteControlAndScaleTests`):
+  - Spin up a real loopback TLS/WSS `SyncServer` wired to `LicenseManager`, `VirtualDisplayManager` (mock display driver), and `MacInputInterceptor` in an isolated temporary directory sandbox.
+  - Test `/api/v1/fs/*` end-to-end: `roots` under `home_and_volumes` vs `custom_folder`, `list` dotfile filtering & symlink skipping, `tree` recursive enumeration with empty folders & skipped symlinks, `mkdir`, `stat-batch` conflict & insufficient-space reporting, `upload` (`overwrite` / `skip` / `rename`, SHA-256 mismatch `.tmp` cleanup, mid-stream abort `.tmp` cleanup), and zero-blocking `download` streaming.
+  - Test security & hard licensing gates: symlink escape attempts and hard-denylisted credential paths (`SunDeck`, `Keychains`, `.ssh`, `.gnupg`, `.aws`) returning `403 FS_PATH_FORBIDDEN`; simulated TCC permission error returning `403 FS_TCC_PERMISSION_REQUIRED`; expired trial blocking `/api/v1/fs/*` and Pro remote-control fields with `403 LICENSE_PRO_REQUIRED`; `POST /api/v1/license/activate` rejecting invalid keys (`422 LICENSE_KEY_INVALID`) and unlocking + broadcasting `remote_state_sync(reason: "license_changed")` on valid keys.
+  - Test session lifecycle: active stream vs idle standby state projection, manual host disconnect emitting `session_terminated_by_host` without revoking paired tokens, `session_stop` resetting keymap/scale back to **默认会话基线** and firing screen-lock callback strictly on stream teardown when enabled, and `Ctrl+Alt+K/P` firing HUD notification callback.
+- **Seam 2 — Windows 控制伴侣 `SyncClientService` Loopback & Frontend Bridge Seam** (extending the prior art in Catch2 `SyncClientServiceTests`, `SyncHttpClientTests`, `FloatingDockLayoutTests`, and frontend Node state tests):
+  - Test `SyncClientService` against a local loopback TLS stub: adaptive queue concurrency (`3` parallel `< 64 MiB` transfers vs `1` exclusive `>= 64 MiB` transfer while `list` requests remain unblocked), recursive folder upload/download orchestration, conflict batch resolution, Windows reserved/illegal filename sanitization, mid-transfer cancellation `.tmp` deletion, per-`server_id` scale/keymap recall on stream start, read-only Host entitlement projection + remote license passthrough call, and `session_terminated_by_host` stopping reconnect backoff.
+  - Test frontend & window bridge state contracts: **双栏文件传输器** `—`/`×`/`Esc` unified hide-to-dock state transition preserving active jobs and triggering `ReturnToMoonlight`, **悬浮控制坞** `文件传输` direct window launch & badge count, controller-local clipboard pause isolation, and complete absence of retired `SunDeckInbox` / local license / duplicate host daemon controls.
+
+## Out of Scope
+
+- Developing standalone iPadOS / iOS / HarmonyOS companion apps, an embedded Mac Web PWA console, or any GPL-3.0 forked streaming client.
+- Developing a macOS **控制伴侣** (`Mac 控 Mac`) in V1 (deferred to post-V1 validation; must be packaged as a physically separate application when built).
+- File or directory deletion, renaming, or chunked pause/resume checkpointing inside **双栏文件传输器** in V1.
+- Any modification, bundling, or linking of upstream Sunshine or Moonlight GPL-3.0 source code or binaries.
+
+## Further Notes
+
+- Originating Wayfinder Map and all 9 resolved decision tickets: [V1 发包前产品收敛与多端演进寻路地图](https://github.com/Qudaxu/sundesk/issues/1).
+- Architectural Decision Record: `docs/adr/0001-host-anchored-licensing-and-controller-owned-session-ui.md` and canonical domain terms in `GLOSSARY.md`.
+-Synchronized authoritative wire documentation and Draft 2020-12 JSON Schemas are already landed in `docs/PROTOCOL.md`, `docs/V1_UX_AND_DESIGN_SPEC.md`, and `packages/protocol-schemas/` (`fs.schema.json`, `common-error.schema.json`, `pairing.schema.json`, `license.schema.json`, `remote-control.schema.json`, `ws-envelope.schema.json`).
+- Throwaway multi-variant UI prototype reference is archived out of `main` on local branch `prototype/v1-prelaunch-convergence` (`5849a44`).

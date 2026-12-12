@@ -1,0 +1,125 @@
+## Problem Statement
+
+用户想从 Windows 回到同一台 Mac 工作，临时用 iPad 直连，回到工位后能判断谁仍在看画面、访问文件或接收剪贴板。现在两端重复提供会话设置，已配对、伴侣在线和画面可用容易混淆。全屏时传文件要在多处寻找入口，收窗后无法预判任务和焦点去向。试用到期、设备同名或只升级一端时，用户还有丢失远程激活入口、误操作另一台 Mac 和丢文件的风险。
+
+## Solution
+
+受控基座管理 Mac 的准入、引擎、共享范围与买断授权。免费控制伴侣负责进入工作画面、调整当前会话和双向传文件。每项设置只有一个写入方，两端都能说明结果、原因和下一步。首次连接按手边设备分流，日常一键返回，出错能就地恢复。本机收回始终保留配对，明确区分数据已停止与画面已结束。
+
+**本版范围已确认。** A 类体验改动与 B 类五项工程决策全部纳入 #11。首发支持指定目录内双向普通文件，单文件上限 4 GiB。原故事编号 1–22 保留，以下文本取代旧验收条件，23–34 补齐异常、隐私与迁移场景。T01–T15 均属本规格，含前三项准备工作。
+
+## User Stories
+
+1. As a Mac owner, I want standby, viewing, file access and clipboard activity distinguished, so that an idle companion never looks like a viewer.
+2. As a local Mac user, I want to reclaim access and see what actually stopped, so that I can keep working without a lock or a lost pairing.
+3. As a headless Mac owner, I want optional locking after the last confirmed normal stream ends, so that reconnects cannot lock my desk.
+4. As a Mac buyer, I want four engine outcomes and my Host Pro status in 引擎中枢, so that I can tell what is working and fix missing permissions.
+5. As a first-time user, I want to choose my device and test a usable picture, so that I can finish setup without repeating successful steps.
+6. As a Mac owner, I want distinct six-digit companion pairing and four-digit Moonlight approval, so that I know where to enter each code.
+7. As a trial user, I want remaining days, expiry and activation clearly shown, so that I know which Mac will be unlocked.
+8. As a user of both apps, I want a single place to change each setting, so that the two sides never undo one another.
+9. As a direct Moonlight user, I want discoverable keyboard shortcuts with transient visual feedback, so that I can change input without a controller.
+10. As a returning Windows user, I want my selected Mac, route, entitlement and two main actions together, so that I can resume work quickly.
+11. As a multi-Mac user, I want each Mac to supply its own entitlement, so that my free controller never needs a local license slot.
+12. As a remote owner of an expired headless Mac, I want to activate the named Mac through my paired controller, so that I can recover without a usable picture.
+13. As a fullscreen user, I want a direct file action with a job badge and a separate clipboard switch in 会话, so that I can find both controls.
+14. As a Windows user, I want a calm explanation after a local reclaim, so that the controller does not start another stream automatically.
+15. As a repeat user, I want scale and keymap recalled per Mac only on confirmed takeover, so that the next direct user starts from a clean baseline.
+16. As a Windows user, I want all four file entry points to reopen one 双栏文件传输器, so that my paths and queue stay together without requiring video.
+17. As a fullscreen user, I want to hide that window while jobs run and return to the right app, so that I can keep typing safely.
+18. As a project contributor, I want to browse, create folders and send selected regular files up to 4 GiB each in either direction, so that I can place work exactly where it belongs.
+19. As a file recipient, I want explicit conflict choices with Keep Both selected by default, so that I never overwrite work silently.
+20. As a Mac owner, I want only an explicitly shared folder available to permitted devices, so that pairing alone never exposes my home directory.
+21. As an iPad user, I want a tested Moonlight touch and keyboard guide, so that I can connect without installing another companion.
+22. As a MacBook user, I want direct connection guidance for local and remote networks, so that I can choose a suitable client.
+23. As a user moving between networks, I want the actual route and a retry for the failing step, so that local success never implies off-site readiness.
+24. As a user with two Windows devices, I want only the confirmed controller to exchange clipboard data and change the session, so that standby devices stay private.
+25. As an owner of identically named devices, I want to distinguish and revoke one identity at a time, so that other paired devices keep working.
+26. As a user working across trial expiry, I want my current picture and already admitted transfers protected, so that I have time to finish and activate.
+27. As an upgrading user, I want clear update instructions when versions differ, so that I can retain my pairing, files and recoverable keys.
+28. As a legacy buyer, I want to choose the destination Mac and verify migration before cleanup, so that I cannot lose or misapply an old license.
+29. As a remote worker, I want uncertain video termination clearly marked with a manual check, so that I can judge whether my screen is private.
+30. As a user with a failing transfer, I want the reason, destination and a safe restart, so that a partial copy never replaces my work.
+31. As a keyboard or high-DPI user, I want visible focus and readable localized actions, so that I can finish tasks on a small screen.
+32. As a Mac owner, I want sharing changes to take effect during transfers, so that stale views cannot continue to access revoked files.
+33. As a disconnected controller user, I want unknown entitlement distinguished from expiry, so that I am never asked to buy again because of a timeout.
+34. As a support customer, I want reversible configuration changes and redacted diagnostics, so that I can get help without sharing private content.
+
+## Implementation Decisions
+
+### A · 交互与视觉基线
+
+**唯一原型来源为 SunDeck V2**，本地独立分支 `codex/prototype-sundeck-v2`，提交 `657d87b047101cbe6a6082adc1d9c98b26592ceb`。**产品负责人已确认唯一组合，只有 Windows 主控台使用 B（任务优先），首次连接、Mac 引擎中枢、串流与悬浮控制坞、双栏文件传输器以及其余界面均使用 A（原生分栏）。** 从主控台进入画面或文件窗口时切换到 A，返回主控台时恢复 B。跨页面保留目标 Mac、会话和队列状态。此选择用于开发与验收，产品不提供布局切换。 原型使用演示数据，场景选择器与模拟操作仅用于评审。旧原型和旧截图失效，禁止据此实现、拼接或验收。开发前由 T01 核对该版本的可访问性，T03 将定版界面和本文行为一同写入设计规范。未覆盖的异常分支以本文为准。
+
+| 界面 | 信息与动作 | 状态约束 |
+|---|---|---|
+| 双端首次连接 · A | 保留线性向导，Mac 第四步先选设备。Windows 默认给六位倒计时码和复制配对链接，iPad / Mac 直接展开 Moonlight 四位审批并标明请求设备。已有配对直接测试画面 | 分记本机准备、伴侣配对、画面配对、首次画面和跨网验证。单步重试、可稍后完成，已完成不重跑。Windows 先装能重扫、粘贴链接、稍后配对。仅 LAN 成功时建议出门前用热点实测 |
+| Mac 菜单 | 静默菜单栏应用。两行身份与活动摘要、按需一条提醒。固定打开引擎中枢、收回本机、帮助与反馈、退出四项。帮助含直连指南、脱敏日志和反馈 | 保活只显示待命。视频、文件访问和剪贴板分别显示对象与状态。有活动才允许收回，仅数据时明确影响。视频未知时提供核对入口 |
+| 引擎中枢 · A | 680×500 pt 起，左侧常驻身份、权益、四页导航、活动与收回，右侧详情独立滚动。引擎概览按远程显示、键盘与指针、文件与剪贴板、防止休眠显示结果与修复。设备与安全管理授权关系、添加设备、审批、共享目录和锁屏。唯一共享设置在此，概览跳转 | 待命、运行中、需权限、暂停、异常分开。无须购买的情况不提示激活。待审批自动聚焦，平时先列已授权设备。伴侣身份与画面配对分别展示、分别操作 |
+| 本机偏好及授权与诊断 | 本机偏好只管语言、外观、登录启动、空闲保活、终端 Ctrl、指针守护。授权页显示截止日或永久铭牌、购买和已有激活码，诊断默认折叠 | 到期仍可见恢复入口。可重开向导、检查端口和指纹、恢复配置、重置显示、预览脱敏日志。恢复前提示后续用户修改。无分辨率、键位下拉或快捷发送 |
+| 直连与反馈 | 向导直连分支、引擎概览、本机偏好和帮助标明 Ctrl+Alt+K 切模式、Ctrl+Alt+P 暂停或恢复。远程触发后在被串流屏显示 1.5 秒穿透且不抢焦点的 HUD | iPad 帮助含触控模式、软键盘、退出、外接键盘四条实测提示。MacBook 分局域网系统屏幕共享与跨网 Moonlight 路径，写明配对、适配及原样输入。仅承诺验证过的组合 |
+| Windows 主控台 · B | 540×580 起。顶部「我的设备」与可切换的目标 Mac。左对齐任务卡展示当前任务、连接路径及目标刷新率，卡内按状态提供配对、连接、返回、修复或激活主动作。下方单列「共享文件」，左侧显示共享目录或未设置，右侧「文件传输」直开双栏并带任务数。行下显示远端 Host Pro、试用或未知状态 | 伴侣在线不等于画面已连接。仅画面仍可返回，仅数据可传文件。重连不遮画面，未知不催购。详情标明伴侣往返延迟。无拖放区、旧收件箱、孤立底栏和独立授权槽 |
+| 悬浮控制坞 · A | 右侧纵向图标加文字菜单，子面板向左展开。显示缩放、画质、键位、文件传输、会话、切回 Windows、结束串流，依序七项。文件直开并显示活跃数或待处理。会话只显示目标与权益、本机双向剪贴板、打开主控台 | 缩放即时生效，画质明确重连生效。键位只含三模式和暂停。切回保留会话，结束只结束匹配的串流。无基座守护开关 |
+
+**双栏文件传输器 · A**。主控台、控制坞、托盘和通知复用同一可调整大小的原生窗口。左侧本机 Windows，右侧所选 Mac，两栏标题区各自显示「发到 Mac →」和「← 存到本机」，双向队列常驻底部。默认 920×620，常规最小 760×500，队列目标高 168，受屏幕工作区约束。支持本机常用位置和盘符、Mac 授权根、返回上级、刷新、排序、进入与新建目录、隐藏项切换和勾选普通文件。路径按设备及授权根隔离。每次发送显示方向、目标目录和数量，任务固定目标。活动任务切机前先处理，禁止改投。
+
+- 冲突行展示来源与目标名称、大小、时间及路径。默认保留两者并预览自动编号，可跳过或明确覆盖，覆盖须确认。批量默认关，仅限本批同类冲突，目录异型冲突禁止覆盖。目标变化重问。
+- 队列区分准备、排队、传输、待确认、成功、跳过、失败和取消，提供取消、全部取消、从头重试、定位、清理已结束。隐藏后用角标及轻通知提示完成、失败或待处理，点回原任务，不抢焦点。
+- 仅从当前有效串流打开时，在对应显示器的画面上方稳定呈现，控制坞退让。点外不消失。Esc 先关编辑或弹层，再与收起、关闭一样隐藏续传。仅当来源串流仍匹配且用户未切走才还焦点。桌面来源返回原应用，Alt+Tab、屏幕变化和旧通知不得拉错窗口。
+- 中英长文案、深浅色、键盘遍历、焦点可见、屏幕阅读名称、非纯色状态和普通文本对比度至少 4.5∶1。详情可滚动，状态与关键按钮不裁切。小工作区可收缩，混合 DPI 下仍可完成操作。
+
+### B · 已定稿的五项工程决策
+
+**B1 · 到期管理和远程激活。** 受控基座首次启动起完整试用 7 天，首屏说明截止日期。Mac 是唯一 Ed25519 验签、持久化及权益判定方。所有本地与远程入口执行相同能力检查。将管理通道生命周期与商业引擎分开。
+
+| 状态 | 管理、视频与文件行为 |
+|---|---|
+| 试用有效或 Host Pro | 展示剩余天数或永久状态，按授权开放动态 HiDPI、办公键位、指针与电源增强、剪贴板和文件。配对不隐含文件或当前会话权限 |
+| 跨过到期时刻 | 保护已有工作画面及必要支撑，不强拆显示。已接纳且开始的单文件可完成。准备、排队、待确认任务停止，拒绝新文件操作、增强设置和剪贴板收发。主动收回、撤权、目录收窄优先 |
+| 到期冷启动 | 受控基座可达时保留认证、状态、远程激活、撤销、诊断、配置及显示恢复。新会话不提供付费增强，保留官方原有连接途径，明确无头环境可能没有画面 |
+| 远端状态未知 | 提供检查连接和重查，不能推断已到期或解锁。禁止以缓存绕过基座判定 |
+
+- 配对、查询、WSS 初始及变更快照统一使用 license_tier、trial_days_remaining、capabilities 与试用期限，绝不向外下发原始码。已认证的配对控制伴侣通过 POST /api/v1/license/activate 透传，显示并锁定目标 Mac。验签、有效期与等级检查、原子落盘完成后才广播 remote_state_sync 的 license_changed 并重查。重复请求幂等，失联先重查；无效码返回 422 LICENSE_KEY_INVALID，拒绝降级，存储失败单独提示，保留既有授权。
+- Windows 新装无本地验签、存码与移除槽位。旧下发缓存确认新快照后清理，唯一手工码或来源不明时由用户指定目标，成功回读前保留可恢复副本。升级失败、切机或回退均不得丢码。同步调整构建公钥检查。
+
+**B2 · 会话归属与隐私。** Mac 维护画面、数据连接、正在访问文件、剪贴板、权益和结束原因，区分 server_id、client_id、Sunshine UUID 与单次会话身份。设备名只用于展示。启动意图、真实串流和已配对连接可可靠关联后，至多一个控制伴侣能写入当前会话或双向收发文本、图片。未知、待命、仅文件、直连及重连未确认时均不接管。不可凭最近上线或同名推断。
+
+- 写入白名单仅 keymap_mode、keymap_paused、display_scale_mode。缩放与模式按 server_id 记忆，暂停不跨会话，切换设备不串用。结束后清理会话偏好，下一次直连按权益恢复默认会话基线，可用时为 auto 与 uu_office。Mac 只响应远程来源热键。
+- 托盘与会话页共用本机剪贴板开关。切回 Windows 可保持同步，暂停、断流、撤权立即停发停收，恢复不补发。保留三层防循环，排除配对链接及激活码，不广播给其它设备。单独结束视频可保留仍获准的文件任务。撤销特定身份不波及同名设备。
+
+**B3 · 指定目录与 4 GiB。** 默认 custom_folder，未选择前没有远端文件访问，旧配对不得自动扩权。每次浏览、预检、读写及提交均校验身份、权益或在传许可、授权根及系统权限。拒绝路径逃逸、逐级符号链接和敏感目录，包括 SunDeck 数据、钥匙串、SSH、GnuPG、AWS。收窄、撤销或本机收回即时取消受影响的流，清理临时文件与过期视图。路径拒绝、系统权限和权益不足分别返回 403 FS_PATH_FORBIDDEN、FS_TCC_PERMISSION_REQUIRED、LICENSE_PRO_REQUIRED，界面提供返回共享根、在 Mac 修复或激活。
+
+- 新版 /api/v1/fs 接口使用 roots、list、mkdir、stat-batch、upload、download。双向上限取双方协商较小值，最高含 4,294,967,296 字节。超限项可列出并解释禁传。首发采用简单串行文件队列，浏览请求独立。无递归 tree 依赖。
+- 二进制有界流式读写。上传允许准备阶段，边写边校验 SHA-256。下载不预扫整文件，校验长度与源身份、大小和修改时间，处理 Windows 非法与保留名。预检空间及冲突，目标同目录临时写入，提交前复核并原子提交，保留两者不得覆盖并发创建的文件。跳过有独立回执。异常、取消、源变化、断网和磁盘满不提交半文件，重试从头开始。
+- T14 一次切换四入口，移除 Mac 边条及快捷发送、Windows 盲发热键与拖放监听、旧抽屉、收件箱界面和旧文件消息及接口。保留用户已有文件与剪贴板 Blob，不同时公开两套读写路径。
+
+**B4 · 混版升级。** 在严格解析前探测协议代际和能力，覆盖旧端不认识探测、首次配对、已配对重连和任一端先升级或回退。必要时由新版一端提示应更新的设备，保留凭据、旧码及文件，不强制重配、不恢复原始码下发。T03 固化探测方式、正反样例、错误与兼容矩阵，T04 双端验证。
+
+**B5 · 可靠收回与显示恢复。** T02 只使用允许的官方管理接口、Prep Commands 和系统只读观察，按版本验证关联、结束和保留配对。关闭应用、数据掉线、虚拟屏消失均不能单独证明视频已结束。只在确认结束后报告成功。
+
+- 本机主动收回先停止相关文件与剪贴板，明确保留长期配对，不锁屏。确认后通知 session_terminated_by_host，控制伴侣抑制自动重连，仅收起关联控制坞及可安全关闭的对应画面，回主控台中性提示。结果未知时明确“数据已停止，画面待确认”，给出复核和手动结束入口。无实证时缩减动作与承诺。通知丢失可重查，旧会话迟到事件无效。
+- 只有开启自动锁屏且最后一路视频确认正常结束才锁一次。重连、重复 Undo、不明结束、本机收回均不锁。幂等释放合成按键和会话电源断言，按有屏、无头和待机策略恢复显示。丢失 Undo、进程异常及看门狗恢复均有验证。不得影响本机物理键盘或无关窗口。
+
+### 工程边界
+
+遵循 ADR-0001、术语表和项目平台约束。官方 Sunshine / Moonlight 独立安装，严格进程隔离。Mac 守护进程持有虚拟屏，CLI 只发 IPC。B2 独立线程仅处理 Sunshine 事件，标记与绕过合成事件，切换、暂停、超时及停止释放合成键。配置先备份再同目录原子替换。Windows 用原生 Win32、WebView2 与现有前端栈，只读观察，不挂钩、不注入。保留 TLS 指纹验证、DPAPI、结构化脱敏日志及 Windows 异步写入。新增依赖先核准许可。
+
+## Testing Decisions
+
+只测用户可观察的行为、线上的消息、文件结果和系统副作用，不绑定私有实现或视图结构。采用两处自动化边界和独立真机验收。协议样例是这两端共享的输入。
+
+1. **Mac CLI 与真实 TLS/WSS SyncServer**。沿用 Swift 的 SyncServerIntegrationTests、RemoteControlAndScaleTests，在隔离目录以实际监听器、受控时间、显示驱动替身和 CLI 客户端参数验证。覆盖横竖屏、B2、首次配对与重连、两个控制伴侣、直连、跨日和第八天冷启动、验签与落盘失败、混版、撤权、路径与所有文件响应、断流乱序及锁屏次数。验证合法与非法消息及授权载荷符合相应代际 Draft 2020-12 Schema。
+2. **Windows 控制伴侣与原生窗口桥接**。沿用 Catch2 v3 的 SyncClientServiceTests、SyncHttpClientTests、FloatingDockLayoutTests 及前端 Node 状态测试。使用回环 TLS 对端验证指纹、协议、迁移、多 Mac、剪贴板防循环和防泄露、队列、隐藏与焦点请求、日志脱敏。双向验证零字节、4 GiB、上限加一、长中文名、重名并发、异型冲突、源目标变化、空间不足、撤权与中断清理。大文件实际字节另用真机验证。
+3. **同一对候选包真机验收**。Mac 有屏与无头、Windows A/B 与真实 WebView2、iPad 和宣称支持的直连组合。覆盖首次工作、次日回连、同名撤权、LAN → 热点实测中继 → LAN、路由与 packetsize 恢复、双屏 125% / 150% / 200% DPI、Alt+Tab 和输入焦点、HUD、图片与文件实传、混版升级与回退、远程激活、断流与物理显示恢复。记录系统、上游版本、构建、预期、实际、脱敏证据及恢复结果。原型、模拟或历史通过记录不能代替真机证据。
+
+## Out of Scope
+
+- C 类独立发售关卡为签名分发、支付发码与售后、最终候选放行。#11 产品验收完成后仍须独立放行。
+- D 类后续评估递归目录、拖放、主目录与外接卷扩权、64 GiB、并发优化、弱网与断点续传、试用起算和价格实验、移动端、独立 Mac 控制伴侣及网络服务。V1 无删除、重命名、嵌入式 PWA 或上游源码、二进制集成。
+- 不承诺所有版本都能单击断流，不保证未验证组合的刷新率、键盘映射或无头到期画面。
+
+## Further Notes
+
+- 保留 [寻路地图 #1](https://github.com/Qudaxu/sundesk/issues/1) 和 #2–#10 的决策历史。本版覆盖 #5 的默认范围及旧版 #11 的文件上限、递归、拖放、无条件断流与固定焦点返回要求。旧文档及未提交草稿不能直接视为生效协议。
+- 顺序推进基线与能力验证 T01–03、授权升级 T04–06、会话隐私 T07–08、双端体验 T09–10、文件闭环与切换 T11–14、产品验收 T15。按原生依赖选择可开始的子票，一次交付一个里程碑。T03 同步 PRD、UX、协议、Schema、样例与发版说明，不重复表决五项决策。
+- 每票提供可重复验证和可逆路径。T15 将故事 1–34 对应到同版证据，未验证承诺必须移除或阻断放行。错机激活、误撤权、误锁、误关窗口、隐私泄漏及静默覆盖均阻断验收。
