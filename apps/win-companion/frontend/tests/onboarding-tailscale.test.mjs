@@ -188,3 +188,48 @@ test('LAN-return banner and dock SessionPanel render bilingual Direct HD switch 
   assert.match(zhBannerHtml, /已回到局域网 · 切换局域网直连高清/);
   assert.match(zhSessionHtml, /已回到局域网 · 切换局域网直连高清/);
 });
+
+test('activation review is specific to the connection, target Mac and encrypted copy', async () => {
+  const { activationReviewId } = await vite.ssrLoadModule('/src/hostLicense.ts');
+  const state = {
+    ...browserPreviewState,
+    paired: true,
+    active_device_id: 'mac-a',
+    device_generation: 4,
+    sync_state: 'connected',
+    license: { ...browserPreviewState.license, connection_generation: 2 },
+  };
+  const record = { slot: 'global', revision: 'first-encrypted-revision' };
+  const reviewed = activationReviewId(state, record);
+  assert.ok(reviewed);
+  assert.notEqual(reviewed, activationReviewId(state));
+  assert.equal(activationReviewId({ ...state, sync_state: 'reconnecting' }, record), null);
+  assert.notEqual(reviewed, activationReviewId({ ...state, active_device_id: 'mac-b' }, record));
+  assert.notEqual(reviewed, activationReviewId({
+    ...state, license: { ...state.license, connection_generation: 4 },
+  }, record));
+  assert.notEqual(reviewed, activationReviewId(state, { ...record, revision: 'replacement' }));
+});
+
+test('dock distinguishes unknown file entitlement from expired trial', async () => {
+  const { FilesPanel } = await vite.ssrLoadModule('/src/dock/FilesPanel.tsx');
+  const state = {
+    ...browserPreviewState,
+    paired: true,
+    sync_state: 'connected',
+    license: { ...browserPreviewState.license, tier: 'unknown' },
+  };
+  setLanguageOverrideForTests('en');
+  try {
+    const unknown = renderToStaticMarkup(createElement(FilesPanel, { state }));
+    assert.match(unknown, /Check Mac status/);
+    assert.doesNotMatch(unknown, /Trial ended|Activate|>Browse</);
+    const expired = renderToStaticMarkup(createElement(FilesPanel, {
+      state: { ...state, license: { ...state.license, tier: 'expired' } },
+    }));
+    assert.match(expired, /Trial ended/);
+    assert.match(expired, />Activate</);
+  } finally {
+    setLanguageOverrideForTests(null);
+  }
+});

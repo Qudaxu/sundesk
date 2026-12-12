@@ -20,7 +20,6 @@
 #include <nlohmann/json.hpp>
 
 #include "license/LicenseStore.hpp"
-#include "license/LicenseVerifier.hpp"
 #include "sync/CredentialStore.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
@@ -55,10 +54,11 @@ public:
     void PairManual(std::string host, std::uint16_t port, std::string pin);
     void SelectDevice(std::string serverId);
     void RemoveDevice(std::string serverId);
-    void BindLegacyLicense();
     void SetClipboardPaused(bool paused) noexcept;
-    void SetStrictLicenseEnforcement(bool enabled);
-    void ActivateHost(std::string serverId, std::uint64_t generation, std::string rawKey);
+    void MigrateLegacyLicense(std::string serverId, std::uint64_t generation,
+                              std::uint64_t connection, std::string slot, std::string revision);
+    void ActivateHost(std::string serverId, std::uint64_t generation,
+                      std::uint64_t connection, std::string rawKey);
     void RefreshServerStatus();
 
     void SendLocalText(std::string text, std::string sha256);
@@ -87,8 +87,9 @@ private:
     [[nodiscard]] std::optional<SyncCredentials> Credentials();
     void LoadActiveDevice();
     void EmitDeviceList();
-    void LoadActiveLicense();
-    [[nodiscard]] license::LicenseStore ActiveLicenseStore() const;
+    void EmitLegacyLicenses();
+    void SubmitActivation(std::string serverId, std::uint64_t generation,
+                          std::uint64_t connection, std::string key, std::string slot, std::string revision);
     [[nodiscard]] bool CanChangeDevice();
     void CommitDevices(SavedDevices devices);
     [[nodiscard]] std::uint64_t EventGeneration() const noexcept;
@@ -129,7 +130,6 @@ private:
     SavedDevices savedDevices_;
     std::atomic<std::uint64_t> deviceGeneration_ = 0;
     std::atomic<unsigned> activeWork_ = 0;
-    bool legacyLicenseAvailable_ = false;
     bool storeReadable_ = true;
     std::mutex credentialsMutex_;
     std::optional<SyncCredentials> credentials_;
@@ -139,7 +139,8 @@ private:
     bool activating_ = false;
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;
-    std::atomic<bool> strictLicenseEnforced_ = license::IsStrictLicenseEnforcementEnabled();
+    bool licenseConnected_ = false;
+    std::atomic<std::uint64_t> licenseConnectionGeneration_ = 0;
 
     std::mutex jobsMutex_;
     std::condition_variable jobsReady_;

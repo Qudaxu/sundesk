@@ -1,3 +1,4 @@
+import { fileSendAvailability } from '../hostLicense';
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react';
 import { AppWindow, ChevronLeft, Clipboard, Keyboard, Monitor, Power, Settings, SlidersHorizontal } from 'lucide-react';
 import {
@@ -159,7 +160,7 @@ export default function FloatingDockApp() {
     setOpen(true);
     openPanel('files');
     if (!dropped) return;
-    const blocked = state.license.strict_gate_enforced && !state.license.capabilities.file_upload;
+    const blocked = fileSendAvailability(state) !== 'available';
     setProDropNotice(blocked);
     if (blocked) {
       setFolderNotice(false);

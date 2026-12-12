@@ -108,3 +108,28 @@ TEST_CASE("Device license caches are isolated from other Macs and the legacy cac
     REQUIRE(second.Load().has_value());
     CHECK(second.Load()->license_key == "fixture-b");
 }
+
+TEST_CASE("Cleaning up a legacy DPAPI copy requires its exact encrypted revision", "[license][dpapi]") {
+    const TempStore temp;
+    const auto path = temp.directory / "license.dat";
+    const sundeck::license::LicenseStore store(path);
+    REQUIRE_FALSE(store.Revision());
+    store.Save({"synthetic-old-key", "manual"});
+    const auto reviewed = store.Revision();
+    REQUIRE(reviewed);
+    {
+        std::ifstream file(path, std::ios::binary);
+        const std::string encrypted{std::istreambuf_iterator<char>(file), {}};
+        CHECK(encrypted.find("synthetic-old-key") == std::string::npos);
+    }
+    REQUIRE(store.Load(*reviewed));
+    store.Save({"synthetic-replacement", "manual"});
+    CHECK_FALSE(store.Load(*reviewed));
+    CHECK_FALSE(store.ClearIfRevision(*reviewed));
+    REQUIRE(store.Load());
+    CHECK(store.Load()->license_key == "synthetic-replacement");
+    const auto replacement = store.Revision();
+    REQUIRE(replacement);
+    CHECK(store.ClearIfRevision(*replacement));
+    CHECK_FALSE(std::filesystem::exists(path));
+}

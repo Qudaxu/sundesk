@@ -164,8 +164,10 @@ TEST_CASE("RemoveDevice succeeds cleanly when Mac is offline without crashing or
     const auto persisted = credStore.Load();
     CHECK(persisted.devices.empty());
     CHECK(persisted.activeId.empty());
-    CHECK_FALSE(licenseStore.ForDevice("mac-offline-1").Load().has_value());
-    CHECK_FALSE(licenseStore.ForDevice("mac-offline-2").Load().has_value());
+    REQUIRE(licenseStore.ForDevice("mac-offline-1").Load());
+    CHECK(licenseStore.ForDevice("mac-offline-1").Load()->license_key == "fixture-key-1");
+    REQUIRE(licenseStore.ForDevice("mac-offline-2").Load());
+    CHECK(licenseStore.ForDevice("mac-offline-2").Load()->license_key == "fixture-key-2");
 
     bool sawDeviceBusy = false;
     for (const auto& ev : waiter.Snapshot()) {

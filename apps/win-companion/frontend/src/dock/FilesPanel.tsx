@@ -1,3 +1,4 @@
+import { fileSendAvailability } from '../hostLicense';
 import { useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, FolderOpen, Lock, UploadCloud, X } from 'lucide-react';
 import type { DownloadItem, SundeckState, UploadItem } from '../bridge';
@@ -30,7 +31,9 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
   useEffect(() => {
     if (externalFolderNotice) setFolderWarning(true);
   }, [externalFolderNotice]);
-  const uploadBlocked = state.license.strict_gate_enforced && !state.license.capabilities.file_upload;
+  const fileSend = fileSendAvailability(state);
+  const uploadBlocked = fileSend !== 'available';
+  const trialEnded = fileSend === 'expired';
 
   const recentTransfers: MergedTransfer[] = [
     ...state.downloads.map((item, idx) => ({
@@ -85,7 +88,9 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
       >
         <div className="flex items-center gap-1.5 text-[12px]">
           <UploadCloud size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
-          <span>{uploadBlocked ? t('Trial ended — activate license', '试用已到期，请激活 SunDeck 永久授权') : t('Drop files to send to Mac, or', '拖文件到此处发往 Mac，或')}</span>
+          <span>{trialEnded ? t('Trial ended — activate license', '试用已到期，请激活 SunDeck 永久授权')
+            : uploadBlocked ? t('File sending unavailable. Check Mac status.', '暂时无法发送文件，请检查 Mac 状态。')
+              : t('Drop files to send to Mac, or', '拖文件到此处发往 Mac，或')}</span>
           {!uploadBlocked && (
           <button
             type="button"
@@ -102,7 +107,7 @@ export function FilesPanel({ state, externalFolderNotice = false, externalProNot
             <Lock size={11} strokeWidth={1.75} />
             {(externalProNotice || proDropBlocked) && <span role="status">{t('File not sent', '文件未发送')}</span>}
             <button type="button" onClick={openSettingsWindow} className="underline">
-              {t('Activate', '去激活')}
+              {trialEnded ? t('Activate', '去激活') : t('Check status', '检查状态')}
             </button>
           </div>
         ) : (
