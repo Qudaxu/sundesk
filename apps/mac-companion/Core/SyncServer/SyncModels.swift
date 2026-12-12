@@ -1609,13 +1609,13 @@ public extension IPCErrorCode {
             return 507
         case .fileInvalidFilename, .fileMissingHeader, .controlUnsupportedField, .protoBadRequest, .protoUnsupportedVersion:
             return 400
-        case .licenseTargetMismatch, .controlDisplayNotActive:
+        case .licenseTargetMismatch, .controlDisplayNotActive, .fsSourceChanged, .fsConflict:
             return 409
         case .licenseStorageFailed, .fileIOError, .fileSourceUnreadable, .controlApplyFailed, .protoInternalError, .ipcInvalidRequest, .ipcMissingEnv,
              .ipcDisplayCreateFailed, .ipcDisplayNotActive,
              .ipcTimeout, .authTLSFingerprintMismatch, .clipboardWriteFailed:
             return 500
-        case .ipcPermissionDenied, .licenseProRequired, .sessionNotOwner:
+        case .ipcPermissionDenied, .licenseProRequired, .sessionNotOwner, .fsPathForbidden, .fsTCCPermissionRequired:
             return 403
         }
     }

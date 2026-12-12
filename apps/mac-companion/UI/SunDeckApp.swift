@@ -440,6 +440,20 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func sharedFolderStatus() -> SharedFolderStatus? {
+        syncServer?.sharedFolderStatus()
+    }
+
+    func selectSharedFolder(_ folder: URL?) throws {
+        guard let syncServer else { throw CocoaError(.fileWriteUnknown) }
+        try syncServer.setSharedFolder(folder, allowedClientIds: [])
+    }
+
+    func setSharedFolderGrants(_ ids: Set<String>) throws {
+        guard let syncServer else { throw CocoaError(.fileWriteUnknown) }
+        try syncServer.setSharedFolderGrants(ids)
+    }
+
     func revokePairedClient(clientId: String) {
         syncServer?.revokePairedClient(clientId: clientId)
     }

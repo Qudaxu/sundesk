@@ -28,6 +28,78 @@ private final class TestPasteboard: PasteboardAccessing {
 }
 
 final class SyncServerIntegrationTests: XCTestCase {
+    func testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks() throws {
+        let tempPath = FileManager.default.temporaryDirectory.path
+        let physicalTemp = tempPath.hasPrefix("/var/") ? "/private" + tempPath : tempPath
+        let base = URL(fileURLWithPath: physicalTemp).appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let shared = base.appendingPathComponent("Projects")
+        let nested = shared.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("private".utf8).write(to: nested.appendingPathComponent("key"))
+        try Data("regular".utf8).write(to: shared.appendingPathComponent("notes.txt"))
+        let big = shared.appendingPathComponent("over-limit")
+        XCTAssertTrue(FileManager.default.createFile(atPath: big.path, contents: nil))
+        let sparse = try FileHandle(forWritingTo: big)
+        try sparse.truncate(atOffset: 4_294_967_297)
+        try sparse.close()
+        try FileManager.default.createSymbolicLink(at: shared.appendingPathComponent("alias"),
+            withDestinationURL: nested)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let a = UUID().uuidString, b = UUID().uuidString
+        let first = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: a, name: "Same")
+        let second = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: b, name: "Same")
+        func request(_ endpoint: String, _ token: String, _ fields: [String: Any]? = nil) throws -> (Int, Data) {
+            let body = try fields.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data()
+            return try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+                method: fields == nil ? "GET" : "POST", path: "/api/v1/fs/" + endpoint,
+                headers: ["Authorization": "Bearer " + token], body: body))
+        }
+        func roots(_ token: String) throws -> [[String: String]] {
+            let (status, data) = try request("roots", token)
+            XCTAssertEqual(status, 200)
+            return try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["roots"] as? [[String: String]])
+        }
+        XCTAssertTrue(try roots(first.token).isEmpty)
+        try server.setSharedFolder(shared, allowedClientIds: [a])
+        XCTAssertTrue(try roots(second.token).isEmpty)
+        let id = try XCTUnwrap(roots(first.token).first?["root_id"])
+        let requestFields: [String: Any] = ["root_id": id, "path": "", "show_hidden": true]
+        let result = try request("list", first.token, requestFields)
+        XCTAssertEqual(result.0, 200)
+        let text = String(decoding: result.1, as: UTF8.self)
+        XCTAssertTrue(text.contains("notes.txt"))
+        XCTAssertTrue(text.contains("4294967297"))
+        XCTAssertFalse(text.contains("alias"))
+        XCTAssertFalse(text.contains(".ssh"))
+        XCTAssertFalse(text.contains(base.path))
+        XCTAssertEqual(try request("list", second.token, requestFields).0, 403)
+        for path in ["../escape", ".ssh/key", "alias/key"] {
+            XCTAssertEqual(try request("stat-batch", first.token, ["root_id": id, "paths": [path]]).0, 403)
+        }
+        XCTAssertEqual(try request("mkdir", first.token, ["root_id": id, "path": "New"]).0, 201)
+        XCTAssertEqual(try request("mkdir", first.token, ["root_id": id, "path": ""]).0, 403)
+        XCTAssertEqual(try request("mkdir", first.token, ["root_id": id, "path": "New"]).0, 409)
+        let renewed = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: a, name: "Same")
+        XCTAssertTrue(try roots(renewed.token).isEmpty)
+        XCTAssertEqual(try request("list", first.token, requestFields).0, 401)
+        try server.setSharedFolder(shared, allowedClientIds: [a, b])
+        let smaller = shared.appendingPathComponent("New")
+        try server.setSharedFolder(smaller, allowedClientIds: [b])
+        XCTAssertTrue(try roots(renewed.token).isEmpty)
+        XCTAssertNotEqual(try roots(second.token).first?["root_id"], id)
+        XCTAssertEqual(try request("list", second.token, requestFields).0, 403)
+        try server.setSharedFolder(shared, allowedClientIds: [])
+        XCTAssertTrue(try roots(renewed.token).isEmpty)
+        XCTAssertEqual(try request("list", renewed.token, requestFields).0, 403)
+    }
+
     func testWebSocketRejectsAnIdentityDifferentFromTheBearer() throws {
         let (server, root) = try makeSessionServer()
         defer {
