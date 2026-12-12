@@ -249,7 +249,7 @@ final class SharedFolderAccess: @unchecked Sendable {
         return descriptor
     }
 
-    private static func identity(_ descriptor: Int32) throws -> Darwin.stat {
+    static func identity(_ descriptor: Int32) throws -> Darwin.stat {
         var information = Darwin.stat()
         guard fstat(descriptor, &information) == 0 else { throw SharedFolderAccessError.operationFailed(errno) }
         return information
@@ -260,6 +260,10 @@ final class SharedFolderAccess: @unchecked Sendable {
         guard fstatat(parent, name, &information, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw SharedFolderAccessError.operationFailed(errno)
         }
+        return try entry(information: information, path: path)
+    }
+
+    static func entry(information: Darwin.stat, path: String) throws -> SharedFileEntry {
         let kind = information.st_mode & S_IFMT
         guard kind == S_IFDIR || (kind == S_IFREG && information.st_nlink == 1) else {
             throw SharedFolderAccessError.forbidden
