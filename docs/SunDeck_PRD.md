@@ -8,7 +8,7 @@
 
 [故事 1–34 与验收条件](baseline/archive/issue-11-r3.txt)涵盖首次使用、回连、隐私、升级和恢复。V1 仅支持指定目录内普通文件。目录递归、拖放、外接卷、断点续传、并发、多端新客户端均留待后续。发售签名、支付和最终放行另行验收。
 
-## 2. 开源合规边界与法律红线（Code Agent 强制约束）
+## 开源合规边界与法律红线（Code Agent 强制约束）
 
 Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保本产品未来可 100% 闭源商业化，开发过程中必须严格遵守以下架构红线：
 
@@ -57,7 +57,12 @@ Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保�
 
 ## 平台实现
 
-### 6.1 模块 A：Mac 端动态虚拟屏引擎与 Sunshine 联动（核心难点）
+- 受控基座使用 Swift、SwiftUI、AppKit 与 Objective-C 桥接。虚拟显示的所有者是常驻进程。配置写入前先原子备份 sunshine.conf.bak，再同目录临时写入及 rename。复原前向用户展示后续修改。引擎使用会话电源断言，空闲保活单独管理。
+- 控制伴侣使用 C++20、CMake、vcpkg、MSVC、Win32、Edge WebView2、React、TypeScript 和 Tailwind CSS v4。焦点只读，禁止注入、子类化 Moonlight 窗口或安装键盘钩子。使用 DPAPI 保护配对凭据。
+- 双端强制 TLS 指纹校验，协议见 [PROTOCOL.md](PROTOCOL.md)。文字与图片的防循环使用规范化哈希、系统写入序列和来源身份三层过滤。Windows 使用 AddClipboardFormatListener。配对链接和激活码不得同步。
+- 结构化日志写入 Mac 的 `~/Library/Logs/SunDeck/` 和 Windows 的 `%LOCALAPPDATA%\SunDeck\logs\`。Windows 异步写盘。凭据、配对 PIN、激活码及剪贴板内容均需脱敏。
+
+### Mac 端动态虚拟屏引擎与 Sunshine 联动（核心难点）
 
 > **关键架构约束（防踩坑）**：macOS 的 `CGVirtualDisplay` 实例生命周期与创建它的进程强绑定——进程退出，虚拟屏立刻销毁。因此 **绝不能** 在 `sundeck-cli` 里直接创建虚拟屏，必须由常驻的 `SunDeck Mac App` 持有 `CGVirtualDisplay` 对象引用，`sundeck-cli` 仅通过本地 Unix Socket 通知主程序执行建屏/毁屏。
 
@@ -117,7 +122,7 @@ SunDeck 一键配置向导自动向 Sunshine 配置写入全局前置/后置命�
 
 ---
 
-### 6.2 模块 B：键位映射与远程光标防消失守护（方案 B2：Mac 端原生 `CGEventTap` 引擎）
+### 键位映射与远程光标防消失守护（方案 B2：Mac 端原生 `CGEventTap` 引擎）
 
 > **架构定型说明**：Windows 端真机实测表明（详见 `docs/MILESTONE_2_PLAN.md` §4.2 及 `docs/MILESTONE_2_INPUT_RESEARCH.md`），Moonlight 开启“捕获系统快捷键”时会在 `WH_KEYBOARD_LL` 链头消费修饰键，关闭捕获时则被本地 Windows Shell 抢占。为保留 Moonlight 原生键盘体验与商业化稳定性，Milestone 2 正式定型为 **方案 B2**：Windows 侧直接开启 Moonlight 原生“捕获系统快捷键”直传原始按键；`SunDeck Mac Companion` 在 macOS 事件层通过 `CGEventTap` 精确识别并重写来自 Sunshine 的输入事件，并同步治理 Sunshine 控 macOS 的原生光标消失痛点。
 
