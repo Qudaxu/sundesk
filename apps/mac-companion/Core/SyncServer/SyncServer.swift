@@ -83,9 +83,7 @@ public struct SyncRemoteControlBridge: Sendable {
                     clipboardSyncEnabled: clipboardSyncEnabled,
                     displayScaleMode: disp.scaleMode,
                     virtualDisplay: displaySummary,
-                    licenseTier: licenseInfo.tier,
-                    strictGateEnforced: licenseInfo.strictGateEnforced,
-                    capabilities: licenseInfo.capabilities
+                    license: licenseInfo
                 )
             },
             applyChanges: { changes, _, licenseInfo, setClipboardSyncEnabled in
@@ -208,7 +206,7 @@ public final class SyncServer: @unchecked Sendable {
     private let configURL: URL
     private let logger: StructuredLogger?
     private let displayStatusProvider: SyncDisplayStatusProvider
-    private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
+    fileprivate let licenseManager: LicenseManager
     private let remoteControlBridge: SyncRemoteControlBridge?
     private let remoteAccessIntentProvider: (@Sendable () -> Bool)?
     fileprivate let sunshinePinSubmitter: SunshinePinSubmitter?
@@ -240,7 +238,7 @@ public final class SyncServer: @unchecked Sendable {
         displayStatusProvider: SyncDisplayStatusProvider = SyncDisplayStatusProvider(),
         remoteControlBridge: SyncRemoteControlBridge? = nil,
         logger: StructuredLogger? = nil,
-        licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil,
+        licenseManager: LicenseManager? = nil,
         remoteAccessIntentProvider: (@Sendable () -> Bool)? = nil,
         sunshinePinSubmitter: SunshinePinSubmitter? = nil,
         advertiseBonjour: Bool = true
@@ -252,7 +250,9 @@ public final class SyncServer: @unchecked Sendable {
         self.logger = logger
         self.displayStatusProvider = displayStatusProvider
         self.remoteControlBridge = remoteControlBridge
-        self.licenseInfoProvider = licenseInfoProvider
+        let authority = licenseManager ?? LicenseManager(
+            storageURL: configURL.deletingLastPathComponent().appendingPathComponent("license.key"), logger: logger)
+        self.licenseManager = authority
         self.remoteAccessIntentProvider = remoteAccessIntentProvider
         self.sunshinePinSubmitter = sunshinePinSubmitter
         self.advertiseBonjour = advertiseBonjour
@@ -267,7 +267,7 @@ public final class SyncServer: @unchecked Sendable {
             serverId: resolvedConfig.serverId,
             certSHA256: identityBundle.certSHA256,
             logger: logger,
-            licenseInfoProvider: licenseInfoProvider,
+            licenseInfoProvider: { authority.syncLicenseInfo() },
             remoteAccessIntentProvider: remoteAccessIntentProvider
         )
         self.fileReceiver = FileUploadReceiver(
@@ -541,11 +541,13 @@ public final class SyncServer: @unchecked Sendable {
         lock.unlock()
         let lic = currentLicenseInfo()
         if let remoteControlBridge {
-            return remoteControlBridge.currentState(clipEnabled, lic)
+            var state = remoteControlBridge.currentState(clipEnabled, lic)
+            state.serverId = config.serverId
+            return state
         }
         let dispActive = displayStatusProvider.virtualDisplayActive()
         let dispId = displayStatusProvider.activeDisplayId()
-        return RemoteHostState(
+        var state = RemoteHostState(
             clipboardSyncEnabled: clipEnabled,
             displayScaleMode: dispActive ? .auto : .native1x,
             virtualDisplay: VirtualDisplaySummary(
@@ -554,10 +556,10 @@ public final class SyncServer: @unchecked Sendable {
                 displayId: dispId,
                 availableScaleModes: dispActive ? (lic.capabilities.dynamicHiDPI ? [.auto, .native1x] : [.native1x]) : []
             ),
-            licenseTier: lic.tier,
-            strictGateEnforced: lic.strictGateEnforced,
-            capabilities: lic.capabilities
+            license: lic
         )
+        state.serverId = config.serverId
+        return state
     }
 
     public func broadcastHostState(reason: RemoteStateSyncReason) {
@@ -568,7 +570,7 @@ public final class SyncServer: @unchecked Sendable {
             lastBroadcastHostState = state
         }
         lock.unlock()
-        if unchanged && reason == .hostChanged {
+        if unchanged && (reason == .hostChanged || reason == .licenseChanged) {
             return
         }
         broadcast(.remoteStateSync(RemoteStateSync(
@@ -663,6 +665,7 @@ public final class SyncServer: @unchecked Sendable {
     // MARK: - Clipboard Broadcast
 
     private func handleLocalClipboardChange(_ payload: ClipboardLocalPayload) {
+        guard currentLicenseInfo().tier != "expired" else { return }
         let timestamp = Int64(Date().timeIntervalSince1970)
         let message: ClipboardWSMessage
 
@@ -705,6 +708,12 @@ public final class SyncServer: @unchecked Sendable {
     ) {
         switch message {
         case .textSync(let textMsg):
+            guard currentLicenseInfo().tier != "expired" else {
+                session.sendWebSocketMessage(.ack(ClipboardAck(id: textMsg.id, status: .rejected,
+                    error: IPCErrorDetail(code: .licenseProRequired,
+                        message: "Clipboard requires an active trial or Host Pro.", retryable: false))))
+                return
+            }
             let status = clipboardMonitor.applyRemoteText(textMsg.payloadUTF8, sha256: textMsg.sha256)
             let ack = ClipboardAck(
                 id: textMsg.id,
@@ -952,14 +961,7 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     fileprivate func currentLicenseInfo() -> SyncLicenseInfo {
-        if let licenseInfoProvider {
-            return licenseInfoProvider()
-        }
-        return SyncLicenseInfo(
-            tier: "free",
-            capabilities: SyncCapabilities(),
-            maxControllers: nil
-        )
+        licenseManager.syncLicenseInfo()
     }
 
     fileprivate func buildStatusResponse() -> ServerStatusResponse {
@@ -967,10 +969,9 @@ public final class SyncServer: @unchecked Sendable {
         return ServerStatusResponse(
             serverId: config.serverId,
             serverName: Host.current().localizedName ?? "SunDeck-Mac",
-            licenseTier: info.tier,
             virtualDisplayActive: displayStatusProvider.virtualDisplayActive(),
             activeDisplayId: displayStatusProvider.activeDisplayId(),
-            capabilities: info.capabilities,
+            license: info,
             networkProfile: NetworkAddressDiscovery.buildNetworkProfile(
                 remoteAccessIntent: remoteAccessIntentProvider?()
             )
@@ -1411,6 +1412,40 @@ private final class SyncConnectionSession: @unchecked Sendable {
             case .authorized:
                 _ = server.pairingManager.revokeByAuthorizationHeader(head.headers["authorization"])
                 sendHTTPAndClose(HTTPResponseBuilder.json(SimpleOKResponse(), statusCode: 200))
+            }
+
+        case ("POST", "/api/v1/license/activate"):
+            if case .error(let error) = server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
+                sendHTTPAndClose(HTTPResponseBuilder.error(error))
+                return
+            }
+            guard let fields = try? JSONSerialization.jsonObject(with: body) as? [String: String],
+                  fields.count == 2, let target = fields["server_id"], SyncValidation.isValidUUID(target),
+                  let key = fields["license_key"] else {
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .protoBadRequest, message: "Invalid activation request.")))
+                return
+            }
+            guard target.caseInsensitiveCompare(server.config.serverId) == .orderedSame else {
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .licenseTargetMismatch, message: "Verify the selected Mac.")))
+                return
+            }
+            guard key.utf8.count <= 8192, Ed25519LicenseVerifier.isValidLicenseKeySyntax(key) else {
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .licenseKeyInvalid, message: "Invalid Host Pro key.")))
+                return
+            }
+            switch server.licenseManager.importKey(key) {
+            case .activated:
+                server.broadcastHostState(reason: .licenseChanged)
+                sendHTTPAndClose(HTTPResponseBuilder.json(server.buildStatusResponse(), statusCode: 200))
+            case .storageFailed:
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .licenseStorageFailed, message: "Check storage on the Mac and retry.", retryable: true)))
+            case .rejected:
+                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
+                    code: .licenseKeyInvalid, message: "Invalid Host Pro key.")))
             }
 
         case ("GET", "/api/v1/status"):

@@ -150,32 +150,15 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 self.inputInterceptor?.setTrialSuspended(!state.entitlements.keymapEnabled)
                 self.fileDropDockController?.update(syncState: self.model.syncState, licenseState: state)
 
-                if !state.entitlements.virtualDisplayEnabled {
-                    let mgr = self.displayManager
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        _ = mgr?.destroyVirtualDisplay(reason: "trial_expired")
-                    }
-                } else if let mgr = self.displayManager,
-                          mgr.persistentStandby,
-                          mgr.currentState().activeDisplayId == nil {
+                // A running stream retains its display and session power assertion at expiry.
+                if state.entitlements.virtualDisplayEnabled,
+                   let mgr = self.displayManager, mgr.persistentStandby,
+                   mgr.currentState().activeDisplayId == nil {
                     DispatchQueue.global(qos: .userInitiated).async {
                         mgr.ensureStandbyDisplay()
                     }
                 }
-
-                if !state.entitlements.syncServiceEnabled {
-                    self.syncServer?.broadcastHostState(reason: .licenseChanged)
-                    self.syncServer?.stop()
-                    if let sync = self.syncServer {
-                        self.model.updateSyncState(sync.currentSnapshot())
-                    }
-                } else if let sync = self.syncServer {
-                    if !sync.currentSnapshot().isListening {
-                        try? sync.start()
-                        self.model.updateSyncState(sync.currentSnapshot())
-                    }
-                    sync.broadcastHostState(reason: .licenseChanged)
-                }
+                self.syncServer?.broadcastHostState(reason: .licenseChanged)
 
                 if !wasExpired && state.trialState.isExpired,
                    ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
@@ -257,8 +240,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             interceptor: interceptor,
             powerManager: powerMgr,
             licenseManager: licenseMgr,
-            logger: logger,
-            startImmediately: initialLicense.entitlements.syncServiceEnabled
+            logger: logger
         )
 
         if manager.persistentStandby && initialLicense.entitlements.virtualDisplayEnabled {
@@ -305,8 +287,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         interceptor: MacInputInterceptor,
         powerManager: PowerAssertionManager,
         licenseManager: LicenseManager,
-        logger: StructuredLogger,
-        startImmediately: Bool
+        logger: StructuredLogger
     ) {
         let statusProvider = SyncDisplayStatusProvider(
             virtualDisplayActive: { [weak manager] in
@@ -328,9 +309,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 displayStatusProvider: statusProvider,
                 remoteControlBridge: remoteBridge,
                 logger: logger,
-                licenseInfoProvider: { [weak licenseManager] in
-                    licenseManager?.syncLicenseInfo() ?? SyncLicenseInfo()
-                },
+                licenseManager: licenseManager,
                 remoteAccessIntentProvider: {
                     SunDeckMacPreferences.remoteAccessIntent()
                 },
@@ -355,9 +334,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             self.syncServer = sync
-            if startImmediately {
-                try sync.start()
-            }
+            try sync.start()
             let initialSnap = sync.currentSnapshot()
             model.updateSyncState(initialSnap)
             fileDropDockController?.update(syncState: initialSnap, licenseState: model.licenseState)

@@ -243,6 +243,9 @@ public struct PairResponse: Codable, Equatable, Sendable {
     public let serverName: String
     public let certSHA256: String
     public let protocolVersion: String
+    public let trialDaysRemaining: Int
+    public let trialExpiresAt: Int64?
+    public let licenseTier: String
     public let capabilities: SyncCapabilities
     public let networkProfile: NetworkProfile?
 
@@ -253,6 +256,9 @@ public struct PairResponse: Codable, Equatable, Sendable {
         case serverName = "server_name"
         case certSHA256 = "cert_sha256"
         case protocolVersion = "protocol_version"
+        case trialDaysRemaining = "trial_days_remaining"
+        case trialExpiresAt = "trial_expires_at"
+        case licenseTier = "license_tier"
         case capabilities
         case networkProfile = "network_profile"
     }
@@ -263,7 +269,7 @@ public struct PairResponse: Codable, Equatable, Sendable {
         serverName: String,
         certSHA256: String,
         protocolVersion: String = SyncProtocolConstants.protocolVersion,
-        capabilities: SyncCapabilities = SyncCapabilities(),
+        license: SyncLicenseInfo,
         networkProfile: NetworkProfile? = nil
     ) {
         self.ok = true
@@ -272,7 +278,10 @@ public struct PairResponse: Codable, Equatable, Sendable {
         self.serverName = serverName
         self.certSHA256 = certSHA256
         self.protocolVersion = protocolVersion
-        self.capabilities = capabilities
+        self.trialDaysRemaining = license.trialDaysRemaining
+        self.trialExpiresAt = license.trialExpiresAt
+        self.licenseTier = license.tier
+        self.capabilities = license.capabilities
         self.networkProfile = networkProfile
     }
 
@@ -284,6 +293,9 @@ public struct PairResponse: Codable, Equatable, Sendable {
         try container.encode(serverName, forKey: .serverName)
         try container.encode(certSHA256, forKey: .certSHA256)
         try container.encode(protocolVersion, forKey: .protocolVersion)
+        try container.encode(trialDaysRemaining, forKey: .trialDaysRemaining)
+        try container.encode(trialExpiresAt, forKey: .trialExpiresAt)
+        try container.encode(licenseTier, forKey: .licenseTier)
         try container.encode(capabilities, forKey: .capabilities)
         try container.encodeIfPresent(networkProfile, forKey: .networkProfile)
     }
@@ -295,6 +307,8 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
     public let serverName: String
     public let serverVersion: String
     public let protocolVersion: String
+    public let trialDaysRemaining: Int
+    public let trialExpiresAt: Int64?
     public let licenseTier: String
     public let virtualDisplayActive: Bool
     public let activeDisplayId: Int?
@@ -307,6 +321,8 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         case serverName = "server_name"
         case serverVersion = "server_version"
         case protocolVersion = "protocol_version"
+        case trialDaysRemaining = "trial_days_remaining"
+        case trialExpiresAt = "trial_expires_at"
         case licenseTier = "license_tier"
         case virtualDisplayActive = "virtual_display_active"
         case activeDisplayId = "active_display_id"
@@ -319,10 +335,9 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         serverName: String,
         serverVersion: String = SunDeckVersion.current,
         protocolVersion: String = SyncProtocolConstants.protocolVersion,
-        licenseTier: String = "free",
         virtualDisplayActive: Bool,
         activeDisplayId: Int?,
-        capabilities: SyncCapabilities = SyncCapabilities(),
+        license: SyncLicenseInfo,
         networkProfile: NetworkProfile? = nil
     ) {
         self.ok = true
@@ -330,10 +345,12 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         self.serverName = serverName
         self.serverVersion = serverVersion
         self.protocolVersion = protocolVersion
-        self.licenseTier = licenseTier
+        self.trialDaysRemaining = license.trialDaysRemaining
+        self.trialExpiresAt = license.trialExpiresAt
+        self.licenseTier = license.tier
         self.virtualDisplayActive = virtualDisplayActive
         self.activeDisplayId = activeDisplayId
-        self.capabilities = capabilities
+        self.capabilities = license.capabilities
         self.networkProfile = networkProfile
     }
 
@@ -344,6 +361,8 @@ public struct ServerStatusResponse: Codable, Equatable, Sendable {
         try container.encode(serverName, forKey: .serverName)
         try container.encode(serverVersion, forKey: .serverVersion)
         try container.encode(protocolVersion, forKey: .protocolVersion)
+        try container.encode(trialDaysRemaining, forKey: .trialDaysRemaining)
+        try container.encode(trialExpiresAt, forKey: .trialExpiresAt)
         try container.encode(licenseTier, forKey: .licenseTier)
         try container.encode(virtualDisplayActive, forKey: .virtualDisplayActive)
         if let activeDisplayId {
@@ -693,6 +712,7 @@ public struct VirtualDisplaySummary: Codable, Equatable, Sendable {
 }
 
 public struct RemoteHostState: Codable, Equatable, Sendable {
+    public internal(set) var serverId: String = ""
     public let keymapMode: MacKeymapMode
     public let keymapPaused: Bool
     public let cursorGuardEnabled: Bool
@@ -704,11 +724,14 @@ public struct RemoteHostState: Codable, Equatable, Sendable {
     public let clipboardSyncEnabled: Bool
     public let displayScaleMode: ScaleMode
     public let virtualDisplay: VirtualDisplaySummary
+    public let trialDaysRemaining: Int
+    public let trialExpiresAt: Int64?
     public let licenseTier: String
     public let strictGateEnforced: Bool
     public let capabilities: SyncCapabilities
 
     enum CodingKeys: String, CodingKey {
+        case serverId = "server_id"
         case keymapMode = "keymap_mode"
         case keymapPaused = "keymap_paused"
         case cursorGuardEnabled = "cursor_guard_enabled"
@@ -720,6 +743,8 @@ public struct RemoteHostState: Codable, Equatable, Sendable {
         case clipboardSyncEnabled = "clipboard_sync_enabled"
         case displayScaleMode = "display_scale_mode"
         case virtualDisplay = "virtual_display"
+        case trialDaysRemaining = "trial_days_remaining"
+        case trialExpiresAt = "trial_expires_at"
         case licenseTier = "license_tier"
         case strictGateEnforced = "strict_gate_enforced"
         case capabilities
@@ -737,9 +762,7 @@ public struct RemoteHostState: Codable, Equatable, Sendable {
         clipboardSyncEnabled: Bool = true,
         displayScaleMode: ScaleMode = .auto,
         virtualDisplay: VirtualDisplaySummary = VirtualDisplaySummary(),
-        licenseTier: String = "free",
-        strictGateEnforced: Bool = false,
-        capabilities: SyncCapabilities = SyncCapabilities()
+        license: SyncLicenseInfo
     ) {
         self.keymapMode = keymapMode
         self.keymapPaused = keymapPaused
@@ -752,9 +775,32 @@ public struct RemoteHostState: Codable, Equatable, Sendable {
         self.clipboardSyncEnabled = clipboardSyncEnabled
         self.displayScaleMode = displayScaleMode
         self.virtualDisplay = virtualDisplay
-        self.licenseTier = licenseTier
-        self.strictGateEnforced = strictGateEnforced
-        self.capabilities = capabilities
+        self.trialDaysRemaining = license.trialDaysRemaining
+        self.trialExpiresAt = license.trialExpiresAt
+        self.licenseTier = license.tier
+        self.strictGateEnforced = true
+        self.capabilities = license.capabilities
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(serverId, forKey: .serverId)
+        try container.encode(keymapMode, forKey: .keymapMode)
+        try container.encode(keymapPaused, forKey: .keymapPaused)
+        try container.encode(cursorGuardEnabled, forKey: .cursorGuardEnabled)
+        try container.encode(terminalBypassEnabled, forKey: .terminalBypassEnabled)
+        try container.encode(inputEngineReady, forKey: .inputEngineReady)
+        try container.encode(accessibilityGranted, forKey: .accessibilityGranted)
+        try container.encode(preventSleepEnabled, forKey: .preventSleepEnabled)
+        try container.encode(sessionPowerAssertionActive, forKey: .sessionPowerAssertionActive)
+        try container.encode(clipboardSyncEnabled, forKey: .clipboardSyncEnabled)
+        try container.encode(displayScaleMode, forKey: .displayScaleMode)
+        try container.encode(virtualDisplay, forKey: .virtualDisplay)
+        try container.encode(trialDaysRemaining, forKey: .trialDaysRemaining)
+        try container.encode(trialExpiresAt, forKey: .trialExpiresAt)
+        try container.encode(licenseTier, forKey: .licenseTier)
+        try container.encode(strictGateEnforced, forKey: .strictGateEnforced)
+        try container.encode(capabilities, forKey: .capabilities)
     }
 }
 
@@ -1493,7 +1539,7 @@ public extension IPCErrorCode {
             return 413
         case .clipboardUnsupportedMime:
             return 415
-        case .clipboardHashMismatch, .fileHashMismatch:
+        case .licenseKeyInvalid, .clipboardHashMismatch, .fileHashMismatch:
             return 422
         case .clipboardBlobNotFound, .fileOfferNotFound:
             return 404
@@ -1501,9 +1547,9 @@ public extension IPCErrorCode {
             return 507
         case .fileInvalidFilename, .fileMissingHeader, .controlUnsupportedField, .protoBadRequest, .protoUnsupportedVersion:
             return 400
-        case .controlDisplayNotActive:
+        case .licenseTargetMismatch, .controlDisplayNotActive:
             return 409
-        case .fileIOError, .fileSourceUnreadable, .controlApplyFailed, .protoInternalError, .ipcInvalidRequest, .ipcMissingEnv,
+        case .licenseStorageFailed, .fileIOError, .fileSourceUnreadable, .controlApplyFailed, .protoInternalError, .ipcInvalidRequest, .ipcMissingEnv,
              .ipcDisplayCreateFailed, .ipcDisplayNotActive,
              .ipcTimeout, .authTLSFingerprintMismatch, .clipboardWriteFailed:
             return 500
@@ -1514,18 +1560,24 @@ public extension IPCErrorCode {
 }
 
 public struct SyncLicenseInfo: Equatable, Sendable {
+    public let trialDaysRemaining: Int
+    public let trialExpiresAt: Int64?
     public let tier: String
     public let capabilities: SyncCapabilities
     public let maxControllers: Int?
     public let strictGateEnforced: Bool
 
     public init(
-        tier: String = "free",
+        tier: String = "trial",
+        trialDaysRemaining: Int = 7,
+        trialExpiresAt: Int64? = Int64(Date().timeIntervalSince1970) + 604800,
         capabilities: SyncCapabilities = SyncCapabilities(),
         maxControllers: Int? = nil,
         strictGateEnforced: Bool = false
     ) {
         self.tier = tier
+        self.trialDaysRemaining = tier == "trial" ? trialDaysRemaining : 0
+        self.trialExpiresAt = tier == "pro" ? nil : trialExpiresAt
         self.capabilities = capabilities
         self.maxControllers = maxControllers
         self.strictGateEnforced = strictGateEnforced

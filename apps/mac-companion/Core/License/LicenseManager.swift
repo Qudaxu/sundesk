@@ -398,12 +398,13 @@ public struct LicenseStatusSnapshot: Equatable, Sendable {
 }
 
 public enum LicenseImportResult: Equatable, Sendable {
+    case storageFailed
     case activated(LicensePayload)
     case rejected(LicenseValidationState)
 }
 
 /// Persists the active `SUNDECK1...` license key in `0600` storage, exposes `LicenseEntitlements`,
-/// and supplies signed license keys + capabilities to `SyncServer`.
+/// and supplies only entitlement snapshots to `SyncServer`.
 public final class LicenseManager: @unchecked Sendable {
     public let storageURL: URL
     public let strictGateEnforced: Bool
@@ -469,7 +470,11 @@ public final class LicenseManager: @unchecked Sendable {
         lock.unlock()
 
         return SyncLicenseInfo(
-            tier: snap.effectiveTier.rawValue,
+            tier: snap.isPro ? "pro" : (snap.entitlements.isFullAccessUnlocked ? "trial" : "expired"),
+            trialDaysRemaining: snap.trialState.daysRemaining ?? 0,
+            trialExpiresAt: snap.trialState.firstLaunchAt.map {
+                Int64($0.timeIntervalSince1970 + Double(TrialState.trialDurationDays) * TrialState.secondsPerDay)
+            },
             capabilities: snap.entitlements.toSyncCapabilities(),
             maxControllers: snap.entitlements.maxControllers,
             strictGateEnforced: snap.entitlements.strictGateEnforced
@@ -479,26 +484,32 @@ public final class LicenseManager: @unchecked Sendable {
     @discardableResult
     public func importKey(_ rawInput: String) -> LicenseImportResult {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Import, clear and read share a single commit order, including the rename.
+        lock.lock()
+        defer { lock.unlock() }
         let state = verifier.verify(trimmed)
-
         switch state {
         case .valid(let payload):
+            guard payload.tier == .pro, payload.issuedAt <= Int64(now().timeIntervalSince1970) else {
+                return .rejected(.malformed("A current Host Pro license is required."))
+            }
+            if case .valid(let current) = validationState, current.tier == .pro {
+                if storedRawKey == trimmed { return .activated(current) }
+                if (payload.expiresAt ?? .max) < (current.expiresAt ?? .max)
+                    || (payload.maxControllers ?? .max) < (current.maxControllers ?? .max) {
+                    return .rejected(.malformed("Cannot downgrade the active license."))
+                }
+            }
             do {
                 try persistKeyAtomically(trimmed)
             } catch {
-                logger?.error("license.persist_failed", "Failed to save license key: \(error.localizedDescription)")
-                return .rejected(.malformed(SunDeckL10n.t(
-                    "Failed to save local license file: \(error.localizedDescription)",
-                    zh: "本地保存授权文件失败：\(error.localizedDescription)"
-                )))
+                logger?.error("license.persist_failed", "Could not save the license file.")
+                return .storageFailed
             }
 
-            lock.lock()
             storedRawKey = trimmed
             validationState = state
             let snap = makeSnapshotLocked()
-            lock.unlock()
-
             logger?.info("license.activated", "Activated offline Ed25519 license.", fields: [
                 "license_id": .string(payload.licenseId),
                 "tier": .string(payload.tier.rawValue),
@@ -508,16 +519,14 @@ public final class LicenseManager: @unchecked Sendable {
             return .activated(payload)
 
         case .expired, .invalidSignature, .malformed, .unlicensed:
-            logger?.warn("license.import_rejected", "Rejected imported license key.", fields: [
-                "license_key": .string(trimmed)
-            ])
+            logger?.warn("license.import_rejected", "Rejected imported license key.")
             return .rejected(state)
         }
     }
 
     public func clearLicense() {
-        try? FileManager.default.removeItem(at: storageURL)
         lock.lock()
+        try? FileManager.default.removeItem(at: storageURL)
         storedRawKey = nil
         validationState = .unlicensed
         let snap = makeSnapshotLocked()
@@ -577,17 +586,21 @@ public final class LicenseManager: @unchecked Sendable {
         )
         let data = Data((rawKey + "\n").utf8)
         let tempURL = dir.appendingPathComponent(".license.key.\(UUID().uuidString).tmp", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
         try data.write(to: tempURL, options: [.atomic])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
         if Darwin.rename(tempURL.path, storageURL.path) != 0 {
             let err = errno
-            try? FileManager.default.removeItem(at: tempURL)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageURL.path)
     }
 
     private func makeSnapshotLocked() -> LicenseStatusSnapshot {
+        if case .valid(let payload) = validationState, let expiry = payload.expiresAt,
+           Int64(now().timeIntervalSince1970) >= expiry {
+            validationState = .expired(payload)
+        }
         let tier = validationState.effectiveTier
         let proMax = validationState.payload?.maxControllers
         let currentNow = now()
