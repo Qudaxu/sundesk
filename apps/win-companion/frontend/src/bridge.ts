@@ -50,8 +50,10 @@ export interface LicenseCapabilities {
 }
 
 export interface LicenseState {
-  status: 'unlicensed' | 'valid' | 'expired' | 'invalid_signature' | 'malformed';
-  tier: 'free' | 'pro';
+  status: 'unknown' | 'trial' | 'valid' | 'expired';
+  activating?: boolean;
+  trial_days_remaining?: number;
+  tier: 'unknown' | 'trial' | 'expired' | 'pro';
   perpetual: boolean;
   expires_at: number | null;
   license_id: string | null;
@@ -114,7 +116,7 @@ export interface RemoteHostState {
   clipboard_sync_enabled: boolean;
   display_scale_mode: DisplayScaleMode;
   virtual_display: VirtualDisplaySummary;
-  license_tier: 'free' | 'pro';
+  license_tier: 'unknown' | 'trial' | 'expired' | 'pro';
   strict_gate_enforced: boolean;
   capabilities: RemoteCapabilities;
 }
@@ -195,6 +197,7 @@ export type DockModeName = 'hidden' | 'collapsed' | 'toast' | 'expanded' | 'pane
 export interface SundeckState {
   paired_devices: { id: string; name: string }[];
   active_device_id: string;
+  device_generation: number;
   pairing_result?: 'pairing' | 'saved' | 'failed' | '';
   legacy_license_available?: boolean;
   moonlight_streaming?: boolean;
@@ -298,8 +301,8 @@ export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
 export const chooseMoonlightPath = (): void => post({ type: 'choose_moonlight' });
 export const setMoonlightOptimized = (confirmed: boolean): void =>
   post({ type: 'set_moonlight_optimized', confirmed });
-export const importLicense = (key: string): void => post({ type: 'import_license', key });
-export const clearLicense = (): void => post({ type: 'clear_license' });
+export const importLicense = (key: string, server_id: string, device_generation: number): void =>
+  post({ type: 'import_license', key, server_id, device_generation });
 export const setStrictLicense = (enabled: boolean): void => post({ type: 'set_strict_license', enabled });
 export const refreshStatus = (): void => post({ type: 'refresh_status' });
 export const startMoonlightInstall = (): void => post({ type: 'start_moonlight_install' });
@@ -354,6 +357,7 @@ export const browserPreviewState: SundeckState = {
   paired: true,
   paired_devices: [{ id: 'preview-mac', name: 'Mac mini' }],
   active_device_id: 'preview-mac',
+  device_generation: 0,
   server_name: 'Mac mini',
   host: '100.100.1.2',
   port: 48100,
@@ -430,8 +434,8 @@ export const browserPreviewState: SundeckState = {
   remote_control_feedback: null,
   hotkey: { enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U', label: 'Ctrl+Alt+U' },
   license: {
-    status: 'unlicensed',
-    tier: 'free',
+    status: 'unknown',
+    tier: 'unknown',
     perpetual: false,
     expires_at: null,
     license_id: null,

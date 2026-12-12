@@ -33,6 +33,7 @@ public:
     SyncHttpClient();
     [[nodiscard]] PairResponse Pair(const PairingTarget& target, const std::string& pin,
                                     const PairRequest& request, TlsContext& tls);
+    [[nodiscard]] ServerStatusResponse Activate(const SyncCredentials& credentials, const std::string& key);
     void Unpair(const SyncCredentials& credentials);
     [[nodiscard]] ServerStatusResponse Status(const SyncCredentials& credentials);
     [[nodiscard]] SunshinePairResponse SubmitSunshinePin(

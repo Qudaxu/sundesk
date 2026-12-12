@@ -25,7 +25,6 @@ import {
   cancelDownload,
   chooseFiles,
   chooseMoonlightPath,
-  clearLicense,
   importLicense,
   isInsideWebView,
   launchRemoteStream,
@@ -149,6 +148,11 @@ export default function App() {
   const lastLicenseRequest = useRef(0);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [licenseInput, setLicenseInput] = useState('');
+  const [reviewedTarget, setReviewedTarget] = useState<string | null>(null);
+  useEffect(() => {
+    setLicenseInput('');
+    setReviewedTarget(null);
+  }, [state.device_generation, state.active_device_id]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [folderDropWarning, setFolderDropWarning] = useState(false);
@@ -302,13 +306,13 @@ export default function App() {
         ? t('Direct P2P', '跨网直连 P2P')
         : t('Remote Tunnel', '远程加速');
 
-  const licenseShortLabel = isPro
-    ? state.license.perpetual
-      ? t('Lifetime License', '永久授权')
-      : t('Active License', '已激活授权')
-    : uploadBlockedByStrictGate
-      ? t('Trial Ended · Activate', '试用已到期 · 需激活')
-      : t('7-Day Full Trial', '7 天全功能试用');
+  const licenseShortLabel = isPro ? 'Host Pro'
+    : state.license.status === 'expired' ? t('Trial ended', '试用已到期')
+    : state.license.status === 'trial'
+      ? t(`Trial · ${state.license.trial_days_remaining} days left`, `试用剩余 ${state.license.trial_days_remaining} 天`)
+      : t('Unknown · Check connection', '权益未知 · 请检查连接');
+  const activationIdentity = `${state.active_device_id}/${state.device_generation}`;
+  const activationTarget = `${macDisplayName} · ${state.active_device_id.slice(-8)}`;
 
   if (view !== 'home') {
     return (
@@ -636,12 +640,7 @@ export default function App() {
                   <div>
                     <div className="text-[13px] font-medium">{licenseShortLabel}</div>
                     <div className="text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                      {state.license.message ||
-                        (isPro
-                          ? t('Offline lifetime license active', '已激活全功能离线永久授权')
-                          : uploadBlockedByStrictGate
-                            ? t('Mac 7-day trial ended — paste a lifetime key to unlock immediately', 'Mac 端 7 天试用已到期，粘贴永久激活码可立即恢复全部功能')
-                            : t('Full features unlocked during trial; syncs automatically when activated on Mac', '试用期全功能开放；在 Mac 激活永久码后自动同步，也可直接粘贴'))}
+                      {state.paired ? activationTarget : t('Select a paired Mac', '请选择已配对的 Mac')}
                     </div>
                   </div>
                 </div>
@@ -659,8 +658,12 @@ export default function App() {
 
               <div className="flex gap-2">
                 <input
+                  type="password"
+                  autoComplete="off"
+                  aria-label={t('Mac activation code', 'Mac 激活码')}
+                  maxLength={8192}
                   value={licenseInput}
-                  onChange={(e) => setLicenseInput(e.target.value)}
+                  onChange={(e) => { setLicenseInput(e.target.value); setReviewedTarget(null); }}
                   placeholder={t('Paste SUNDECK1... offline license key', '粘贴 SUNDECK1... 离线激活码')}
                   className="min-w-0 flex-1 rounded-[6px] border px-2.5 py-1.5 font-mono text-[11.5px] outline-none"
                   style={{
@@ -670,26 +673,24 @@ export default function App() {
                 />
                 <button
                   type="button"
-                  disabled={!licenseInput.trim()}
+                  disabled={!state.paired || !state.active_device_id || !licenseInput.trim() || state.license.activating}
                   onClick={() => {
-                    importLicense(licenseInput.trim());
+                    if (reviewedTarget !== activationIdentity) {
+                      setReviewedTarget(activationIdentity);
+                      return;
+                    }
+                    setReviewedTarget(null);
+                    importLicense(licenseInput.trim(), state.active_device_id, state.device_generation);
                     setLicenseInput('');
                   }}
                   className="rounded-[6px] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
                   style={{ background: 'var(--sd-accent)' }}
                 >
-                  {t('Activate', '激活')}
+                  {reviewedTarget === activationIdentity
+                    ? t(`Confirm ${activationTarget}`, `确认激活 ${activationTarget}`)
+                    : t('Review activation', '核对激活目标')}
                 </button>
-                {state.license.status !== 'unlicensed' && (
-                  <button
-                    type="button"
-                    onClick={clearLicense}
-                    className="rounded-[6px] px-2.5 py-1.5 text-[12px]"
-                    style={{ color: 'var(--sd-danger)' }}
-                  >
-                    {t('Remove', '清除')}
-                  </button>
-                )}
+
               </div>
 
               {state.active_device_id && state.legacy_license_available && (

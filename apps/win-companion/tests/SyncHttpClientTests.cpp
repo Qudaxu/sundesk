@@ -138,6 +138,8 @@ private:
             auto request = parser.release();
             if (request["X-SunDeck-Generation"] != "2" || request.count("X-SunDeck-Generation") != 1)
                 throw std::runtime_error("missing generation");
+            if (request.target() == "/api/v1/license/activate" && !request.count(http::field::authorization))
+                throw std::runtime_error("missing activation authentication");
             body_ = beast::buffers_to_string(request.body().data());
             digestHeader_ = std::string(request["X-File-SHA256"]);
             http::response<http::string_body> response{http::status::created, 11};
@@ -584,4 +586,35 @@ TEST_CASE("manual pairing refuses a replacement certificate after an anonymous p
     }
     peer.join();
     CHECK(error.empty());
+}
+
+TEST_CASE("Activation transmits only to the reviewed host and rejects another Mac's status") {
+    using namespace sundeck::sync;
+    auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get());
+    ServerStatusResponse status;
+    status.server_id = LoopbackCreds(0, certificate.fingerprint).server_id;
+    status.server_name = "Loopback";
+    status.server_version = "2";
+    status.license_tier = "pro";
+    status.capabilities = {true, true, true, 10485760, 4294967296ULL};
+    bool wrong = false;
+    SECTION("matching identity") {}
+    SECTION("same name, other identity") { wrong = true; status.server_id.back() = '9'; }
+    LoopbackUploadServer server(context, ToJson(status).dump());
+    const auto credentials = LoopbackCreds(server.port(), certificate.fingerprint);
+    SyncHttpClient client;
+    if (wrong) {
+        REQUIRE_THROWS_AS(client.Activate(credentials, "test-code"), SyncError);
+    } else {
+        REQUIRE(client.Activate(credentials, "test-code").license_tier == "pro");
+    }
+    server.Wait();
+    REQUIRE(server.error().empty());
+    const auto body = nlohmann::json::parse(server.body());
+    REQUIRE(body.size() == 2);
+    REQUIRE(body.at("server_id") == credentials.server_id);
+    REQUIRE(body.at("license_key") == "test-code");
 }

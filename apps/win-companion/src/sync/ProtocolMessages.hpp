@@ -41,25 +41,26 @@ struct PairRequest {
     std::string client_version;
 };
 
-struct PairResponse {
-    std::string token;
+struct HostEntitlement {
     std::string server_id;
+    std::string license_tier;
+    unsigned trial_days_remaining = 0;
+    std::optional<std::int64_t> trial_expires_at;
+    Capabilities capabilities;
+};
+
+struct PairResponse : HostEntitlement {
+    std::string token;
     std::string server_name;
     std::string cert_sha256;
-    std::optional<std::string> license_key;
-    Capabilities capabilities;
     std::optional<NetworkProfile> network_profile;
 };
 
-struct ServerStatusResponse {
-    std::string server_id;
+struct ServerStatusResponse : HostEntitlement {
     std::string server_name;
     std::string server_version;
-    std::string license_tier;
-    std::optional<std::string> license_key;
     bool virtual_display_active = false;
     std::optional<std::uint32_t> active_display_id;
-    Capabilities capabilities;
     std::optional<NetworkProfile> network_profile;
 };
 
@@ -168,7 +169,7 @@ struct VirtualDisplaySummary {
     std::optional<std::string> app_name;
 };
 
-struct RemoteHostState {
+struct RemoteHostState : HostEntitlement {
     std::string keymap_mode;
     bool keymap_paused = false;
     bool cursor_guard_enabled = true;
@@ -180,9 +181,7 @@ struct RemoteHostState {
     bool clipboard_sync_enabled = true;
     std::string display_scale_mode;
     VirtualDisplaySummary virtual_display;
-    std::string license_tier = "free";
     bool strict_gate_enforced = false;
-    Capabilities capabilities;
 };
 
 struct RemoteStateSync {

@@ -122,26 +122,11 @@ std::string Digest(const Json& value, std::string_view key = "sha256") {
     return result;
 }
 
-void ValidLicense(const std::optional<std::string>& license) {
-    if (!license) return;
-    static const std::regex pattern("^SUNDECK1\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{86}$");
-    if (!std::regex_match(*license, pattern)) BadMessage("invalid license key encoding");
-}
-
-std::optional<std::string> OptionalLicense(const Json& value) {
-    const auto it = value.find("license_key");
-    if (it == value.end() || it->is_null()) return std::nullopt;
-    if (!it->is_string()) BadMessage("invalid optional license key");
-    std::optional<std::string> result = it->get<std::string>();
-    ValidLicense(result);
-    return result;
-}
-
 Capabilities CapabilitiesFromJson(const Json& value) {
     KeysExactly(value,
                 {"clipboard_text", "clipboard_image", "file_upload",
-                 "max_clipboard_image_bytes", "max_upload_file_bytes"},
-                {"file_download", "remote_control", "dynamic_hidpi",
+                 "max_clipboard_image_bytes", "max_upload_file_bytes",
+                 "file_download", "remote_control", "dynamic_hidpi",
                  "uu_office_keymap", "max_download_file_bytes"});
     Capabilities caps;
     caps.clipboard_text = Boolean(value, "clipboard_text");
@@ -149,13 +134,11 @@ Capabilities CapabilitiesFromJson(const Json& value) {
     caps.file_upload = Boolean(value, "file_upload");
     caps.max_clipboard_image_bytes = Unsigned(value, "max_clipboard_image_bytes", 1, 10485760);
     caps.max_upload_file_bytes = Unsigned(value, "max_upload_file_bytes", 1, kMaxFileTransferBytes);
-    caps.file_download = value.contains("file_download") ? Boolean(value, "file_download") : true;
-    caps.remote_control = value.contains("remote_control") ? Boolean(value, "remote_control") : true;
-    caps.dynamic_hidpi = value.contains("dynamic_hidpi") ? Boolean(value, "dynamic_hidpi") : true;
-    caps.uu_office_keymap = value.contains("uu_office_keymap") ? Boolean(value, "uu_office_keymap") : true;
-    caps.max_download_file_bytes = value.contains("max_download_file_bytes")
-        ? Unsigned(value, "max_download_file_bytes", 1, kMaxFileTransferBytes)
-        : kMaxFileTransferBytes;
+    caps.file_download = Boolean(value, "file_download");
+    caps.remote_control = Boolean(value, "remote_control");
+    caps.dynamic_hidpi = Boolean(value, "dynamic_hidpi");
+    caps.uu_office_keymap = Boolean(value, "uu_office_keymap");
+    caps.max_download_file_bytes = Unsigned(value, "max_download_file_bytes", 1, kMaxFileTransferBytes);
     return caps;
 }
 
@@ -186,7 +169,9 @@ const std::set<std::string>& ErrorCodes() {
         "FILE_MISSING_HEADER", "FILE_HASH_MISMATCH", "FILE_TOO_LARGE",
         "FILE_INSUFFICIENT_SPACE", "FILE_IO_ERROR",
         "FILE_OFFER_NOT_FOUND", "FILE_OFFER_EXPIRED", "FILE_OFFER_CANCELLED",
-        "FILE_SOURCE_UNREADABLE", "LICENSE_PRO_REQUIRED",
+        "FILE_SOURCE_UNREADABLE", "LICENSE_PRO_REQUIRED", "LICENSE_KEY_INVALID",
+        "LICENSE_TARGET_MISMATCH", "LICENSE_STORAGE_FAILED", "SESSION_NOT_OWNER",
+        "FS_PATH_FORBIDDEN", "FS_TCC_PERMISSION_REQUIRED", "FS_SOURCE_CHANGED", "FS_CONFLICT",
         "CONTROL_UNSUPPORTED_FIELD", "CONTROL_DISPLAY_NOT_ACTIVE", "CONTROL_APPLY_FAILED",
         "PROTO_BAD_REQUEST", "PROTO_UNSUPPORTED_VERSION", "PROTO_INTERNAL_ERROR"};
     return codes;
@@ -283,13 +268,28 @@ Json VirtualDisplaySummaryToJson(const VirtualDisplaySummary& value) {
     return result;
 }
 
+void ReadHostEntitlement(const Json& value, HostEntitlement& host) {
+    host.server_id = UuidField(value, "server_id");
+    host.license_tier = String(value, "license_tier", 1, 8);
+    host.trial_days_remaining = static_cast<unsigned>(Unsigned(value, "trial_days_remaining", 0, 7));
+    if (!value.at("trial_expires_at").is_null()) {
+        host.trial_expires_at = static_cast<std::int64_t>(Unsigned(value, "trial_expires_at", 0, INT64_MAX));
+    }
+    if (host.license_tier != "pro" && host.license_tier != "trial" && host.license_tier != "expired")
+        BadMessage("unknown host entitlement");
+    if ((host.license_tier == "pro") == host.trial_expires_at.has_value() ||
+        (host.license_tier == "trial") != (host.trial_days_remaining > 0))
+        BadMessage("inconsistent host trial");
+    host.capabilities = CapabilitiesFromJson(value.at("capabilities"));
+}
+
 RemoteHostState RemoteHostStateFromJson(const Json& value) {
     KeysExactly(value,
                 {"keymap_mode", "keymap_paused", "cursor_guard_enabled",
                  "terminal_bypass_enabled", "input_engine_ready", "accessibility_granted",
                  "prevent_sleep_enabled", "session_power_assertion_active",
                  "clipboard_sync_enabled", "display_scale_mode", "virtual_display",
-                 "license_tier", "strict_gate_enforced", "capabilities"});
+                 "server_id", "trial_days_remaining", "trial_expires_at", "license_tier", "strict_gate_enforced", "capabilities"});
     RemoteHostState state;
     state.keymap_mode = String(value, "keymap_mode", 1, 32);
     ValidateKeymapMode(state.keymap_mode);
@@ -304,16 +304,8 @@ RemoteHostState RemoteHostStateFromJson(const Json& value) {
     state.display_scale_mode = String(value, "display_scale_mode", 1, 32);
     ValidateScaleMode(state.display_scale_mode);
     state.virtual_display = VirtualDisplaySummaryFromJson(value.at("virtual_display"));
-    state.license_tier = String(value, "license_tier", 1, 8);
-    if (state.license_tier != "free" && state.license_tier != "pro") BadMessage("invalid license tier");
+    ReadHostEntitlement(value, state);
     state.strict_gate_enforced = Boolean(value, "strict_gate_enforced");
-    state.capabilities = CapabilitiesFromJson(value.at("capabilities"));
-    // Enforce all 10 RemoteCapabilities keys are explicitly present in remote_state_sync
-    const auto& capsJson = value.at("capabilities");
-    for (const char* req : {"file_download", "remote_control", "dynamic_hidpi",
-                            "uu_office_keymap", "max_download_file_bytes"}) {
-        if (!capsJson.contains(req)) BadMessage("missing RemoteCapabilities field");
-    }
     return state;
 }
 
@@ -330,6 +322,9 @@ Json RemoteHostStateToJson(const RemoteHostState& value) {
         {"clipboard_sync_enabled", value.clipboard_sync_enabled},
         {"display_scale_mode", value.display_scale_mode},
         {"virtual_display", VirtualDisplaySummaryToJson(value.virtual_display)},
+        {"server_id", value.server_id},
+        {"trial_days_remaining", value.trial_days_remaining},
+        {"trial_expires_at", value.trial_expires_at},
         {"license_tier", value.license_tier},
         {"strict_gate_enforced", value.strict_gate_enforced},
         {"capabilities", CapabilitiesToJson(value.capabilities)}
@@ -412,7 +407,9 @@ Json ToJson(const NetworkProfile& value) {
 Json ToJson(const PairResponse& value) {
     Json result = {{"ok", true}, {"token", value.token}, {"server_id", value.server_id},
                    {"server_name", value.server_name}, {"cert_sha256", value.cert_sha256},
-                   {"protocol_version", "v1"}, {"license_key", value.license_key},
+                   {"protocol_version", "v1"}, {"license_tier", value.license_tier},
+                   {"trial_expires_at", value.trial_expires_at},
+                   {"trial_days_remaining", value.trial_days_remaining},
                    {"capabilities", CapabilitiesToJson(value.capabilities)}};
     if (value.network_profile) result["network_profile"] = ToJson(*value.network_profile);
     (void)PairResponseFromJson(result);
@@ -422,7 +419,8 @@ Json ToJson(const PairResponse& value) {
 Json ToJson(const ServerStatusResponse& value) {
     Json result = {{"ok", true}, {"server_id", value.server_id}, {"server_name", value.server_name},
                    {"server_version", value.server_version}, {"protocol_version", "v1"},
-                   {"license_tier", value.license_tier}, {"license_key", value.license_key},
+                   {"license_tier", value.license_tier}, {"trial_expires_at", value.trial_expires_at},
+                   {"trial_days_remaining", value.trial_days_remaining},
                    {"virtual_display_active", value.virtual_display_active},
                    {"active_display_id", value.active_display_id},
                    {"capabilities", CapabilitiesToJson(value.capabilities)}};
@@ -524,15 +522,14 @@ NetworkProfile NetworkProfileFromJson(const Json& value) {
 
 PairResponse PairResponseFromJson(const Json& value) {
     KeysExactly(value, {"ok", "token", "server_id", "server_name", "cert_sha256",
-                        "protocol_version", "capabilities"}, {"license_key", "network_profile"});
+                        "protocol_version", "capabilities", "license_tier", "trial_days_remaining",
+                        "trial_expires_at"}, {"network_profile"});
     if (!Boolean(value, "ok") || String(value, "protocol_version") != "v1") BadMessage("invalid pair response");
     PairResponse result;
     result.token = String(value, "token", 43, 128);
-    result.server_id = UuidField(value, "server_id");
+    ReadHostEntitlement(value, result);
     result.server_name = String(value, "server_name", 1, 128);
     result.cert_sha256 = Digest(value, "cert_sha256");
-    result.license_key = OptionalLicense(value);
-    result.capabilities = CapabilitiesFromJson(value.at("capabilities"));
     if (value.contains("network_profile") && !value.at("network_profile").is_null()) {
         result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
     }
@@ -556,21 +553,18 @@ SunshinePairResponse SunshinePairResponseFromJson(const Json& value) {
 
 ServerStatusResponse ServerStatusResponseFromJson(const Json& value) {
     KeysExactly(value, {"ok", "server_id", "server_name", "server_version", "protocol_version",
-                        "license_tier", "virtual_display_active", "capabilities"},
-                {"license_key", "active_display_id", "network_profile"});
+                        "license_tier", "trial_expires_at", "trial_days_remaining",
+                        "virtual_display_active", "capabilities"},
+                { "active_display_id", "network_profile"});
     if (!Boolean(value, "ok") || String(value, "protocol_version") != "v1") BadMessage("invalid status response");
     ServerStatusResponse result;
-    result.server_id = UuidField(value, "server_id");
+    ReadHostEntitlement(value, result);
     result.server_name = String(value, "server_name", 1, 128);
     result.server_version = String(value, "server_version", 1, 64);
-    result.license_tier = String(value, "license_tier", 1, 8);
-    if (result.license_tier != "free" && result.license_tier != "pro") BadMessage("invalid license tier");
-    result.license_key = OptionalLicense(value);
     result.virtual_display_active = Boolean(value, "virtual_display_active");
     if (value.contains("active_display_id") && !value.at("active_display_id").is_null()) {
         result.active_display_id = static_cast<std::uint32_t>(Unsigned(value, "active_display_id", 1, UINT32_MAX));
     }
-    result.capabilities = CapabilitiesFromJson(value.at("capabilities"));
     if (value.contains("network_profile") && !value.at("network_profile").is_null()) {
         result.network_profile = NetworkProfileFromJson(value.at("network_profile"));
     }

@@ -138,6 +138,13 @@ std::string FilenameUtf8(const std::filesystem::path& path) {
     return std::string(native.begin(), native.end());
 }
 
+ServerStatusResponse VerifiedStatus(const SyncCredentials& credentials, const std::string& body) {
+    const auto result = ServerStatusResponseFromJson(nlohmann::json::parse(body));
+    if (result.server_id != credentials.server_id)
+        throw SyncError("LICENSE_TARGET_MISMATCH", "Mac identity changed. Review the target.");
+    return result;
+}
+
 void CheckJsonStatus(const HttpResponse& response) {
     if (response.status >= 200 && response.status < 300) return;
     try {
@@ -206,11 +213,31 @@ HttpResponse SyncHttpClient::Perform(
         for (const auto& [name, value] : headers) request.set(name, value);
         request.body() = Text(body);
         request.prepare_payload();
-        http::write(stream, request);
-
         beast::flat_buffer buffer;
-        http::response<http::dynamic_body> response;
-        http::read(stream, buffer, response);
+        http::response_parser<http::dynamic_body> parser;
+        parser.body_limit(11 * 1024 * 1024);
+        boost::system::error_code exchangeError;
+        asio::steady_timer deadline(io_, std::chrono::seconds(15));
+        deadline.async_wait([&](boost::system::error_code error) {
+            if (error) return;
+            boost::system::error_code ignored;
+            stream.next_layer().close(ignored);
+        });
+        http::async_write(stream, request, [&](boost::system::error_code error, std::size_t) {
+            if (error) {
+                exchangeError = error;
+                deadline.cancel();
+                return;
+            }
+            http::async_read(stream, buffer, parser, [&](boost::system::error_code error, std::size_t) {
+                exchangeError = error;
+                deadline.cancel();
+            });
+        });
+        io_.restart();
+        io_.run();
+        if (exchangeError) throw boost::system::system_error(exchangeError);
+        const auto& response = parser.get();
         HttpResponse result;
         result.status = response.result_int();
         result.contentType = std::string(response[http::field::content_type]);
@@ -255,7 +282,16 @@ ServerStatusResponse SyncHttpClient::Status(const SyncCredentials& credentials) 
     const auto response = Perform(credentials.Target(), tls, "GET", "/api/v1/status",
                                   credentials.token, "", {});
     CheckStatus(response);
-    return ServerStatusResponseFromJson(nlohmann::json::parse(Text(response.body)));
+    return VerifiedStatus(credentials, Text(response.body));
+}
+
+ServerStatusResponse SyncHttpClient::Activate(const SyncCredentials& credentials, const std::string& key) {
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const nlohmann::json body{{"server_id", credentials.server_id}, {"license_key", key}};
+    const auto response = Perform(credentials.Target(), tls, "POST", "/api/v1/license/activate",
+                                  credentials.token, "application/json", Bytes(body.dump()));
+    CheckStatus(response);
+    return VerifiedStatus(credentials, Text(response.body));
 }
 
 SunshinePairResponse SyncHttpClient::SubmitSunshinePin(
