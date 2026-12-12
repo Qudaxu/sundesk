@@ -1,24 +1,12 @@
-# SunDeck（暂定名）— Sunshine/Moonlight 商业化办公伴侣套件 PRD 与技术架构文档
+# SunDeck V1 产品需求与工程约束
 
-> **文档用途**：可直接作为 Code Agent（Codex / Claude Code / Kimi Code 等）的系统上下文与开发蓝图。  
-> **产品定位**：基于 Sunshine + Moonlight 生态的独立商业化“办公体验增强伴侣”，将极客向的开源游戏串流方案，封装为开箱即用、媲美 UU 远程的四端（Windows / macOS / iOS / 鸿蒙）远程 Mac mini 办公方案。
+本版依据 [#11 第三次存档](baseline/archive/issue-11-r3.txt)、[术语表](../GLOSSARY.md)及 [ADR-0001](adr/0001-host-anchored-licensing-and-controller-owned-session-ui.md)。[设计规范](V1_UX_AND_DESIGN_SPEC.md)规定各屏动作，[协议](PROTOCOL.md)及对应代际 Schema 规定线上消息。旧版里程碑、路线图和交接记录仅用于历史追溯。未验证的平台组合见[实测矩阵](baseline/stream-matrix.md)。
 
----
+## 产品与范围
 
-## 1. 产品背景与四端覆盖策略
+受控基座管理 Mac 的准入、引擎、共享范围与买断授权。免费控制伴侣负责进入工作画面、调整当前会话和双向传文件。每项设置只有一个写入方，两端都能说明结果、原因和下一步。首次连接按手边设备分流，日常一键返回，出错能就地恢复。本机收回始终保留配对，明确区分数据已停止与画面已结束。
 
-原版 Sunshine + Moonlight 具备游戏级低延迟（60~120fps、YUV 4:4:4 文字锐利）与零服务器成本优势，但存在**无头 Mac 黑屏/黑边、无剪贴板与文件传输、Win 控 Mac 键位割裂、网络与参数配置门槛高**四大核心痛点。
-
-本产品不重复开发音视频采集与串流引擎，而是通过**独立伴侣进程 + 外部联动机制**补齐上述短板，实现四端覆盖：
-
-| 目标端 | 视频串流与基础交互（复用生态） | 本产品提供的商业化增强能力 |
-| :--- | :--- | :--- |
-| **macOS（被控端：Mac mini）** | 官方原版 Sunshine | **SunDeck Mac Companion**：动态 HiDPI 虚拟屏引擎、Sunshine 联动桥接、**B2 原生 `CGEventTap` 键位映射引擎 + 远程光标防消失守护**、防休眠/防黑屏守护、剪贴板/文件同步服务端、一键配置向导 |
-| **Windows（主控端）** | 官方原版 Moonlight（开启“捕获系统快捷键”） | **SunDeck Win Companion**：原生 Win32 + WebView2 伴侣（不含 `WH_KEYBOARD_LL` / `SendInput` 本地键盘钩子，键盘改写完全由 Mac 端 B2 引擎负责）、只读 `Moonlight.exe` 焦点状态检测、双向剪贴板同步、快捷键/拖拽传文件、设备发现与快捷启动 |
-| **iOS / iPadOS（移动控端）** | 官方原版 Moonlight | 无需安装额外 App 即可享受 **Mac 端自动按设备物理分辨率创建无黑边 HiDPI 虚拟屏**；后续版本通过浏览器 PWA 或轻量端补齐剪贴板/快捷指令 |
-| **HarmonyOS NEXT（鸿蒙控端）** | 社区版 Moonlight OHOS | 同 iOS，连接时由 Sunshine 上报客户端分辨率触发 Mac 端无黑边动态虚拟屏；后续通过 ArkWeb 轻壳/PWA 补齐剪贴板与文件互传 |
-
----
+[故事 1–34 与验收条件](baseline/archive/issue-11-r3.txt)涵盖首次使用、回连、隐私、升级和恢复。V1 仅支持指定目录内普通文件。目录递归、拖放、外接卷、断点续传、并发、多端新客户端均留待后续。发售签名、支付和最终放行另行验收。
 
 ## 2. 开源合规边界与法律红线（Code Agent 强制约束）
 
@@ -35,80 +23,39 @@ Sunshine 与 Moonlight 均采用强传染性的 **GPL-3.0** 协议。为确保�
 
 ---
 
-## 3. 痛点拆解与核心功能矩阵
+## 商业、会话与文件边界
 
-| 痛点领域 | 原版痛点描述 | SunDeck 解决方案 | 优先级 |
-| :--- | :--- | :--- | :--- |
-| **无头 Mac 虚拟屏与黑边** | Mac mini 不接显示器无法正常串流或分辨率发糊；手机、平板、笔记本比例各不相同导致严重黑边 | **动态 HiDPI 虚拟屏引擎**：挂钩 Sunshine `Prep Commands`，连接瞬间读取客户端宽高/帧率，动态创建匹配比例的 Retina HiDPI 虚拟屏并设为主屏；断开自动销毁，附带崩溃恢复兜底 | **P0 (MVP)** |
-| **Win → Mac 键位割裂** | 按 `Win` 键弹本地开始菜单；`Ctrl+C/V` 肌肉记忆失效；`Win/Alt` 物理位置与 Mac 键盘相反 | **Mac 端 B2 原生 `CGEventTap` 引擎**：Windows 侧开启 Moonlight 原生“捕获系统快捷键”直传原始按键；Mac 端按 `Sunshine` 进程来源与前台应用精确改写为 UU 办公模式（`Ctrl+C/V/X/Z/A/S/F` → `Cmd+...`）、物理对齐模式或直通模式，彻底免除 Windows 侧钩子冲突与杀软误报 | **P0 (MVP)** |
-| **无剪贴板与文件传输** | Sunshine/Moonlight 为游戏设计，无法跨设备复制粘贴文本/图片，也无法传文件 | **独立高速同步通道**：复用已打通的 Tailscale / IPv6 / 局域网，在 Win 与 Mac 伴侣间建立加密 WebSocket + HTTP 通道，支持文本/图片双向无感剪贴板同步，以及快捷键/拖拽文件直传 | **P1 (MVP)** |
-| **极客配置门槛高** | 装 Tailscale、查公网 IPv6、改 Sunshine 配置文件、开启 YUV 4:4:4、配对 PIN 码步骤极度劝退 | **可视化一键配置向导**：自动检测本机公网 IPv6 连通性、Tailscale 在线状态、Sunshine 安装与权限状态（录屏/辅助功能）；一键写入“办公文字锐利预设（4:4:4 + 高码率 + 自动钩子注入）” | **P1 (MVP)** |
-| **Mac 休眠断连** | Mac mini 长时间无物理键鼠输入自动休眠，导致外出无法远程连入 | **会话级电源接管**：远程连接期间通过 macOS IOKit 阻止系统与显示器休眠；支持空闲防睡眠开关 | **P1 (MVP)** |
-| **多端剪贴板/文件与移动端增强** | iOS/鸿蒙端缺少伴侣进程，无法直接使用跨端剪贴板 | Mac 伴侣内置轻量 Web 控制台（PWA），iOS/鸿蒙浏览器打开 Tailscale/IPv6 地址即可读写剪贴板、上传下载文件、一键切换虚拟屏预设 | **P2 (V1.1)** |
+**B1 · 到期管理和远程激活。** 受控基座首次启动起完整试用 7 天，首屏说明截止日期。Mac 是唯一 Ed25519 验签、持久化及权益判定方。所有本地与远程入口执行相同能力检查。将管理通道生命周期与商业引擎分开。
 
----
+| 状态 | 管理、视频与文件行为 |
+|---|---|
+| 试用有效或 Host Pro | 展示剩余天数或永久状态，按授权开放动态 HiDPI、办公键位、指针与电源增强、剪贴板和文件。配对不隐含文件或当前会话权限 |
+| 跨过到期时刻 | 保护已有工作画面及必要支撑，不强拆显示。已接纳且开始的单文件可完成。准备、排队、待确认任务停止，拒绝新文件操作、增强设置和剪贴板收发。主动收回、撤权、目录收窄优先 |
+| 到期冷启动 | 受控基座可达时保留认证、状态、远程激活、撤销、诊断、配置及显示恢复。新会话不提供付费增强，保留官方原有连接途径，明确无头环境可能没有画面 |
+| 远端状态未知 | 提供检查连接和重查，不能推断已到期或解锁。禁止以缓存绕过基座判定 |
 
-## 4. 商业化路径与变现设计
+- 配对、查询、WSS 初始及变更快照统一使用 license_tier、trial_days_remaining、capabilities 与试用期限，绝不向外下发原始码。已认证的配对控制伴侣通过 POST /api/v1/license/activate 透传，显示并锁定目标 Mac。验签、有效期与等级检查、原子落盘完成后才广播 remote_state_sync 的 license_changed 并重查。重复请求幂等，失联先重查；无效码返回 422 LICENSE_KEY_INVALID，拒绝降级，存储失败单独提示，保留既有授权。
+- Windows 新装无本地验签、存码与移除槽位。旧下发缓存确认新快照后清理，唯一手工码或来源不明时由用户指定目标，成功回读前保留可恢复副本。升级失败、切机或回退均不得丢码。同步调整构建公钥检查。
 
-### 4.1 免费/付费功能分层（Freemium + 买断制）
+**B2 · 会话归属与隐私。** Mac 维护画面、数据连接、正在访问文件、剪贴板、权益和结束原因，区分 server_id、client_id、Sunshine UUID 与单次会话身份。设备名只用于展示。启动意图、真实串流和已配对连接可可靠关联后，至多一个控制伴侣能写入当前会话或双向收发文本、图片。未知、待命、仅文件、直连及重连未确认时均不接管。不可凭最近上线或同名推断。
 
-| 功能模块 | Free（引流基础版） | Pro（买断制：建议 ¥48~¥68 / $9.9） |
-| :--- | :--- | :--- |
-| 网络环境体检（IPv6 / Tailscale / Sunshine 状态检测） | 支持 | 支持 |
-| 一键写入 Sunshine 办公优化配置 | 支持 | 支持 |
-| 固定单分辨率基础虚拟屏（如 1080p） | 支持 | 支持 |
-| **动态自适应 HiDPI 虚拟屏（按设备自动无黑边 + 多设备预设）** | 不支持 | **支持** |
-| **Win-to-Mac 键位引擎（Mac 端 B2 办公模式 + 自定义键位方案）** | 基础键位 | **完整办公模式 + 自定义键位方案** |
-| **双向文字/图片剪贴板 + 局域网/IPv6 极速传文件** | 仅纯文本 | **图片 + 大文件拖拽传输** |
-| **离线设备授权数量** | 1 台 Mac + 1 台 Win | 1 台 Mac + 无限控制端 |
+- 写入白名单仅 keymap_mode、keymap_paused、display_scale_mode。缩放与模式按 server_id 记忆，暂停不跨会话，切换设备不串用。结束后清理会话偏好，下一次直连按权益恢复默认会话基线，可用时为 auto 与 uu_office。Mac 只响应远程来源热键。
+- 托盘与会话页共用本机剪贴板开关。切回 Windows 可保持同步，暂停、断流、撤权立即停发停收，恢复不补发。保留三层防循环，排除配对链接及激活码，不广播给其它设备。单独结束视频可保留仍获准的文件任务。撤销特定身份不波及同名设备。
 
-### 4.2 商业演进路线
+**B3 · 指定目录与 4 GiB。** 默认 custom_folder，未选择前没有远端文件访问，旧配对不得自动扩权。每次浏览、预检、读写及提交均校验身份、权益或在传许可、授权根及系统权限。拒绝路径逃逸、逐级符号链接和敏感目录，包括 SunDeck 数据、钥匙串、SSH、GnuPG、AWS。收窄、撤销或本机收回即时取消受影响的流，清理临时文件与过期视图。路径拒绝、系统权限和权益不足分别返回 403 FS_PATH_FORBIDDEN、FS_TCC_PERMISSION_REQUIRED、LICENSE_PRO_REQUIRED，界面提供返回共享根、在 Mac 修复或激活。
 
-1. **阶段一（零服务器成本，现金流验证）**：纯客户端工具买断制。采用 **Ed25519 离线签名 License Key**（类似 Raycast/BetterDisplay 早期模式），无需维护复杂后端与中继带宽，几乎 100% 毛利。
-2. **阶段二（增值 SaaS 订阅）**：针对公司内网屏蔽 Tailscale 或宽带无公网 IPv6 的用户，提供**自建 Headscale/DERP 私有中继加速节点**按月/按年订阅服务，形成持续性 MRR（月度经常性收入）。
+- 新版 /api/v1/fs 接口使用 roots、list、mkdir、stat-batch、upload、download。双向上限取双方协商较小值，最高含 4,294,967,296 字节。超限项可列出并解释禁传。首发采用简单串行文件队列，浏览请求独立。无递归 tree 依赖。
+- 二进制有界流式读写。上传允许准备阶段，边写边校验 SHA-256。下载不预扫整文件，校验长度与源身份、大小和修改时间，处理 Windows 非法与保留名。预检空间及冲突，目标同目录临时写入，提交前复核并原子提交，保留两者不得覆盖并发创建的文件。跳过有独立回执。异常、取消、源变化、断网和磁盘满不提交半文件，重试从头开始。
+- T14 一次切换四入口，移除 Mac 边条及快捷发送、Windows 盲发热键与拖放监听、旧抽屉、收件箱界面和旧文件消息及接口。保留用户已有文件与剪贴板 Blob，不同时公开两套读写路径。
 
----
+**B4 · 混版升级。** 在严格解析前探测协议代际和能力，覆盖旧端不认识探测、首次配对、已配对重连和任一端先升级或回退。必要时由新版一端提示应更新的设备，保留凭据、旧码及文件，不强制重配、不恢复原始码下发。T03 固化探测方式、正反样例、错误与兼容矩阵，T04 双端验证。
 
-## 5. 系统总体技术架构
+**B5 · 可靠收回与显示恢复。** T02 只使用允许的官方管理接口、Prep Commands 和系统只读观察，按版本验证关联、结束和保留配对。关闭应用、数据掉线、虚拟屏消失均不能单独证明视频已结束。只在确认结束后报告成功。
 
-### 5.1 架构拓扑图
+- 本机主动收回先停止相关文件与剪贴板，明确保留长期配对，不锁屏。确认后通知 session_terminated_by_host，控制伴侣抑制自动重连，仅收起关联控制坞及可安全关闭的对应画面，回主控台中性提示。结果未知时明确“数据已停止，画面待确认”，给出复核和手动结束入口。无实证时缩减动作与承诺。通知丢失可重查，旧会话迟到事件无效。
+- 只有开启自动锁屏且最后一路视频确认正常结束才锁一次。重连、重复 Undo、不明结束、本机收回均不锁。幂等释放合成按键和会话电源断言，按有屏、无头和待机策略恢复显示。丢失 Undo、进程异常及看门狗恢复均有验证。不得影响本机物理键盘或无关窗口。
 
-```text
-+--------------------------------------------------+           +------------------------------------------------------+
-|                Windows 控制端                     |           |                  macOS 被控端 (Mac mini)              |
-|                                                  |           |                                                      |
-|  +--------------------+   +-------------------+  |  UDP视频流 |  +--------------------+    +----------------------+  |
-|  |  Moonlight (官方)   | <=======================|===========>|  |  Sunshine (官方)    |    |  SunDeck Mac App     |  |
-|  | (开启原生快捷键捕获  |   | SunDeck Win App   |  |  (已有生态)|  |  (采屏/硬编/注入)   |    |  (Swift 原生常驻进程)  |  |
-|  |  渲染/键鼠直发)      |   | (C++20 + Win32    |  |           |  +---------+----------+    +----------+-----------+  |
-|  +--------------------+   |  + WebView2)      |  |           |            | Prep Commands            ^              |
-|            ^              | - 状态/设置面板    |  |           |            | (env: W/H/FPS)           | Unix Socket  |
-|            |              | - 剪贴板监听       |  |           |            v                          | (IPC)        |
-|            +--------------+ - 文件拖放上传     |  |           |  +--------------------+              |              |
-|                           +---------+---------+  |           |  | sundeck-cli (轻量)  +--------------+              |
-|                                     |            |           |  +--------------------+                              |
-+-------------------------------------|------------+           |                         | 内部核心引擎:               |
-                                      |                        |                         | - CGVirtualDisplay (常驻句柄)|
-                    WSS / HTTPS (TLS + Token)                  |                         | - CGEventTap (B2 键位改写 + |
-                    走 Tailscale / IPv6 / LAN                  |                         |   Cursor Visibility Guard)  |
-                                      +========================|========================>+ - IOKit 防休眠 & 同步服务  |
-                                                               +------------------------------------------------------+
-```
-
-### 5.2 技术选型清单（明确无歧义，供 Code Agent 直接落地）
-
-| 子系统 | 选定技术栈 | 选型理由 |
-| :--- | :--- | :--- |
-| **Mac 端伴侣 (`apps/mac-companion`)** | **Swift 5.10+ / SwiftUI + Objective-C Bridging** | 必须直接调用 `CoreGraphics` 私有 API、`IOKit`、`NSPasteboard`；菜单栏常驻内存占用极低（<30MB） |
-| **Mac 端 CLI 桥接 (`apps/mac-cli`)** | **Swift（极简可执行文件）** | 供 Sunshine `Prep Commands` 调用，毫秒级发送 Unix Domain Socket 指令后立刻退出，避免阻塞 Sunshine 启动流 |
-| **Windows 端伴侣 (`apps/win-companion`)** | **C++20 + CMake + MSVC + 原生 Win32 API + WebView2**（前端 UI：React 19 + TypeScript + Tailwind CSS v4） | 原生 C++ 调用 Win32 `AddClipboardFormatListener` / DPAPI / WIC 编解码与 Edge WebView2（零体积膨胀、100% 商业友好协议），**无任何 `WH_KEYBOARD_LL` / `SendInput` 键盘钩子**，降低杀软/EDR 误报风险；托盘由 Win32 原生承载，设置页由 WebView2 渲染 |
-| **Windows 端 C++ 核心依赖（vcpkg 管理）** | **Boost.Beast**（按需仅引 `boost-beast` + `openssl`，BSL-1.0 / Apache-2.0）、**nlohmann/json**（MIT）、**libsodium**（ISC，Ed25519 验签与 SHA-256）、**spdlog**（MIT）、**webview2**（BSD-3-Clause，动态 `WebView2Loader.dll` 随安装包分发）+ **wil**（MIT）、**Catch2 v3**（BSL-1.0，单元测试） | 全部为商业友好协议，支持双栈 IPv6 与 TLS 证书指纹校验，生态成熟，AI 编写与排错极友好 |
-| **跨端通信协议 (`packages/protocol-schemas`)** | **WebSocket (JSON) + HTTP/1.1 Multipart** | 零外部中间件依赖，天然支持 IPv6 (`[::]:port`) 与 Tailscale (`100.x.y.z:port`)，同时便于未来移动端浏览器直接接入 |
-| **授权验证模块** | **Ed25519 非对称离线签名**（`SUNDECK1.<payload_b64>.<sig_b64>`，买断制 `expires_at: null`） | 客户端内置公钥，Mac 端激活下发与 Win 端 `libsodium` 独立离线验签并用，无服务器依赖 |
-
----
-
-## 6. 核心模块详细技术规格（Code Agent 实现指南）
+## 平台实现
 
 ### 6.1 模块 A：Mac 端动态虚拟屏引擎与 Sunshine 联动（核心难点）
 
@@ -184,7 +131,7 @@ SunDeck 一键配置向导自动向 Sunshine 配置写入全局前置/后置命�
 * **远程光标防消失守护（Cursor Visibility Guard）**：针对 macOS AppKit 在中文输入法选词（1–9）与 `Delete`/`Backspace` 时调用 `setHiddenUntilMouseMoves` 导致 Sunshine 移动鼠标无法恢复光标的系统痛点，在非按键按下态检测到 `CGCursorIsVisible() == false` 且收到 Sunshine `mouseMoved` 时，异步派发 **E2 主策略**（动态读取 `com.apple.dock` 方位，瞬触 Dock 边缘约 15ms 后归位至最新指针位置，唤醒原生满帧光标）；若 E2 后仍不可见（如全屏场景），自动切换 **E3 无焦点点击穿透浮层** 兜底并在打字或系统恢复时立刻隐藏。
 
 #### 2. 键位映射规则与模式设计
-支持通过菜单栏或快捷键（`Ctrl + Alt + K` 循环切换、`Ctrl + Alt + P` 一键暂停/恢复——避开 Moonlight 保留的 `Ctrl + Alt + Shift` 前缀；同时保留全尺寸键盘 `RCtrl + RShift + M / P` 兼容别名）热切换以下三种映射模式：
+直连时支持通过远程快捷键（`Ctrl + Alt + K` 循环切换、`Ctrl + Alt + P` 一键暂停/恢复——避开 Moonlight 保留的 `Ctrl + Alt + Shift` 前缀；同时保留全尺寸键盘 `RCtrl + RShift + M / P` 兼容别名）热切换以下三种映射模式：
 
 | 模式名称 | 映射逻辑 | 适用场景 |
 | :--- | :--- | :--- |
@@ -192,164 +139,13 @@ SunDeck 一键配置向导自动向 Sunshine 配置写入全局前置/后置命�
 | **模式 2：Mac 物理键位对齐模式** | 交换 `LAlt` (`0x3A`) 与 `LCmd` (`0x37`)：`LAlt` → `⌘ Command`（紧邻空格键），`LWin` → `⌥ Option`；不重写 `LCtrl` 组合键 | 熟悉 Mac 键盘物理手感的重度 Mac/终端开发者 |
 | **模式 3：直通模式（Bypass）** | 关闭全部映射，完全保留 Moonlight 原生键位直达 macOS（仅保留热切换与暂停快捷键） | 玩游戏或排查按键冲突 |
 
-#### 3. Mac 端入力配置（`mac_input_config.json`）与 Windows 端定位
-* M3 起彻底移除 `apps/win-companion` 中的本地 `WH_KEYBOARD_LL` / `SendInput` 与 `src/keymap/` 状态机，Windows 端仅保留只读 `FocusMonitor` 供状态感知与同步辅助（`packages/protocol-schemas/keymap.schema.json` 保留作 M2 历史参考）；后续如需在 Win 端切换键位模式，改由 M3 TLS 通道远程通知 Mac B2 引擎；
-* Mac 端 `apps/mac-companion` 通过 `~/Library/Application Support/SunDeck/mac_input_config.json` 原子持久化 `activeMode`、`interceptAltTab`、`terminalBypassEnabled`、`cursorGuardEnabled` 与 `terminalBundleIDs`。
 
----
+本机偏好仅持久化终端、指针及本机设置。控制伴侣按 server_id 记忆缩放和键位，暂停只对本次会话有效。仅有启动意图、配对、焦点或最近在线记录时不得接管。
 
-### 6.3 模块 C：跨设备加密同步协议（双向剪贴板 + 文件传输）
+## 验证
 
-Mac 端伴侣默认监听双栈端口（`[::]:48100`，独立于 Sunshine 默认 `47984–48010` 端口段，同时接受 IPv4/Tailscale 与 IPv6 连接；端口可配置）。
+只测用户可观察的行为、线上的消息、文件结果和系统副作用，不绑定私有实现或视图结构。采用两处自动化边界和独立真机验收。协议样例是这两端共享的输入。
 
-#### 1. 安全配对与鉴权（携带指纹配对串 + 静默 TOFU + 严格 Pinning）
-* **首次配对**：Mac 端生成 6 位随机 PIN 码（有效期 5 分钟）、自签名 TLS 证书指纹（`cert_sha256`）及一键配对串/二维码（`sundeck://pair?host=<ip>&port=48100&pin=<6位>&fp=<64位小写Hex>`）。
-  * 使用一键配对串或扫码时，Windows 端在发起 `POST /api/v1/pair` 前即预检对端证书指纹是否与 `fp` 一致。
-  * 手动输入 IP（Tailscale IP 或 IPv6）与 6 位 PIN 码时，首次配对请求通过静默 TOFU 捕获并绑定服务端证书指纹。
-  * 配对成功换取长期 `Bearer Token`（256-bit 随机串），Windows 端使用 DPAPI 持久化保存 `Token` 与 `cert_sha256`；若 Mac 端已激活授权，配对响应同时下发已签名 License 原件。
-* **后续通信**：所有 WebSocket 与 HTTP 请求均须携带 `Authorization: Bearer <token>`，强制 TLS 1.2+ 加密并**严格校验已绑定的 `cert_sha256`（Certificate Pinning）**，不匹配即中止连接，防止中间人攻击。
-
-#### 2. 双向剪贴板同步（WebSocket: `wss://<host>:48100/api/v1/ws`）
-* **强制双层防死循环机制**：
-  * Mac 端每 300ms 轮询 `NSPasteboard.general.changeCount`；Windows 端在隐藏消息窗口中注册 `AddClipboardFormatListener` 接收 `WM_CLIPBOARDUPDATE` 事件。
-  * **第 1 层（规范化内容哈希）**：写入系统剪贴板前，计算内容的 `SHA-256`（文本统一 `\r\n`→`\n`）存入 `lastReceivedHash`；本地监听触发时，若新内容哈希等于 `lastReceivedHash`，则忽略不上报。
-  * **第 2 层（系统写回序列号抑制）**：写入后分别记录 Mac `NSPasteboard.general.changeCount` 与 Windows `GetClipboardSequenceNumber()`（配合写回锁标记），直接丢弃由本进程写回触发的变更事件，彻底消除 Windows DIB ↔ macOS PNG 重编码导致的哈希漂移循环；多端转发时服务端同时排除 `origin_device_id`。
-* **消息体定义**（图片统一走 HTTP Blob 引用，不再走 WebSocket 内联 Base64）：
-
-```json
-// 文本剪贴板同步
-{
-  "type": "clipboard_sync",
-  "id": "uuid-v4",
-  "mime": "text/plain",
-  "sha256": "e3b0c442...",
-  "payload_utf8": "需要同步的文本内容",
-  "timestamp": 1732500000
-}
-
-// 图片剪贴板同步（限制单张 <= 10 MiB，统一先 POST /api/v1/blobs 上传再发引用 URL）
-{
-  "type": "clipboard_sync",
-  "id": "uuid-v4",
-  "mime": "image/png",
-  "sha256": "9f86d081...",
-  "file_url": "/api/v1/blobs/9f86d081...",
-  "size_bytes": 420150,
-  "timestamp": 1732500005
-}
-```
-
-#### 3. 极速文件传输（HTTP Multipart）
-* **上传接口**：`POST /api/v1/files/upload`（流式写入临时文件，默认单文件上限 **4 GiB / `4294967296` 字节**，带 **URL Percent-Encoded UTF-8** 的 `X-File-Name` 与 `X-File-SHA256` 校验头）。
-* **落盘策略**：默认保存到 Mac 端 `~/Downloads/SunDeckInbox/`，同名文件采用**自动编号不覆盖**（如 `report (1).pdf`）并通过临时文件 + SHA-256 校验 + 原子 `rename(2)` 提交；保存完毕后在 Mac 端可选触发系统通知或自动在 Finder 中高亮该文件。
-* **Windows 端交互**：支持将文件拖拽到 SunDeck 设置页 / 悬浮胶囊小窗，或通过托盘文件选择器及可选全局快捷键（默认关闭，开启后在资源管理器选中文件按 `Ctrl+Alt+U` 一键发送至 Mac）。
-
----
-
-### 6.4 模块 D：小白一键配置向导与网络体检
-
-Mac 端与 Windows 端启动后均提供**四步式 Onboarding 检查清单**，将配置失败率降到最低：
-
-1. **环境检测**：
-   * Mac 端检查：是否安装 Sunshine、是否授予“屏幕录制”与“辅助功能”权限（提供一键跳转 `x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`）。
-   * 网络检测：读取本机网卡，自动识别是否具备**公网单播 IPv6 地址**（排除 `fe80::` 链路本地与 `fc00::/7` 内网地址）以及 **Tailscale 虚拟网卡 (`100.64.0.0/10`)**，一键复制可用连接地址或生成配对二维码。
-2. **一键写入办公预设**：
-   * 备份原有 `sunshine.conf` 为 `sunshine.conf.bak`。
-   * 自动注入推荐参数：启用硬件编码（VideoToolbox）、开启 `YUV 4:4:4` 支持、绑定 `sundeck-cli` 到全局 `Prep Commands`，并引导重启 Sunshine 生效。
-
----
-
-### 6.5 模块 E：Ed25519 离线授权与跨端分发规格
-
-* **单行文本 Key 格式**：`SUNDECK1.<payload_b64>.<sig_b64>`
-  * `payload_b64`：UTF-8 JSON 授权载荷（遵循 `packages/protocol-schemas/license.schema.json`）的无填充 URL-safe Base64 编码；买断制永久授权 `expires_at` 固定为 `null`。
-  * `sig_b64`：使用授权私钥对 ASCII 字符串 `"SUNDECK1." + payload_b64` 计算 Ed25519 签名所得 64 字节原始签名的无填充 URL-safe Base64 编码（固定 86 字符）。
-* **跨端激活与离线校验**：
-  * **Mac 端主激活与下发**：Mac 端导入 Key 并验签持久化后，在 `POST /api/v1/pair` 与 `GET /api/v1/status` 响应的 `license_key` 字段下发已签名 License 原件。
-  * **Windows 端独立验签与本地缓存**：Windows 端内置同一 Ed25519 公钥，收到下发原件后通过 `libsodium`（`crypto_sign_verify_detached`）独立验签，通过后加密缓存至本地（即使处于完全离线/未连 Mac 状态，仍可本地解锁 Pro 完整办公键位模式）。
-  * **Win 端手动导入入口**：Windows 设置页保留手动粘贴 `SUNDECK1.<payload_b64>.<sig_b64>` 的入口，复用同一套 `libsodium` 离线验签与持久化逻辑。
-
----
-
-## 7. MVP 分阶段迭代规划与验收标准（DoD）
-
-建议 Code Agent 严格按照以下 4 个里程碑分步开发与自测，禁止一次性跨模块堆砌代码：
-
-### Milestone 1：Mac 端虚拟屏引擎 + CLI 联动（核心验证）
-* **交付物**：`apps/mac-companion`（最小菜单栏 App）+ `apps/mac-cli`。
-* **验收标准（DoD）**：
-  1. 运行 `sundeck-cli session start`（传入 `SUNSHINE_CLIENT_WIDTH=2560 SUNSHINE_CLIENT_HEIGHT=1600 SUNSHINE_CLIENT_FPS=60`），在 macOS“系统设置 -> 显示器”中可见新增一块名为 `SunDeck Virtual Display` 的 HiDPI 虚拟屏且为主屏。
-  2. 运行 `sundeck-cli session stop`，虚拟屏 1 秒内 cleanly 销毁。
-  3. 强制 `kill -9` 杀掉 Mac Companion 进程，虚拟屏自动消失，物理显示器（若有）无黑屏异常。
-  4. 挂入真机 Sunshine `Prep Commands` 后，使用 Windows / iOS / 鸿蒙任一设备连接 Moonlight，均可全屏无黑边显示。
-
-### Milestone 2：Win-to-Mac 键位映射引擎与远程光标防消失守护（方案 B2）
-* **交付物**：`apps/mac-companion`（B2 原生 `CGEventTap` 键位引擎 + 远程光标防消失守护 + 菜单栏热切换 UI + XCTest）+ `apps/win-companion`（C++20 伴侣底座与 Catch2 测试基线）。
-* **验收标准（DoD）**：
-  1. 当 Windows 焦点在记事本/桌面时，按 `Win` 键正常弹出开始菜单，`Ctrl+C/V` 正常工作；Mac 本机物理键盘不受 B2 引擎任何干扰。
-  2. Windows 侧开启 Moonlight 原生“捕获系统快捷键”并聚焦 `Moonlight.exe` 后，按 `LWin` 不弹出 Windows 开始菜单，Mac 端正常触发 `Command`（如 `LWin+Space` 呼出 Spotlight）。
-  3. 开启 `UU 办公习惯模式` 后，在 Moonlight 窗口内按 `LCtrl+A/C/V/X/Z/S/F/W/T/R/N/P`（含 `LCtrl+Shift+*`）与 `LCtrl+Y`（重做），Mac 端准确执行对应 `Cmd` 快捷键；`LCtrl+Tab` 保持原生切标签页，`LAlt+Tab` 连续切换 Mac 应用；终端类 App（`Terminal` / `iTerm2` 等）自动直通不误伤，`RCtrl+C` 保留原生 `SIGINT`。
-  4. 持续按住 `LCtrl` 切出 Moonlight（`Ctrl+Alt+Shift+Z` 或切本地窗口）、断连或切换模式时，无卡键现象。
-  5. 开启“Remote Cursor Guard”后，在 Mac 端切换中文输入法打字、按 `1/2/3/4` 选词或按 `Delete` 隐藏光标后，轻移鼠标即刻恢复可见，无需手动移至 Dock 栏。
-
-### Milestone 3：双向剪贴板 + 文件直传 + 安全配对
-* **交付物**：Mac 同步服务端 + Win 同步客户端 + TLS/Token 配对流程。
-* **验收标准（DoD）**：
-  1. 通过 Tailscale IP 或公网 IPv6 完成 6 位 PIN 码配对。
-  2. Windows 复制一段中文文本或截图，1 秒内在 Mac 端按 `Cmd+V` 可直接粘贴；反之亦然，且无无限循环触发日志。
-  3. 从 Windows 拖拽一个 50MB 的文件到 SunDeck 窗口，成功传输至 Mac `~/Downloads/SunDeckInbox/` 且 SHA-256 校验一致。
-
-### Milestone 4：配置向导、防休眠与商业化底座
-* **交付物**：Mac/Win Onboarding 体检界面、IOKit 防休眠断言、Ed25519 离线授权验证接口。
-* **验收标准（DoD）**：
-  1. 全新 Mac mini 环境下，向导能准确识别缺失权限、IPv6/Tailscale 状态，并一键无损写入 Sunshine `Prep Commands`。
-  2. 远程会话期间执行 `pmset -g assertions`，能明确看到 SunDeck 持有的防休眠断言；断开后断言消失。
-  3. 离线 License 校验模块通过单元测试（有效 Key 解锁 Pro、过期/篡改 Key 降级 Free）。
-
----
-
-## 8. 推荐仓库目录规范与 Code Agent 开发守则
-
-### 8.1 Monorepo 目录结构
-
-```text
-sundeck/
-├── docs/
-│   ├── SunDeck_PRD.md              # 本文档
-│   └── PROTOCOL.md                 # WebSocket & HTTP 接口详细规范
-├── packages/
-│   └── protocol-schemas/           # 跨端共享的 JSON Schema (IPC, Clipboard, Keymap, License)
-├── apps/
-│   ├── mac-companion/              # Swift / SwiftUI (Xcode Project / SwiftPM)
-│   │   ├── Bridge/                 # CGVirtualDisplayPrivate.h + Bridging Header
-│   │   ├── Core/
-│   │   │   ├── VirtualDisplay/     # 虚拟屏生命周期与 HiDPI 计算
-│   │   │   ├── IPC/                # Unix Domain Socket Server
-│   │   │   ├── Power/              # IOKit 防休眠管理
-│   │   │   ├── Sunshine/           # sunshine.conf 解析、备份与写入
-│   │   │   ├── SyncServer/         # WebSocket 剪贴板 + HTTP 文件上传服务
-│   │   │   └── License/            # Ed25519 离线授权验证、持久化与接口下发
-│   │   └── UI/                     # MenuBarExtra + Onboarding 向导视图
-│   ├── mac-cli/                    # 极简 Swift CLI (sundeck-cli)，仅负责发 IPC
-│   └── win-companion/              # C++20 + CMake + vcpkg + Win32 + WebView2
-│       ├── CMakeLists.txt
-│       ├── vcpkg.json              # 依赖清单（boost-beast, openssl, nlohmann-json, libsodium, spdlog, webview2, wil, catch2）
-│       ├── src/
-│       │   ├── main.cpp            # WinMain + 系统托盘 + 隐藏消息窗口
-│       │   ├── hook/               # 只读 FocusMonitor (SetWinEventHook 检测 Moonlight.exe 焦点)
-│       │   ├── clipboard/          # Win32 WM_CLIPBOARDUPDATE 监听、WIC 编解码与防死循环
-│       │   ├── sync/               # TLS WebSocket/HTTP 客户端、Pinning/TOFU、DPAPI 与流式上传
-│       │   ├── license/            # libsodium Ed25519 离线授权校验 (M4)
-│       │   └── ui/                 # WebView2 宿主窗口、悬浮拖放窗与 Explorer 选定读取
-│       ├── tests/                  # Catch2 (v3) 同步协议、Pinning、防死循环与离线授权单元测试
-│       └── frontend/               # React + TypeScript + Tailwind CSS v4 配置与悬浮窗 UI
-└── scripts/
-    ├── build-mac.sh                # 打包 .app / 签名 / 公证脚本
-    └── build-win.ps1               # CMake Release 构建 + Inno Setup / MSIX 打包脚本
-```
-
-### 8.2 给 Code Agent 的执行铁律
-1. **严格隔离 GPL**：任何时候不得下载、引用或复制 Sunshine/Moonlight 源码到本仓库中；Windows 端禁止引入 GPL/LGPL 开源版 Qt。
-2. **配置修改必备份**：Mac 端修改任何 Sunshine 配置文件前，必须先执行原子备份（`sunshine.conf.bak`），并使用临时文件 + `rename` 原子替换，防止配置损坏导致用户失联。
-3. **日志可观测性**：Mac 与 Win 两端均需将结构化日志输出到本地文件（`~/Library/Logs/SunDeck/` 与 `%LOCALAPPDATA%\SunDeck\logs\`），并脱敏处理 Token 与剪贴板敏感正文，便于远程排错。
-4. **单步验证原则**：每完成一个 Milestone，必须提供对应的本地模拟测试脚本或单元测试（如在无真机 Sunshine 时，直接通过命令行环境变量调用 `sundeck-cli --strict` 完成端到端验证；Windows 端用 Catch2 v3 验证键位状态机与离线授权逻辑）。
+1. **Mac CLI 与真实 TLS/WSS SyncServer**。沿用 Swift 的 SyncServerIntegrationTests、RemoteControlAndScaleTests，在隔离目录以实际监听器、受控时间、显示驱动替身和 CLI 客户端参数验证。覆盖横竖屏、B2、首次配对与重连、两个控制伴侣、直连、跨日和第八天冷启动、验签与落盘失败、混版、撤权、路径与所有文件响应、断流乱序及锁屏次数。验证合法与非法消息及授权载荷符合相应代际 Draft 2020-12 Schema。
+2. **Windows 控制伴侣与原生窗口桥接**。沿用 Catch2 v3 的 SyncClientServiceTests、SyncHttpClientTests、FloatingDockLayoutTests 及前端 Node 状态测试。使用回环 TLS 对端验证指纹、协议、迁移、多 Mac、剪贴板防循环和防泄露、队列、隐藏与焦点请求、日志脱敏。双向验证零字节、4 GiB、上限加一、长中文名、重名并发、异型冲突、源目标变化、空间不足、撤权与中断清理。大文件实际字节另用真机验证。
+3. **同一对候选包真机验收**。Mac 有屏与无头、Windows A/B 与真实 WebView2、iPad 和宣称支持的直连组合。覆盖首次工作、次日回连、同名撤权、LAN → 热点实测中继 → LAN、路由与 packetsize 恢复、双屏 125% / 150% / 200% DPI、Alt+Tab 和输入焦点、HUD、图片与文件实传、混版升级与回退、远程激活、断流与物理显示恢复。记录系统、上游版本、构建、预期、实际、脱敏证据及恢复结果。原型、模拟或历史通过记录不能代替真机证据。

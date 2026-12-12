@@ -19,22 +19,11 @@ openssl pkey -in sundeck_prod_private.pem -pubout -outform DER | tail -c 32 | xx
 
 ---
 
-## 2. 替换双端公钥并校验一致性
+## 2. 第二代协议的发版检查
 
-### 方式 A：源码替换（正式发版推荐）
-将 64 位小写公钥 Hex 同步更新至以下两处：
-1. Mac 端：`apps/mac-companion/Core/License/Ed25519LicenseVerifier.swift` → `defaultPublicKeyHex`
-2. Win 端：`apps/win-companion/src/license/LicenseVerifier.hpp` → `kDefaultPublicKeyHex`
+只有受控基座验签。将生产公钥配置在 `apps/mac-companion/Core/License/Ed25519LicenseVerifier.swift`，打包前检查长度、格式并排除测试密钥。控制伴侣构建不依赖授权公钥。签名步骤仅适用于已通过验收的同代候选，文中的 beta 版本号为历史示例。
 
-随后执行一致性检查与双端回归：
-```bash
-python3 scripts/verify-license-pubkey-sync.py
-```
-
-### 方式 B：Windows 构建期临时覆盖（CI / 灰度发版）
-Windows 端支持通过 CMake 参数 `-DSUNDECK_LICENSE_PUBKEY_HEX=<64-hex>` 或同名环境变量覆盖默认公钥。两者都设置时，CMake 参数优先。
-
----
+升级前保存配对、旧码、已有文件和配置备份。任一端先升级时暂停不兼容业务并提示另一端更新。若需恢复，核对用户后续修改，成组恢复已验证版本，禁止单独重开旧文件接口。保留原收件箱内容与剪贴板 Blob。未确认目标 Mac 激活成功前保留可恢复副本。中间构建不得对外发布，真机缺项见[验证记录](baseline/verification.md)。
 
 ## 3. 离线签发 `SUNDECK1` Pro 授权码
 
@@ -52,7 +41,7 @@ Windows 端支持通过 CMake 参数 `-DSUNDECK_LICENSE_PUBKEY_HEX=<64-hex>` 或
     "max_controllers": null
   }
   ```
-- 激活后，Mac 端通过配对/状态接口自动同步给已配对的 Windows 端，双端分别使用本地原生加密库（Mac `CryptoKit` / Win `libsodium`）独立验签。
+- 已认证的控制伴侣只向确认的目标 Mac 透传一次激活请求。Mac 在验签、检查等级与有效期及原子落盘后广播权益变更。配对、状态及 WSS 快照均不含原始码。
 
 ---
 
