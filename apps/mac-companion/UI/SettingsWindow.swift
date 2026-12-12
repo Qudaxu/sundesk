@@ -304,6 +304,26 @@ private struct PairingSettingsView: View {
     @State private var liveSunshineDevices: [SunshineRecognizedDevice]?
     @State private var isPollingSunshineDevices = false
     @State private var deviceActionFeedback: String?
+    @State private var pendingRemoval: DeviceRemoval?
+
+    private enum DeviceRemoval {
+        case companion(PairedClientSummary)
+        case moonlight(name: String, id: String)
+
+        var name: String {
+            switch self {
+            case .companion(let client): return client.clientName
+            case .moonlight(let name, _): return name
+            }
+        }
+
+        var id: String {
+            switch self {
+            case .companion(let client): return client.id
+            case .moonlight(_, let id): return id
+            }
+        }
+    }
     private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     private var lang: SunDeckResolvedLanguage { model.languagePreference.resolve() }
@@ -323,18 +343,12 @@ private struct PairingSettingsView: View {
         )
     }
 
-    private var resolvedDevices: [RecognizedDevicePairingStatus] {
-        let sunshineDevices = liveSunshineDevices ?? model.diagnostics.configAudit.recognizedDevices
-        return DevicePairingStatusResolver.resolve(
-            sunshineDevices: sunshineDevices,
-            pairedClients: model.syncState.pairedClients,
-            connectedClientIds: model.syncState.connectedClientIds
-        )
+    private var sunshineDevices: [SunshineRecognizedDevice] {
+        liveSunshineDevices ?? model.diagnostics.configAudit.recognizedDevices
     }
 
     var body: some View {
-        let devices = resolvedDevices
-        return VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 18) {
             Text(t("Device Pairing", zh: "设备配对"))
                 .font(.system(size: 17, weight: .semibold))
 
@@ -414,7 +428,7 @@ private struct PairingSettingsView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(t("Paired Moonlight & Companion Devices", zh: "已配对的 Moonlight 与伴侣设备"))
+                    Text(t("Authorized SunDeck Companions", zh: "已授权的 SunDeck 伴侣"))
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
                     Button(t("Refresh", zh: "刷新")) {
@@ -427,26 +441,40 @@ private struct PairingSettingsView: View {
                     .foregroundStyle(SDTheme.accent)
                 }
 
-                if devices.isEmpty {
-                    SDSurfaceGroup {
-                        Text(t("No Moonlight or Windows Companion devices paired yet.", zh: "尚未配对任何 Moonlight 或伴侣设备"))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                            .padding(14)
-                    }
+                let companions = model.syncState.pairedClients
+                if companions.isEmpty {
+                    noDevices(t("No companions authorized.", zh: "尚未授权伴侣。"))
                 } else {
                     SDSurfaceGroup {
-                        ForEach(Array(devices.enumerated()), id: \.element.id) { idx, item in
-                            if idx > 0 { SDDivider() }
-                            unifiedDeviceRow(item)
+                        ForEach(Array(companions.enumerated()), id: \.element.id) { index, client in
+                            if index > 0 { SDDivider() }
+                            let online = model.syncState.connectedClientIds.contains(client.id)
+                            pairedDeviceRow(
+                                name: client.clientName, id: client.id,
+                                status: online ? t("Connected", zh: "已连接") : t("Offline", zh: "离线"),
+                                action: t("Revoke Access", zh: "撤销授权"), removal: .companion(client))
                         }
                     }
-                    Text(t(
-                        "Note: Removing this Mac inside Moonlight does not notify Sunshine. Unpair stale Moonlight entries here before re-pairing the same device.",
-                        zh: "提示：在 iPad/Moonlight 端删除主机不会自动通知 Sunshine。同一设备重新配对前，请先在此处点击「移除 Moonlight」清理旧记录。"
-                    ))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Sunshine Screen Pairings", zh: "Sunshine 画面配对"))
+                    .font(.system(size: 13, weight: .semibold))
+
+                if sunshineDevices.isEmpty {
+                    noDevices(t("No Moonlight pairings found.", zh: "尚未找到 Moonlight 画面配对。"))
+                } else {
+                    SDSurfaceGroup {
+                        ForEach(Array(sunshineDevices.enumerated()), id: \.offset) { index, device in
+                            if index > 0 { SDDivider() }
+                            pairedDeviceRow(
+                                name: device.name, id: device.uuid,
+                                status: t("Moonlight", zh: "Moonlight"),
+                                action: t("Remove Pairing", zh: "移除配对"),
+                                removal: device.uuid.map { .moonlight(name: device.name, id: $0) })
+                        }
+                    }
                 }
 
                 if let deviceActionFeedback {
@@ -455,6 +483,15 @@ private struct PairingSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        }
+        .alert(t("Remove Device Access?", zh: "移除此设备的访问权限？"), isPresented: Binding(
+            get: { pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { removal in
+            Button(t("Cancel", zh: "取消"), role: .cancel) {}
+            Button(t("Remove", zh: "移除"), role: .destructive) { removeDevice(removal) }
+        } message: { removal in
+            Text(removalNotice(removal))
         }
         .onAppear {
             delegate.refreshSyncState()
@@ -474,88 +511,75 @@ private struct PairingSettingsView: View {
         }
     }
 
-    private func unifiedDeviceRow(_ item: RecognizedDevicePairingStatus) -> some View {
-        let matchedCompanion = model.syncState.pairedClients.first { client in
-            client.clientName.trimmingCharacters(in: .whitespacesAndNewlines)
-                .caseInsensitiveCompare(item.name.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+    private func noDevices(_ message: String) -> some View {
+        SDSurfaceGroup {
+            Text(message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .padding(14)
         }
+    }
 
-        let badge: (label: String, color: Color) = {
-            switch item.sunDeckState {
-            case .pairedConnected:
-                return (t("Companion · Online", zh: "伴侣已配对 · 在线"), SDTheme.success)
-            case .pairedOffline:
-                return (t("Companion · Offline", zh: "伴侣已配对 · 离线"), SDTheme.accent)
-            case .unpaired:
-                return (t("Moonlight Only", zh: "仅 Moonlight"), .secondary)
-            }
-        }()
-
-        return HStack(spacing: 10) {
+    private func pairedDeviceRow(
+        name: String, id: String?, status: String, action: String, removal: DeviceRemoval?
+    ) -> some View {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
+                Text(name)
                     .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                HStack(spacing: 6) {
-                    Text(item.recognizedBySunshine
-                         ? t("Moonlight Paired", zh: "Sunshine 已配对")
-                         : t("Pending Moonlight Stream", zh: "待首次 Moonlight 串流"))
-                        .font(.system(size: 11))
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                if let id {
+                    Text(id)
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Text("·")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Text(badge.label)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(badge.color)
+                        .textSelection(.enabled)
                 }
             }
             Spacer()
-            HStack(spacing: 10) {
-                if item.recognizedBySunshine && !item.sunshineUUIDs.isEmpty {
-                    Button(t("Unpair Moonlight", zh: "移除 Moonlight")) {
-                        unpairMoonlightDevice(item)
-                    }
+            if let removal {
+                Button(action) { pendingRemoval = removal }
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(SDTheme.danger)
-                }
-                if let client = matchedCompanion {
-                    Button(t("Revoke Companion", zh: "撤销伴侣")) {
-                        delegate.revokePairedClient(clientId: client.id)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(SDTheme.danger)
-                }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    private func unpairMoonlightDevice(_ item: RecognizedDevicePairingStatus) {
-        let uuids = item.sunshineUUIDs
-        guard !uuids.isEmpty else { return }
+    private func removalNotice(_ removal: DeviceRemoval) -> String {
+        let impact: String
+        switch removal {
+        case .companion:
+            impact = t(
+                "Disconnects this companion and stops its file and clipboard access. Sunshine screen pairing stays available.",
+                zh: "将断开此伴侣并停止其文件及剪贴板访问。Sunshine 画面配对仍可使用。")
+        case .moonlight:
+            impact = t(
+                "Removes Sunshine authorization for this Moonlight device. SunDeck companion authorization stays available.",
+                zh: "将移除此 Moonlight 设备的 Sunshine 画面配对。SunDeck 伴侣授权仍可使用。")
+        }
+        return "\(removal.name)\n\(removal.id)\n\n\(impact)"
+    }
+
+    private func removeDevice(_ removal: DeviceRemoval) {
         deviceActionFeedback = nil
-        Task { @MainActor in
-            var lastError: String?
-            for uuid in uuids {
-                if case .failure(let err) = await delegate.sunshineAPIClient.unpairClient(uuid: uuid) {
-                    lastError = err.error.message
+        switch removal {
+        case .companion(let client):
+            delegate.revokePairedClient(clientId: client.id)
+        case .moonlight(let name, let id):
+            Task { @MainActor in
+                switch await delegate.sunshineAPIClient.unpairClient(uuid: id) {
+                case .failure(let error):
+                    deviceActionFeedback = error.error.message
+                case .success:
+                    deviceActionFeedback = t("Removed \(name) from Sunshine.", zh: "已从 Sunshine 移除「\(name)」。")
                 }
+                delegate.refreshDiagnostics()
+                refreshSunshineClientsIfNeeded(force: true)
             }
-            if let lastError {
-                deviceActionFeedback = lastError
-            } else {
-                deviceActionFeedback = t(
-                    "Removed \"\(item.name)\" from Sunshine.",
-                    zh: "已从 Sunshine 移除「\(item.name)」。"
-                )
-            }
-            delegate.refreshDiagnostics()
-            refreshSunshineClientsIfNeeded(force: true)
         }
     }
 
@@ -766,7 +790,8 @@ private struct FilesClipboardSettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(t("Bidirectional Clipboard Sync", zh: "双向剪贴板同步"))
                             .font(.system(size: 13, weight: .medium))
-                        Text(t("Sync text and screenshots automatically between Mac and Windows", zh: "自动在 Mac 与 Windows 之间同步文本与截图"))
+                        Text(t("Sync text and screenshots with the confirmed companion. If the session is unknown, reconnect from the companion to verify it.",
+                               zh: "仅与已确认的伴侣同步文本与截图。会话归属不明时，请在伴侣端重新连接以核实。"))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
