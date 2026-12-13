@@ -49,9 +49,9 @@
 | POST stat-batch | StatBatch | Entries，按请求顺序 |
 | POST mkdir | Mkdir | Entry |
 | POST download | Download | application/octet-stream，Content-Length 与 revision 对应的长度一致 |
-| POST upload | X-SunDeck-Metadata 为 Upload 的 UTF-8 JSON 经无填充 base64url 编码，正文为原始字节。初次提交附 X-SunDeck-Require-Absent: 1，提交时若同名出现则返回 FS_CONFLICT | Receipt，completed |
+| POST upload | X-SunDeck-Metadata 为 Upload 的 UTF-8 JSON 经无填充 base64url 编码，正文为原始字节。对预检确认空闲或用户已核对的新名称附 X-SunDeck-Require-Absent: 1，提交时若同名出现则返回 FS_CONFLICT | Receipt，completed |
 
-双向取协商较小值，上限含 4 GiB。请求、流和提交复核权限。到期保护已有画面与已接纳且开传的单文件，拒绝准备、排队、待确认及新操作。收回、撤权或范围收窄优先，取消流、删除临时文件、清空视图。下载前后核对源身份、大小与修改时间。上传边写边验长度和 SHA-256。预检空间，同目录临时写后原子提交。默认保留两者，明确覆盖须复核 revision。共享根或授权发生变化时，基座通过已认证 WSS 向受影响设备发送 `file_access_changed`（包含 `server_id`），控制伴侣清空该设备的过期文件视图并重新取根。视频状态变化不触发此消息。跳过在本地记录 skipped 回执，无网络写入。失败从头重试。旧 files 路由、file_offer 和 file_transfer_ack 停用，保留剪贴板 Blob。
+双向取协商较小值，上限含 4 GiB。请求、流和提交复核权限。到期保护已有画面与已接纳且开传的单文件，拒绝准备、排队、待确认及新操作。收回、撤权或范围收窄优先，取消流、删除临时文件、清空视图。下载前后核对源身份、大小与修改时间。上传边写边验长度和 SHA-256。预检空间，同目录临时写后原子提交。默认保留两者。编号预览的目标已存在时重新进入待确认。协议保留带 revision 的明确覆盖请求，当前实现仍拒绝覆盖。共享根或授权发生变化时，基座通过已认证 WSS 向受影响设备发送 `file_access_changed`（包含 `server_id`），控制伴侣清空该设备的过期文件视图并重新取根。视频状态变化不触发此消息。跳过在本地记录 skipped 回执，无网络写入。失败从头重试。旧 files 路由、file_offer 和 file_transfer_ack 停用，保留剪贴板 Blob。
 
 ## 错误与复跑
 
