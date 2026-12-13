@@ -235,11 +235,18 @@ public final class SyncServer: @unchecked Sendable {
     private var portConflictError: String?
     private var connections: [UUID: SyncConnectionSession] = [:]
     private var recentFiles: [ReceivedFileRecord] = []
+    private var localActivity = LocalActivity()
     private var remoteDataPaused = false
     private var remoteDataGeneration: UInt64 = 0
     private var pingTimer: DispatchSourceTimer?
     private var lastSweepAt = Date()
     private var lastBroadcastHostState: RemoteHostState?
+
+    private struct LocalActivity: Equatable {
+        var viewingClientId: String?
+        var videoStatusUnverified = false
+        var clipboardClientId: String?
+    }
 
     private struct SessionResult {
         let connectionId: UUID
@@ -357,6 +364,7 @@ public final class SyncServer: @unchecked Sendable {
         pingTimer = nil
         let activeSessions = Array(connections.values)
         connections.removeAll()
+        localActivity = LocalActivity()
         isListening = false
         lock.unlock()
 
@@ -548,6 +556,7 @@ public final class SyncServer: @unchecked Sendable {
         let activeSessions = connections.values.filter { $0.isWebSocketActive }
         let wsCount = activeSessions.count
         let connectedIds = Set(activeSessions.compactMap { $0.authenticatedClientId })
+        let activity = localActivity
         let files = recentFiles
         let inbox = config.inboxPath
         lock.unlock()
@@ -561,6 +570,9 @@ public final class SyncServer: @unchecked Sendable {
             remoteDataPaused: dataPaused,
             connectedClientCount: wsCount,
             connectedClientIds: connectedIds,
+            viewingClientId: activity.viewingClientId,
+            videoStatusUnverified: activity.videoStatusUnverified,
+            clipboardClientId: activity.clipboardClientId,
             pairedClients: paired,
             activePin: pinState.pin,
             pinExpiresAt: pinState.expiresAt,
@@ -687,6 +699,7 @@ public final class SyncServer: @unchecked Sendable {
         let existed = connections.removeValue(forKey: id)
         lock.unlock()
         if existed != nil && wasWebSocketActive {
+            updateLocalActivity()
             emitSnapshot()
         }
     }
@@ -850,6 +863,7 @@ public final class SyncServer: @unchecked Sendable {
     // MARK: - Clipboard Exchange
 
     private func refreshClipboardDelivery() {
+        defer { updateLocalActivity() }
         let owner = clipboardAccessError() == nil ? confirmedClipboardOwner() : nil
         guard clipboardDelivery?.connectionId != owner?.id else { return }
 
@@ -869,6 +883,22 @@ public final class SyncServer: @unchecked Sendable {
                 self.handleLocalClipboardChange(payload)
             }
         }
+    }
+
+    /// Called on the network queue. Publish only identities that still have an active transport.
+    private func updateLocalActivity() {
+        lock.lock()
+        let activeResults = sessionResults.filter { connections[$0.connectionId]?.isWebSocketActive == true }
+        let confirmed = activeResults.first { $0.state.status == .confirmed }
+        let next = LocalActivity(
+            viewingClientId: confirmed?.state.identity.clientId,
+            videoStatusUnverified: activeResults.contains { $0.state.status == .unknown },
+            clipboardClientId: clipboardDelivery.flatMap { connections[$0.connectionId]?.authenticatedClientId }
+        )
+        let changed = next != localActivity
+        localActivity = next
+        lock.unlock()
+        if changed { emitSnapshot() }
     }
 
     private func confirmedClipboardOwner() -> SyncConnectionSession? {

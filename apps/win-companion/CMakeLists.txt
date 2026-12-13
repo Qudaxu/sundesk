@@ -24,6 +24,7 @@ add_library(sundeck_sync_core STATIC
     src/setup/MoonlightPresetLogic.cpp
     src/setup/TailscaleStatusParser.cpp
     src/sync/CertPinning.cpp
+    src/sync/FileBrowseProtocol.cpp
     src/sync/FileDownloadReceiver.cpp
     src/sync/FileTransferQueue.cpp
     src/sync/FsTransferFile.cpp
@@ -55,6 +56,7 @@ add_executable(sundeck_win_tests
     tests/CertPinningTests.cpp
     tests/ClipboardAntiLoopTests.cpp
     tests/EndpointSelectorTests.cpp
+    tests/FileBrowseProtocolTests.cpp
     tests/FileDownloadReceiverTests.cpp
     tests/FileTransferQueueTests.cpp
     tests/FsTransferFileTests.cpp
@@ -86,6 +88,7 @@ if(WIN32)
     find_package(boost_beast CONFIG REQUIRED)
     target_sources(sundeck_win_tests PRIVATE
         tests/CredentialStoreTests.cpp
+        tests/LocalFileBrowserTests.cpp
         tests/MoonlightConfiguratorTests.cpp
         tests/MoonlightDetectorTests.cpp
         tests/SyncClientServiceTests.cpp
@@ -97,6 +100,7 @@ if(WIN32)
         src/setup/MoonlightConfigurator.cpp
         src/sync/ConnectionRoutes.cpp
         src/sync/CredentialStore.cpp
+        src/sync/LocalFileBrowser.cpp
         src/sync/SyncClientService.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
@@ -105,7 +109,7 @@ if(WIN32)
         Boost::beast
         OpenSSL::SSL
         spdlog::spdlog
-        ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi dnsapi
+        ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi dnsapi shell32 ole32 uuid
     )
     target_compile_definitions(sundeck_win_tests PRIVATE
         SUNDECK_LEGACY_LICENSE_FIXTURES
@@ -144,6 +148,7 @@ if(WIN32)
         src/clipboard/ImageCodecWic.cpp
         src/sync/ConnectionRoutes.cpp
         src/sync/CredentialStore.cpp
+        src/sync/LocalFileBrowser.cpp
         src/sync/SyncClientService.cpp
         src/sync/SyncHttpClient.cpp
         src/sync/TlsContext.cpp
@@ -162,7 +167,7 @@ if(WIN32)
         WIL::WIL
         ${SUNDECK_WEBVIEW2_TARGET}
         nlohmann_json::nlohmann_json
-        user32 shell32 ole32 shlwapi advapi32 dwmapi
+        user32 shell32 ole32 shlwapi advapi32 dwmapi uuid
         ws2_32 crypt32 windowscodecs bcrypt oleaut32 psapi
         dnsapi d3d11 dxgi winhttp iphlpapi
     )

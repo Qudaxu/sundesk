@@ -230,6 +230,9 @@ public:
     }
     [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
     [[nodiscard]] const std::string& requestTarget() const noexcept { return requestTarget_; }
+    [[nodiscard]] const std::string& requestBody() const noexcept { return requestBody_; }
+    [[nodiscard]] const std::string& requestAuthorization() const noexcept { return requestAuthorization_; }
+    [[nodiscard]] http::verb requestMethod() const noexcept { return requestMethod_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
     [[nodiscard]] const std::string& requestBody() const noexcept { return requestBody_; }
 
@@ -246,7 +249,9 @@ private:
             if (request["X-SunDeck-Generation"] != "2" || request.count("X-SunDeck-Generation") != 1)
                 throw std::runtime_error("missing generation");
             requestTarget_ = std::string(request.target());
-            requestBody_ = request.body();
+            requestBody_ = std::move(request.body());
+            requestAuthorization_ = std::string(request[http::field::authorization]);
+            requestMethod_ = request.method();
 
             if (!slowChunks_) {
                 http::response<http::string_body> response{status_, 11};
@@ -289,6 +294,8 @@ private:
     std::thread thread_;
     std::string requestTarget_;
     std::string requestBody_;
+    std::string requestAuthorization_;
+    http::verb requestMethod_ = http::verb::unknown;
     std::string error_;
 };
 
@@ -863,5 +870,58 @@ TEST_CASE("G2 download sends a revision and hides incomplete or cancelled files"
             {"root_id", root}, {"path", "folder/CON.txt"}, {"revision", "picked-revision"}});
         CHECK(path.filename() == "_CON.txt");
         CHECK(std::filesystem::file_size(path) == payload.size());
+    }
+}
+
+TEST_CASE("G2 browse uses the paired TLS identity and token after the anonymous probe") {
+    using namespace sundeck::sync;
+    const auto cert = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    REQUIRE(SSL_CTX_use_certificate(context.native_handle(), cert.certificate.get()) == 1);
+    REQUIRE(SSL_CTX_use_PrivateKey(context.native_handle(), cert.key.get()) == 1);
+    SyncHttpClient client;
+    const auto current = [] { return true; };
+    constexpr auto root = "b45ec129-300b-4335-a479-b7175c6aadd4";
+
+    SECTION("reads roots using the token") {
+        LoopbackDownloadServer server(context, http::status::ok,
+            R"({"roots":[{"root_id":"b45ec129-300b-4335-a479-b7175c6aadd4","name":"Projects"}]})", "application/json");
+        const auto credentials = LoopbackCreds(server.port(), cert.fingerprint);
+        const auto roots = client.FsRoots(credentials, current);
+        server.Wait();
+        REQUIRE(server.error().empty());
+        REQUIRE(roots.size() == 1);
+        CHECK(roots.front().id == root);
+        CHECK(server.requestTarget() == "/api/v1/fs/roots");
+        CHECK(server.requestAuthorization() == "Bearer " + credentials.token);
+        CHECK(server.requestMethod() == http::verb::get);
+        CHECK(server.requestBody().empty());
+    }
+
+    SECTION("lists the requested folder and returns a 4 GiB plus one file") {
+        LoopbackDownloadServer server(context, http::status::ok,
+            R"({"entries":[{"path":"Sub/movie.mov","kind":"file","size_bytes":4294967297,"modified_at":1,"revision":"r1"}]})",
+            "application/json");
+        const auto credentials = LoopbackCreds(server.port(), cert.fingerprint);
+        const auto entries = client.FsList(credentials, root, "Sub", true, current);
+        server.Wait();
+        REQUIRE(server.error().empty());
+        REQUIRE(entries.size() == 1);
+        CHECK(entries.front().sizeBytes == 4294967297ULL);
+        CHECK(server.requestTarget() == "/api/v1/fs/list");
+        CHECK(server.requestAuthorization() == "Bearer " + credentials.token);
+        CHECK(server.requestMethod() == http::verb::post);
+        const nlohmann::json body{{"root_id", root}, {"path", "Sub"}, {"show_hidden", true}};
+        CHECK(nlohmann::json::parse(server.requestBody()) == body);
+    }
+
+    SECTION("clears a late response when the selected connection changes") {
+        LoopbackDownloadServer server(context, http::status::ok, R"({"roots":[]})", "application/json");
+        const auto credentials = LoopbackCreds(server.port(), cert.fingerprint);
+        int checks = 0;
+        REQUIRE_THROWS_AS(client.FsRoots(credentials, [&] { return ++checks < 3; }), SyncError);
+        server.Wait();
+        CHECK(server.error().empty());
+        CHECK(server.requestTarget() == "/api/v1/fs/roots");
     }
 }

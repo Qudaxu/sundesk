@@ -189,6 +189,7 @@ std::vector<std::byte> SyncHttpClient::Bytes(std::string_view value) {
 }
 
 std::string SyncHttpClient::Text(const std::vector<std::byte>& value) {
+    if (value.empty()) return {};
     return std::string(reinterpret_cast<const char*>(value.data()), value.size());
 }
 
@@ -197,7 +198,7 @@ HttpResponse SyncHttpClient::Perform(
     const std::string& path, const std::string& token, const std::string& contentType,
     const std::vector<std::byte>& body,
     const std::vector<std::pair<std::string, std::string>>& headers,
-    const std::function<bool()>& targetStillCurrent) {
+    const std::function<bool()>& targetStillCurrent, std::uint64_t bodyLimit) {
     try {
         auto connection = ConnectNegotiated(io_, tls, target);
         if (targetStillCurrent && !targetStillCurrent())
@@ -220,7 +221,7 @@ HttpResponse SyncHttpClient::Perform(
         request.prepare_payload();
         beast::flat_buffer buffer;
         http::response_parser<http::dynamic_body> parser;
-        parser.body_limit(11 * 1024 * 1024);
+        parser.body_limit(bodyLimit);
         boost::system::error_code exchangeError;
         asio::steady_timer deadline(io_, std::chrono::seconds(15));
         deadline.async_wait([&](boost::system::error_code error) {
@@ -309,6 +310,59 @@ ServerStatusResponse SyncHttpClient::Activate(const SyncCredentials& credentials
                                   credentials.token, "application/json", Bytes(body.dump()), {}, targetStillCurrent);
     CheckStatus(response);
     return VerifiedStatus(credentials, Text(response.body));
+}
+
+std::string SyncHttpClient::Browse(const SyncCredentials& credentials, std::string_view operation,
+                                   std::string body, const std::function<bool()>& targetStillCurrent) {
+    auto requireTarget = [&] {
+        if (!targetStillCurrent || !targetStillCurrent())
+            throw SyncError("FS_TARGET_CHANGED", "The selected Mac connection changed.");
+    };
+    requireTarget();
+    if (credentials.token.empty() || credentials.server_id.empty() || credentials.cert_sha256.empty())
+        throw SyncError("SYNC_UNAUTHORIZED", "The selected Mac must be paired.");
+
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    const bool get = operation == "roots";
+    // Each list entry echoes its parent. Allow 4096 paths of up to 4096 UTF-8
+    // bytes plus JSON escaping and metadata. Other browse replies are smaller.
+    const std::uint64_t limit = operation == "list" ? 36 * 1024 * 1024 : 2 * 1024 * 1024;
+    const auto response = Perform(
+        credentials.Target(), tls, get ? "GET" : "POST", "/api/v1/fs/" + std::string(operation),
+        credentials.token, get ? "" : "application/json", Bytes(body), {}, [&] {
+            requireTarget();
+            return true;
+        }, limit);
+    requireTarget();
+    CheckStatus(response);
+    if (response.status != (operation == "mkdir" ? 201u : 200u) ||
+        response.contentType.substr(0, response.contentType.find(';')) != "application/json")
+        throw SyncError("PROTO_BAD_REQUEST", "Invalid file browser response.");
+    return Text(response.body);
+}
+
+std::vector<FsRoot> SyncHttpClient::FsRoots(const SyncCredentials& credentials,
+                                            const std::function<bool()>& targetStillCurrent) {
+    return ParseFsRoots(Browse(credentials, "roots", {}, targetStillCurrent));
+}
+
+std::vector<FsEntry> SyncHttpClient::FsList(const SyncCredentials& credentials, std::string_view root,
+                                            std::string_view path, bool showHidden,
+                                            const std::function<bool()>& targetStillCurrent) {
+    return ParseFsList(Browse(credentials, "list", MakeFsListRequest(root, path, showHidden),
+                              targetStillCurrent), path);
+}
+
+std::vector<FsEntry> SyncHttpClient::FsStatBatch(const SyncCredentials& credentials, std::string_view root,
+                                                 const std::vector<std::string>& paths,
+                                                 const std::function<bool()>& targetStillCurrent) {
+    return ParseFsStatBatch(Browse(credentials, "stat-batch", MakeFsStatBatchRequest(root, paths),
+                                   targetStillCurrent), paths);
+}
+
+FsEntry SyncHttpClient::FsMkdir(const SyncCredentials& credentials, std::string_view root,
+                                std::string_view path, const std::function<bool()>& targetStillCurrent) {
+    return ParseFsMkdir(Browse(credentials, "mkdir", MakeFsMkdirRequest(root, path), targetStillCurrent), path);
 }
 
 SunshinePairResponse SyncHttpClient::SubmitSunshinePin(

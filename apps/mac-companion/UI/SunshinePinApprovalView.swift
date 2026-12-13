@@ -9,8 +9,10 @@ struct SunshinePinApprovalCard: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
     var compact: Bool = false
+    var focusesPIN = false
     var onApproved: (() -> Void)? = nil
 
+    @FocusState private var pinFocused: Bool
     @State private var pinInput: String = ""
     @State private var deviceName: String = ""
     @State private var isSubmitting = false
@@ -39,25 +41,20 @@ struct SunshinePinApprovalCard: View {
                 .font(.system(size: compact ? 13 : 13.5, weight: .semibold))
 
                 Text(t(
-                    "Open Moonlight on your iPad, Steam Deck, MacBook, Apple TV, or Android, tap this Mac, then enter the 4-digit PIN here — no Sunshine WebUI needed.",
-                    zh: "在 iPad、Steam Deck、MacBook、Apple TV 或 Android 上打开官方 Moonlight 点击这台 Mac，把屏幕上显示的 4 位数字填到下方即可一键通过，全程无需打开 Sunshine 网页。"
+                    "Open this Mac in Moonlight, then enter the four-digit code and the requesting device’s name here.",
+                    zh: "在 Moonlight 中选择这台 Mac，在此输入所显示的四位码以及发起请求的设备名。"
                 ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
-                Text(t(
-                    "Tip: In Moonlight Settings → Video Resolution, choose Native (and 120 FPS if supported) for zero-black-bar Retina HiDPI.",
-                    zh: "提示：在客户端 Moonlight 设置 → 视频分辨率中选择「原生 / Native」（支持高刷可开启 120 FPS），即可自动生成无黑边 Retina HiDPI 虚拟屏。"
-                ))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 10) {
                 TextField(t("4-digit PIN", zh: "4 位数字 PIN"), text: $pinInput)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                    .frame(width: 120)
+                    .frame(width: 100)
+                    .focused($pinFocused)
                     .onChange(of: pinInput) { newValue in
                         let filtered = SunshinePinValidator.sanitizedDigits(newValue)
                         if filtered != newValue {
@@ -135,6 +132,7 @@ struct SunshinePinApprovalCard: View {
                 }
             }
         }
+        .onAppear { if focusesPIN { pinFocused = true } }
         .padding(compact ? 12 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor))
@@ -168,8 +166,8 @@ struct SunshinePinApprovalCard: View {
                 deviceName = ""
                 isError = false
                 feedbackMessage = t(
-                    "Approved \"\(resolvedName)\". Start a stream in Moonlight to verify your HiDPI virtual display.",
-                    zh: "已审批「\(resolvedName)」。现在可在 Moonlight 中启动串流，自动生成 HiDPI 虚拟屏。"
+                    "Approved \"\(resolvedName)\". Start Desktop in Moonlight to check the picture.",
+                    zh: "已审批「\(resolvedName)」。请在 Moonlight 中启动 Desktop 并核对画面。"
                 )
                 delegate.refreshDiagnostics()
                 onApproved?()
