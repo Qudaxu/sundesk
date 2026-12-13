@@ -379,6 +379,7 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
         request.maxBytes = kFsMaxFileBytes;
         request.conflict = job.conflict;
         request.overwriteRevision = job.overwriteRevision;
+        request.requireAbsent = !job.conflictReviewed;
         const auto receipt = client.FsUpload(*credentials, request, lease.path() / PathFromUtf8(LeafName(job.localPath)),
                                              control, job.localRevision);
         return {receipt.path, std::nullopt};
@@ -393,6 +394,7 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
     request.sizeBytes = job.sizeBytes;
     request.maxBytes = kFsMaxFileBytes;
     request.conflict = job.conflict;
+    request.requireAbsent = !job.conflictReviewed;
     const auto destination = client.FsDownload(*credentials, request, lease.path(), control);
     return {job.remotePath, destination};
 }

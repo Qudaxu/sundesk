@@ -433,7 +433,7 @@ void FsDownloadFile::Write(std::span<const std::byte> data) {
     }
 }
 
-fs::path FsDownloadFile::Commit() {
+fs::path FsDownloadFile::Commit(bool requireAbsent) {
     if (state_->committed || state_->received != state_->expectedSize)
         throw SyncError("FS_SOURCE_CHANGED", "Download is incomplete.", 409, true);
 #ifdef _WIN32
@@ -447,7 +447,7 @@ fs::path FsDownloadFile::Commit() {
         IoError();
     }
 #endif
-    for (unsigned int attempt = 0; attempt < 10000; ++attempt) {
+    for (unsigned int attempt = 0; attempt < (requireAbsent ? 1u : 10000u); ++attempt) {
         const auto target = PathFromUtf8(KeepBothName(state_->name, attempt));
         auto result = state_->directory.displayPath / target;
         if (RenameExclusively(state_->file.get(), state_->directory, state_->temporary, target)) {
@@ -456,7 +456,8 @@ fs::path FsDownloadFile::Commit() {
             return result;
         }
     }
-    throw SyncError("FS_CONFLICT", "No available keep-both name.", 409);
+    throw SyncError("FS_CONFLICT", requireAbsent ? "The destination name is now in use."
+                                                  : "No available keep-both name.", 409);
 }
 
 }  // namespace sundeck::sync

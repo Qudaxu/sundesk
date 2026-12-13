@@ -734,6 +734,7 @@ FsTransferReceipt SyncHttpClient::FsUpload(const SyncCredentials& credentials, c
         auto& stream = *connection;
         auto message = TransferRequest<http::empty_body>(credentials, "/api/v1/fs/upload", "application/octet-stream");
         message.set("X-SunDeck-Metadata", metadata);
+        if (request.requireAbsent) message.set("X-SunDeck-Require-Absent", "1");
         message.content_length(request.sizeBytes);
         http::request_serializer<http::empty_body> header{message};
 
@@ -847,7 +848,7 @@ std::filesystem::path SyncHttpClient::FsDownload(
         if (replyBuffer.size() != 0)
             throw SyncError("PROTO_BAD_REQUEST", "The download exceeded its declared Content-Length.");
         std::filesystem::path result;
-        control.Commit([&] { result = writer.Commit(); });
+        control.Commit([&] { result = writer.Commit(request.requireAbsent); });
         return result;
     } catch (const boost::system::system_error&) {
         TransferTransportFailure(tls);

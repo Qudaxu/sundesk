@@ -16,6 +16,7 @@ struct FsUploadRequest {
     std::uint64_t maxBytes = 4294967296ULL;
     TransferConflict conflict = TransferConflict::KeepBoth;
     std::string overwriteRevision;
+    bool requireAbsent = false;
 };
 
 struct FsDownloadRequest {
@@ -25,6 +26,7 @@ struct FsDownloadRequest {
     std::uint64_t sizeBytes = 0;
     std::uint64_t maxBytes = 4294967296ULL;
     TransferConflict conflict = TransferConflict::KeepBoth;
+    bool requireAbsent = false;
 };
 
 struct FsTransferReceipt {

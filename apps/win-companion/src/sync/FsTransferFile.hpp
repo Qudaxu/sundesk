@@ -36,7 +36,7 @@ public:
                    std::uint64_t expectedSize, const DiskFreeSpaceProbe& diskProbe = {});
     ~FsDownloadFile();
     void Write(std::span<const std::byte> data);
-    [[nodiscard]] std::filesystem::path Commit();
+    [[nodiscard]] std::filesystem::path Commit(bool requireAbsent = false);
 
 private:
     struct State;

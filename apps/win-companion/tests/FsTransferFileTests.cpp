@@ -53,3 +53,20 @@ TEST_CASE("Incomplete download leaves no temporary file and a zero-byte reserved
     CHECK(Utf8FromPath(result.filename()) == "_LPT¹.txt");
     CHECK(std::filesystem::file_size(result) == 0);
 }
+
+TEST_CASE("An unreviewed download collision cannot select another name", "[fs][download]") {
+    Folder folder;
+    const auto target = folder.path / "target";
+    {
+        FsDownloadFile writer(folder.path, "target", 0);
+        std::ofstream(target) << "local";
+        CHECK_THROWS_AS(writer.Commit(true), SyncError);
+    }
+    auto entry = std::filesystem::directory_iterator(folder.path);
+    REQUIRE(entry != std::filesystem::directory_iterator{});
+    CHECK(entry->path() == target);
+    CHECK(++entry == std::filesystem::directory_iterator{});
+    std::string existing;
+    std::ifstream(target) >> existing;
+    CHECK(existing == "local");
+}

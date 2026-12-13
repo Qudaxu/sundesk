@@ -2122,8 +2122,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
             let grant = SharedFolderAccess.Grant(clientId: paired.id, pairingRevision: revision)
             let scope = sharedScope(server: server, root: metadata.root_id, grant: grant,
                                     path: metadata.path, generation: generation)
+            let requireAbsent = head.headers["x-sundeck-require-absent"]
+            guard requireAbsent == nil || requireAbsent == "1" else { throw SharedFolderAccessError.invalid }
             let operation = try SharedUpload(scope: scope, metadata: metadata,
-                capacity: min(capabilities.maxUploadFileBytes, SyncProtocolConstants.maxUploadFileBytes))
+                capacity: min(capabilities.maxUploadFileBytes, SyncProtocolConstants.maxUploadFileBytes),
+                requireAbsent: requireAbsent != nil)
             mode = .sharedUpload(operation)
             acceptSharedUploadChunk(initialBody, operation: operation)
         } catch {

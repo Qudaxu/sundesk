@@ -69,19 +69,26 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(try request("download", body: download).0, 409)
 
         let incoming = Data(repeating: 0xAB, count: 130_000)
-        func upload(_ data: Data, path: String = "报告.txt", match: Bool = true) throws -> (Int, Data) {
+        func upload(_ data: Data, path: String = "报告.txt", match: Bool = true,
+                    requireAbsent: Bool = false) throws -> (Int, Data) {
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let fields: [String: Any] = ["root_id": root, "path": path, "transfer_id": UUID().uuidString,
                 "size_bytes": data.count, "sha256": match ? digest : String(repeating: "a", count: 64),
                 "conflict": "keep_both"]
             let metadata = Base64URLCodec.encodeUnpadded(try JSONSerialization.data(withJSONObject: fields))
-            return try request("upload", body: data, headers: ["X-SunDeck-Metadata": metadata])
+            var headers = ["X-SunDeck-Metadata": metadata]
+            if requireAbsent { headers["X-SunDeck-Require-Absent"] = "1" }
+            return try request("upload", body: data, headers: headers)
         }
+        let conflict = try upload(incoming, requireAbsent: true)
+        XCTAssertEqual(conflict.0, 409)
+        XCTAssertTrue(String(decoding: conflict.1, as: UTF8.self).contains("FS_CONFLICT"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["报告.txt"])
         let uploaded = try upload(incoming)
         XCTAssertEqual(uploaded.0, 201)
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("报告 (1).txt")), incoming)
         XCTAssertEqual(try Data(contentsOf: target), Data("Changed".utf8))
-        XCTAssertEqual(try upload(Data(), path: "empty").0, 201)
+        XCTAssertEqual(try upload(Data(), path: "empty", requireAbsent: true).0, 201)
         XCTAssertEqual(try upload(incoming, path: "failed", match: false).0, 422)
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
                        ["报告.txt", "报告 (1).txt", "empty"])
