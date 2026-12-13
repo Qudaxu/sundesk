@@ -141,6 +141,16 @@ public final class PairingManager: @unchecked Sendable {
         return revisions
     }
 
+    func withCurrentFileGrant<T>(_ grant: SharedFolderAccess.Grant, _ operation: () throws -> T) throws -> T {
+        try lock.withLock {
+            guard clientsByTokenHash.values.contains(where: {
+                $0.clientId.caseInsensitiveCompare(grant.clientId) == .orderedSame &&
+                Self.fileSharingRevision(tokenHash: $0.tokenHashSHA256) == grant.pairingRevision
+            }) else { throw SharedFolderAccessError.forbidden }
+            return try operation()
+        }
+    }
+
     static func fileSharingRevision(authorizationHeader: String?) -> String? {
         guard let header = authorizationHeader else { return nil }
         let parts = header.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)

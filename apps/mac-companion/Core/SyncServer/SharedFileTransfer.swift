@@ -17,6 +17,13 @@ final class SharedTransferCancellation: @unchecked Sendable {
         defer { lock.unlock() }
         return !cancelled
     }
+
+    func whileActive<T>(_ operation: () throws -> T) throws -> T {
+        try lock.withLock {
+            guard !cancelled else { throw SharedFolderAccessError.forbidden }
+            return try operation()
+        }
+    }
 }
 
 struct SharedTransferScope {
@@ -25,6 +32,13 @@ struct SharedTransferScope {
     let grant: SharedFolderAccess.Grant
     let path: String
     let stillAuthorized: () -> Bool
+    let authorizeCommit: (() throws -> SharedTransferReceipt) throws -> SharedTransferReceipt
+
+    func commit(_ operation: (Int32, String) throws -> SharedTransferReceipt) throws -> SharedTransferReceipt {
+        try authorizeCommit {
+            try folder.withParent(rootId: rootId, grant: grant, path: path, operation)
+        }
+    }
 
     func withParent<T>(_ operation: (Int32, String) throws -> T) throws -> T {
         guard stillAuthorized() else { throw SharedFolderAccessError.forbidden }
@@ -83,6 +97,7 @@ final class SharedUpload: @unchecked Sendable {
     private var remaining: UInt64
     private var digest = SHA256()
     private var completed = false
+    private var discarded = false
     private var started = false
 
     init(scope: SharedTransferScope, metadata: SharedUploadMetadata, capacity: UInt64, requireAbsent: Bool) throws {
@@ -121,7 +136,7 @@ final class SharedUpload: @unchecked Sendable {
     }
 
     deinit {
-        if !completed { unlinkat(parentDescriptor, temporaryName, 0) }
+        discardTemporaryFile()
         Darwin.close(parentDescriptor)
     }
 
@@ -143,9 +158,11 @@ final class SharedUpload: @unchecked Sendable {
             throw SharedFolderAccessError(.fileHashMismatch, "The uploaded file failed integrity verification.")
         }
         try file.synchronize()
-        try file.close()
-        return try scope.withParent { parent, name in
+        return try scope.commit { parent, name in
             try verifyParent(parent)
+            guard temporaryEntryMatchesSource() else {
+                throw SharedFolderAccessError(.fsConflict, "The temporary upload changed before commit.")
+            }
             for index in 0...(requireAbsent ? 0 : 4096) {
                 let destination = index == 0 ? name : Self.numbered(name, index)
                 if renameatx_np(parentDescriptor, temporaryName, parent, destination, UInt32(RENAME_EXCL)) == 0 {
@@ -165,8 +182,17 @@ final class SharedUpload: @unchecked Sendable {
     }
 
     func discardTemporaryFile() {
-        if !completed { unlinkat(parentDescriptor, temporaryName, 0) }
+        guard !discarded else { return }
+        discarded = true
+        if !completed && temporaryEntryMatchesSource() { unlinkat(parentDescriptor, temporaryName, 0) }
         try? file.close()
+    }
+
+    private func temporaryEntryMatchesSource() -> Bool {
+        guard let source = try? SharedFolderAccess.identity(file.fileDescriptor) else { return false }
+        var entry = Darwin.stat()
+        return fstatat(parentDescriptor, temporaryName, &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+            source.st_dev == entry.st_dev && source.st_ino == entry.st_ino && entry.st_nlink == 1
     }
 
     private func verifyParent(_ parent: Int32) throws {

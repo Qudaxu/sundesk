@@ -536,6 +536,19 @@ public final class SyncServer: @unchecked Sendable {
         return remoteDataPaused ? nil : remoteDataGeneration
     }
 
+    fileprivate func authorizeFileCommit(
+        generation: UInt64, grant: SharedFolderAccess.Grant, cancellation: SharedTransferCancellation,
+        _ operation: () throws -> SharedTransferReceipt
+    ) throws -> SharedTransferReceipt {
+        // Commit, local reclaim, and paired-token changes have a single ordering.
+        try lock.withLock {
+            guard !remoteDataPaused, remoteDataGeneration == generation else { throw SharedFolderAccessError.forbidden }
+            return try pairingManager.withCurrentFileGrant(grant) {
+                try cancellation.whileActive(operation)
+            }
+        }
+    }
+
     @discardableResult
     public func refreshPairingPin() -> (pin: String, expiresAt: Date) {
         let pair = pairingManager.generatePin()
@@ -2090,6 +2103,10 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 guard let server, cancellation.isActive() else { return false }
                 return server.remoteDataTicket() == generation &&
                     server.pairingManager.fileSharingRevisions()[grant.clientId.lowercased()] == grant.pairingRevision
+            }, authorizeCommit: { [weak server, cancellation = sharedTransferCancellation] operation in
+                guard let server else { throw SharedFolderAccessError.forbidden }
+                return try server.authorizeFileCommit(generation: generation, grant: grant,
+                                                      cancellation: cancellation, operation)
             })
     }
 
