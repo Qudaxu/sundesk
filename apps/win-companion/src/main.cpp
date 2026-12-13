@@ -32,6 +32,7 @@
 #include "setup/TailscaleStatusParser.hpp"
 #include "sync/FilePath.hpp"
 #include "sync/FileTransferQueue.hpp"
+#include "sync/FsTransferFile.hpp"
 #include "sync/LocalFileBrowser.hpp"
 #include "sync/SyncHttpClient.hpp"
 #include "sync/SafeJson.hpp"
@@ -217,7 +218,6 @@ void SpawnSetupWorker(AppContext& ctx, std::function<void()> work);
 
 using sundeck::sync::FileTransferQueue;
 using sundeck::sync::TransferAccess;
-using sundeck::sync::TransferConflict;
 using sundeck::sync::TransferDirection;
 using sundeck::sync::TransferJob;
 using sundeck::sync::TransferState;
@@ -236,17 +236,21 @@ std::string JoinPath(const std::string& parent, const std::string& name) {
     return parent.empty() ? name : parent + "/" + name;
 }
 
-nlohmann::json BuildTransferState(const AppContext& ctx) {
-    const auto remote = ctx.paired && ctx.syncState == "connected" && ctx.transferHostVerified;
+std::uint64_t TransferLimit(const AppContext& ctx, bool upload) {
     const auto* capabilities = sundeck::sync::JsonObjectOrNull(ctx.remoteState, "capabilities");
     const auto maximum = sundeck::sync::kFsMaxFileBytes;
-    const auto up = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_upload_file_bytes", maximum) : maximum;
-    const auto down = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_download_file_bytes", maximum) : maximum;
+    if (!capabilities) return maximum;
+    const auto key = upload ? "max_upload_file_bytes" : "max_download_file_bytes";
+    return std::min(maximum, sundeck::sync::JsonUint64(*capabilities, key, maximum));
+}
+
+nlohmann::json BuildTransferState(const AppContext& ctx) {
+    const auto remote = ctx.paired && ctx.syncState == "connected" && ctx.transferHostVerified;
     return {{"type", "transfer_state"}, {"mac_name", ctx.serverName}, {"remote_ready", remote},
             {"mac_id", ctx.activeDeviceId},
             {"scope", std::to_string(ctx.transferEpoch.load())}, {"jobs", ctx.transferJobs},
-            {"notification_job", ctx.transferFocusJob}, {"upload_limit", std::min(maximum, up)},
-            {"download_limit", std::min(maximum, down)}};
+            {"notification_job", ctx.transferFocusJob}, {"upload_limit", TransferLimit(ctx, true)},
+            {"download_limit", TransferLimit(ctx, false)}};
 }
 
 TransferAccess CurrentTransferAccess(const AppContext& ctx) {
@@ -300,44 +304,77 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
     };
     if (!current()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
     SyncHttpClient client;
-    const auto lease = LocalFsOpenDirectory(job.localRoot, job.direction == TransferDirection::Upload
+    const bool upload = job.direction == TransferDirection::Upload;
+    const auto lease = LocalFsOpenDirectory(job.localRoot, upload
         ? ParentPath(job.localPath) : job.localPath);
-    if (job.direction == TransferDirection::Upload) {
-        if (!job.conflictReviewed) {
-            try {
-                const auto found = client.FsStatBatch(*credentials, job.remoteRoot, {job.remotePath}, current);
-                if (!found.empty()) throw SyncError("FS_CONFLICT", "That Mac name is already in use.");
-            } catch (const SyncError& error) {
-                if (error.code != "FS_PATH_FORBIDDEN") throw;
-                // A missing target falls through to the server's no-clobber commit.
+    const auto destinationDirectory = upload ? ParentPath(job.remotePath) : job.localPath;
+    const auto sourceName = LeafName(job.remotePath);
+    const auto originalName = upload ? sourceName : SanitizeWindowsFilename(sourceName);
+    const auto original = JoinPath(destinationDirectory, originalName);
+
+    const auto inspect = [&](const std::string& path) -> std::optional<FsEntry> {
+        if (!current()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
+        try {
+            if (!upload) return LocalFsStat(lease, path);
+            auto entries = client.FsStatBatch(*credentials, job.remoteRoot, {path}, current);
+            if (!entries.empty()) return std::move(entries.front());
+            return std::nullopt;
+        } catch (const SyncError& error) {
+            if (error.code != "FS_PATH_FORBIDDEN") throw;
+            // A missing or restricted entry supplies no metadata. Only exclusive
+            // creation can decide that a proposed destination is still available.
+            return std::nullopt;
+        }
+    };
+    const auto review = [&](const std::string& path, std::optional<FsEntry> target) -> TransferNameConflict {
+        for (unsigned index = 1; index <= 32; ++index) {
+            const auto name = NumberedTransferFilename(originalName, index);
+            auto candidate = JoinPath(destinationDirectory, name);
+            if (candidate.size() > 4096) continue;
+            if (candidate != path && !inspect(candidate)) {
+                return TransferNameConflict({path, std::move(target), std::move(candidate)});
             }
         }
-        FsUploadRequest request{};
-        request.rootId = job.remoteRoot;
-        request.path = job.remotePath;
-        request.transferId = job.id;
-        request.sizeBytes = job.sizeBytes;
-        request.maxBytes = kFsMaxFileBytes;
-        request.conflict = job.conflict;
-        request.overwriteRevision = job.overwriteRevision;
-        request.requireAbsent = !job.conflictReviewed;
-        const auto receipt = client.FsUpload(*credentials, request, lease.path() / PathFromUtf8(LeafName(job.localPath)),
-                                             control, job.localRevision);
-        return {receipt.path, std::nullopt};
+        return TransferNameConflict({path, std::move(target), {}});
+    };
+    const auto selectedPath = job.reviewedConflict ? job.reviewedConflict->previewPath : original;
+    if (job.reviewedConflict) {
+        const auto& previous = *job.reviewedConflict;
+        const auto target = inspect(previous.targetPath);
+        if (target.has_value() != previous.target.has_value() ||
+            (target && target->revision != previous.target->revision)) {
+            throw review(previous.targetPath, target);
+        }
     }
-    const auto cleaned = SanitizeWindowsFilename(LeafName(job.remotePath));
-    if (!job.conflictReviewed && std::filesystem::exists(lease.path() / PathFromUtf8(cleaned)))
-        throw SyncError("FS_CONFLICT", "That Windows name is already in use.");
-    FsDownloadRequest request{};
-    request.rootId = job.remoteRoot;
-    request.path = job.remotePath;
-    request.revision = job.remoteRevision;
-    request.sizeBytes = job.sizeBytes;
-    request.maxBytes = kFsMaxFileBytes;
-    request.conflict = job.conflict;
-    request.requireAbsent = !job.conflictReviewed;
-    const auto destination = client.FsDownload(*credentials, request, lease.path(), control);
-    return {job.remotePath, destination};
+    if (auto target = inspect(selectedPath)) throw review(selectedPath, std::move(target));
+
+    try {
+        if (upload) {
+            const FsUploadRequest request{.rootId = job.remoteRoot, .path = selectedPath, .transferId = job.id,
+                .sizeBytes = job.sizeBytes, .maxBytes = job.maxBytes, .requireAbsent = true};
+            const auto receipt = client.FsUpload(*credentials, request,
+                lease.path() / PathFromUtf8(LeafName(job.localPath)), control, job.localRevision);
+            return {receipt.path, std::nullopt};
+        }
+        const FsDownloadRequest request{.rootId = job.remoteRoot, .path = job.remotePath,
+            .revision = job.remoteRevision, .sizeBytes = job.sizeBytes, .maxBytes = job.maxBytes, .requireAbsent = true,
+            .reviewedFilename = LeafName(selectedPath)};
+        const auto destination = client.FsDownload(*credentials, request, lease.path(), control);
+        return {job.remotePath, destination};
+    } catch (const SyncError& error) {
+        if (!upload && error.code == "NETWORK_UNAVAILABLE") {
+            std::vector<FsEntry> source;
+            try {
+                source = client.FsStatBatch(*credentials, job.remoteRoot, {job.remotePath}, current);
+            } catch (const SyncError&) {
+                // Preserve the transport error when the host cannot verify the source.
+            }
+            if (!source.empty() && source.front().revision != job.remoteRevision)
+                throw SyncError("FS_SOURCE_CHANGED", "The source changed while the download was running.");
+        }
+        if (error.code != "FS_CONFLICT") throw;
+    }
+    throw review(selectedPath, inspect(selectedPath));
 }
 
 void TransferReply(AppContext& ctx, const std::string& requestId, nlohmann::json value, const std::string& code = {}) {
@@ -432,6 +469,7 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                 throw SyncError("FS_PATH_FORBIDDEN", "Review file selection.");
             if (!IsFsUuid(upload ? destinationRoot : sourceRoot))
                 throw SyncError("FS_PATH_FORBIDDEN", "Review the shared folder.");
+            const auto limit = TransferLimit(ctx, upload);
             std::vector<TransferJob> jobs;
             for (const auto& entry : entries) {
                 const auto path = JsonString(entry, "path");
@@ -439,9 +477,9 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                 const auto revision = JsonString(entry, "revision");
                 const auto remotePath = upload ? JoinPath(destinationPath, LeafName(path)) : path;
                 if (!IsFsPath(path) || ParentPath(path) != sourcePath || !IsFsPath(remotePath) ||
-                    JsonString(entry, "kind") != "file" || revision.empty() || revision.size() > 128 ||
-                    size > kFsMaxFileBytes)
+                    JsonString(entry, "kind") != "file" || revision.empty() || revision.size() > 128)
                     throw SyncError("FS_PATH_FORBIDDEN", "Review file selection.");
+                if (size > limit) throw SyncError("FILE_TOO_LARGE", "File exceeds the negotiated limit.");
                 TransferJob job{};
                 job.id = CredentialStore::NewUuid();
                 job.direction = upload ? TransferDirection::Upload : TransferDirection::Download;
@@ -454,6 +492,10 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                 job.serverId = ctx.activeDeviceId;
                 job.deviceGeneration = ctx.sync->DeviceGeneration();
                 job.sizeBytes = size;
+                job.maxBytes = limit;
+                job.sourceModifiedAt = JsonUint64(entry, "modifiedAt", 0);
+                job.sourceRootName = JsonString(source.at("root"), "name");
+                job.destinationRootName = JsonString(destination.at("root"), "name");
                 jobs.push_back(std::move(job));
             }
             for (auto& job : jobs) applied = queue.Enqueue(std::move(job)) && applied;
@@ -466,9 +508,9 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
         } else if (type == "transfer_retry") {
             applied = queue.Retry(id);
         } else if (type == "transfer_skip") {
-            applied = queue.Skip(id);
+            applied = queue.Skip(id, JsonUint64(message, "review_number", 0));
         } else if (type == "transfer_keep_both") {
-            applied = queue.Resolve(id, TransferConflict::KeepBoth);
+            applied = queue.KeepBoth(id, JsonUint64(message, "review_number", 0));
         } else if (type == "transfer_reveal") {
             applied = false;
             for (const auto& item : queue.Snapshot()) {
@@ -520,12 +562,31 @@ void RefreshTransferJobs(AppContext& ctx) {
         if (active) ++count;
         const bool upload = item.job.direction == TransferDirection::Upload;
         const auto local = sundeck::win::i18n::U8Str("Windows", "Windows 本机");
-        const auto source = upload ? JoinPath(local, item.job.localPath) : JoinPath(ctx.serverName, item.job.remotePath);
-        const auto destination = upload ? JoinPath(ctx.serverName, item.result ? item.result->remotePath : item.job.remotePath)
-                                        : JoinPath(local, item.job.localPath);
+        const auto sourceRoot = JoinPath(upload ? local : ctx.serverName, item.job.sourceRootName);
+        const auto destinationRoot = JoinPath(upload ? ctx.serverName : local, item.job.destinationRootName);
+        const auto source = JoinPath(sourceRoot, upload ? item.job.localPath : item.job.remotePath);
+        auto destinationPath = upload ? item.job.remotePath : item.job.localPath;
+        if (item.result && upload) destinationPath = item.result->remotePath;
+        if (item.result && item.result->localPath)
+            destinationPath = JoinPath(item.job.localPath, sundeck::sync::Utf8FromPath(item.result->localPath->filename()));
+        const auto destination = destinationPath.empty() ? destinationRoot : JoinPath(destinationRoot, destinationPath);
         jobs.push_back({{"id", item.job.id}, {"state", status}, {"source", source}, {"destination", destination},
                         {"transferred", item.transferredBytes}, {"size", item.job.sizeBytes}, {"code", item.errorCode},
                         {"canReveal", item.state == TransferState::Completed && item.result && item.result->localPath.has_value()}});
+        if (item.state == TransferState::Conflict) {
+            nlohmann::json review{{"number", item.reviewNumber}, {"sourceModifiedAt", item.job.sourceModifiedAt}};
+            if (item.conflictReview) {
+                const auto& conflict = *item.conflictReview;
+                review["targetPath"] = JoinPath(destinationRoot, conflict.targetPath);
+                if (!conflict.previewPath.empty()) review["previewPath"] = JoinPath(destinationRoot, conflict.previewPath);
+                if (conflict.target) {
+                    const auto& target = *conflict.target;
+                    review["target"] = {{"size", target.sizeBytes}, {"modifiedAt", target.modifiedAt},
+                        {"kind", target.kind == sundeck::sync::FsKind::File ? "file" : "directory"}};
+                }
+            }
+            jobs.back()["conflict"] = std::move(review);
+        }
         if (ctx.fileTransfersReady && ctx.transferNotificationJob.empty() &&
             ctx.transferWindow && !ctx.transferWindow->IsShown() &&
             (item.state == TransferState::Completed || item.state == TransferState::Failed || item.state == TransferState::Conflict) &&

@@ -52,7 +52,9 @@ std::string TempName() {
     return result + ".tmp";
 }
 
-std::string KeepBothName(std::string_view name, unsigned int attempt) {
+}  // namespace
+
+std::string NumberedTransferFilename(std::string_view name, unsigned int attempt) {
     if (attempt == 0) return std::string(name);
     const auto lastDot = name.rfind('.');
     const auto stemLength = lastDot != std::string_view::npos && lastDot > 0 ? lastDot : name.size();
@@ -70,6 +72,8 @@ std::string KeepBothName(std::string_view name, unsigned int attempt) {
     trim(stem, maxBytes - extension.size() - suffix.size());
     return std::string(stem) + suffix + std::string(extension);
 }
+
+namespace {
 
 #ifdef _WIN32
 using NativeHandle = HANDLE;
@@ -402,6 +406,7 @@ struct FsDownloadFile::State {
     Handle file;
     std::uint64_t expectedSize;
     std::uint64_t received = 0;
+    bool prepared = false;
     bool committed = false;
 };
 
@@ -412,7 +417,7 @@ FsDownloadFile::FsDownloadFile(const fs::path& directory, std::string_view reque
 FsDownloadFile::~FsDownloadFile() = default;
 
 void FsDownloadFile::Write(std::span<const std::byte> data) {
-    if (state_->committed || data.size() > state_->expectedSize - state_->received)
+    if (state_->prepared || data.size() > state_->expectedSize - state_->received)
         throw SyncError("FS_SOURCE_CHANGED", "Download exceeds the selected file size.", 409);
     while (!data.empty()) {
 #ifdef _WIN32
@@ -433,9 +438,10 @@ void FsDownloadFile::Write(std::span<const std::byte> data) {
     }
 }
 
-fs::path FsDownloadFile::Commit(bool requireAbsent) {
+void FsDownloadFile::PrepareCommit() {
     if (state_->committed || state_->received != state_->expectedSize)
         throw SyncError("FS_SOURCE_CHANGED", "Download is incomplete.", 409, true);
+    if (state_->prepared) return;
 #ifdef _WIN32
     if (!FlushFileBuffers(state_->file.get())) {
         if (GetLastError() == ERROR_DISK_FULL) InsufficientSpace();
@@ -447,8 +453,13 @@ fs::path FsDownloadFile::Commit(bool requireAbsent) {
         IoError();
     }
 #endif
+    state_->prepared = true;
+}
+
+fs::path FsDownloadFile::Commit(bool requireAbsent) {
+    PrepareCommit();
     for (unsigned int attempt = 0; attempt < (requireAbsent ? 1u : 10000u); ++attempt) {
-        const auto target = PathFromUtf8(KeepBothName(state_->name, attempt));
+        const auto target = PathFromUtf8(NumberedTransferFilename(state_->name, attempt));
         auto result = state_->directory.displayPath / target;
         if (RenameExclusively(state_->file.get(), state_->directory, state_->temporary, target)) {
             state_->committed = true;

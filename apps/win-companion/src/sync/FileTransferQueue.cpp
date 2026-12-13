@@ -38,10 +38,7 @@ FileTransferQueue::Item* FileTransferQueue::Find(std::string_view id) {
 bool FileTransferQueue::Enqueue(TransferJob job) {
     std::lock_guard lock(mutex_);
     if (job.id.empty() || Find(job.id) || access_ != TransferAccess::Available) return false;
-    // Every new task defaults to keep-both. Overwrite can only follow an explicit conflict action.
-    job.conflict = TransferConflict::KeepBoth;
-    job.overwriteRevision.clear();
-    job.conflictReviewed = false;
+    job.reviewedConflict.reset();
     TransferSnapshot view;
     view.job = std::move(job);
     items_.push_back({std::move(view), {}, false});
@@ -63,10 +60,12 @@ bool FileTransferQueue::Cancel(std::string_view id) {
     return true;
 }
 
-bool FileTransferQueue::Skip(std::string_view id) {
+bool FileTransferQueue::Skip(std::string_view id, std::optional<std::uint64_t> reviewNumber) {
     std::lock_guard lock(mutex_);
     auto* item = Find(id);
     if (!item || !IsWaiting(item->view.state)) return false;
+    if (reviewNumber && (item->view.state != TransferState::Conflict ||
+                         item->view.reviewNumber != *reviewNumber)) return false;
     item->view.state = TransferState::Skipped;
     item->view.errorCode.clear();
     item->view.result = TransferResult{item->view.job.remotePath, std::nullopt};
@@ -80,6 +79,7 @@ void FileTransferQueue::Requeue(Item& item) {
     item.view.transferredBytes = 0;
     item.view.errorCode.clear();
     item.view.result.reset();
+    item.view.conflictReview.reset();
     wake_.notify_one();
 }
 
@@ -88,21 +88,18 @@ bool FileTransferQueue::Retry(std::string_view id) {
     auto* item = Find(id);
     if (!item || access_ != TransferAccess::Available ||
         (item->view.state != TransferState::Failed && item->view.state != TransferState::Cancelled)) return false;
-    item->view.job.conflict = TransferConflict::KeepBoth;
-    item->view.job.overwriteRevision.clear();
-    item->view.job.conflictReviewed = false;
+    item->view.job.reviewedConflict.reset();
     Requeue(*item);
     return true;
 }
 
-bool FileTransferQueue::Resolve(std::string_view id, TransferConflict choice, std::string revision) {
+bool FileTransferQueue::KeepBoth(std::string_view id, std::uint64_t reviewNumber) {
     std::lock_guard lock(mutex_);
     auto* item = Find(id);
     if (!item || item->view.state != TransferState::Conflict || access_ != TransferAccess::Available) return false;
-    if (choice == TransferConflict::Overwrite ? revision.empty() : !revision.empty()) return false;
-    item->view.job.conflict = choice;
-    item->view.job.overwriteRevision = std::move(revision);
-    item->view.job.conflictReviewed = true;
+    if (item->view.reviewNumber != reviewNumber || !item->view.conflictReview ||
+        item->view.conflictReview->previewPath.empty()) return false;
+    item->view.job.reviewedConflict = std::move(item->view.conflictReview);
     Requeue(*item);
     return true;
 }
@@ -199,9 +196,13 @@ void FileTransferQueue::Run() {
             }
         };
         std::optional<TransferResult> result;
+        std::optional<TransferConflictReview> review;
         std::string error;
         try {
             result = runner_(job, control);
+        } catch (TransferNameConflict& failure) {
+            error = failure.code;
+            review = std::move(failure.review);
         } catch (const SyncError& failure) {
             error = failure.code;
         } catch (...) {
@@ -216,8 +217,11 @@ void FileTransferQueue::Run() {
         item->view.errorCode = std::move(error);
         if (item->view.result)
             item->view.state = TransferState::Completed;
-        else if (item->view.errorCode == "FS_CONFLICT" && access_ == TransferAccess::Available)
+        else if (item->view.errorCode == "FS_CONFLICT" && access_ == TransferAccess::Available) {
+            item->view.conflictReview = std::move(review);
+            ++item->view.reviewNumber;
             item->view.state = TransferState::Conflict;
+        }
         else if (item->view.errorCode == kCancelled)
             item->view.state = TransferState::Cancelled;
         else

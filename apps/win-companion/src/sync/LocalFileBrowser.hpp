@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +39,8 @@ private:
 // location by its opaque ID and use slash-separated relative paths.
 [[nodiscard]] std::vector<FsRoot> LocalFsRoots();
 [[nodiscard]] LocalDirectoryLease LocalFsOpenDirectory(std::string_view root, std::string_view path);
+[[nodiscard]] std::optional<FsEntry> LocalFsStat(
+    const LocalDirectoryLease& directory, std::string_view path);
 [[nodiscard]] std::vector<LocalBrowseEntry> LocalFsList(
     std::string_view root, std::string_view path, bool showHidden);
 void LocalFsMkdir(std::string_view root, std::string_view parent, std::string_view name);
