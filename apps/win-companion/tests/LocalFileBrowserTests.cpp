@@ -11,6 +11,7 @@
 
 #include "sync/CredentialStore.hpp"
 #include "sync/FileDownloadReceiver.hpp"
+#include "sync/FsTransferFile.hpp"
 #include "sync/LocalFileBrowser.hpp"
 #include "sync/SyncError.hpp"
 
@@ -123,4 +124,21 @@ TEST_CASE("Windows local list and mkdir do not traverse a junction") {
     CHECK_THROWS_AS(LocalFsMkdir(root.id, path + "/junction", "blocked"), SyncError);
     CHECK_THROWS_AS(LocalFsMkdir(root.id, path, "junction"), SyncError);
     CHECK_FALSE(std::filesystem::exists(outside.path / L"blocked"));
+}
+
+TEST_CASE("Windows upload rejects a same-size replacement made after browsing") {
+    const TemporaryLocalTree tree;
+    const auto root = tree.Root();
+    const auto path = tree.Relative();
+    const auto source = tree.path / L"selected.txt";
+    std::ofstream(source) << "original";
+    const auto entries = LocalFsList(root.id, path, false);
+    REQUIRE(entries.size() == 1);
+    REQUIRE_FALSE(entries.front().revision.empty());
+    REQUIRE_NOTHROW(FsUploadFile(source, entries.front().sizeBytes, entries.front().revision));
+
+    std::filesystem::rename(source, tree.path / L"old.txt");
+    std::ofstream(source) << "replaced";
+    REQUIRE(std::filesystem::file_size(source) == entries.front().sizeBytes);
+    CHECK_THROWS_AS(FsUploadFile(source, entries.front().sizeBytes, entries.front().revision), SyncError);
 }

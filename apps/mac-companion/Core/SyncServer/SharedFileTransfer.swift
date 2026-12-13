@@ -78,13 +78,14 @@ final class SharedUpload: @unchecked Sendable {
     private let metadata: SharedUploadMetadata
     private let parentDescriptor: Int32
     private let temporaryName: String
+    private let requireAbsent: Bool
     private let file: FileHandle
     private var remaining: UInt64
     private var digest = SHA256()
     private var completed = false
     private var started = false
 
-    init(scope: SharedTransferScope, metadata: SharedUploadMetadata, capacity: UInt64) throws {
+    init(scope: SharedTransferScope, metadata: SharedUploadMetadata, capacity: UInt64, requireAbsent: Bool) throws {
         guard metadata.size_bytes <= capacity else {
             throw SharedFolderAccessError(.fileTooLarge, "File exceeds the permitted limit.")
         }
@@ -112,6 +113,7 @@ final class SharedUpload: @unchecked Sendable {
         }
         self.scope = scope
         self.metadata = metadata
+        self.requireAbsent = requireAbsent
         parentDescriptor = opened.0
         temporaryName = opened.1
         file = FileHandle(fileDescriptor: opened.2, closeOnDealloc: true)
@@ -144,7 +146,7 @@ final class SharedUpload: @unchecked Sendable {
         try file.close()
         return try scope.withParent { parent, name in
             try verifyParent(parent)
-            for index in 0...4096 {
+            for index in 0...(requireAbsent ? 0 : 4096) {
                 let destination = index == 0 ? name : Self.numbered(name, index)
                 if renameatx_np(parentDescriptor, temporaryName, parent, destination, UInt32(RENAME_EXCL)) == 0 {
                     completed = true
@@ -157,7 +159,8 @@ final class SharedUpload: @unchecked Sendable {
                     throw SharedFolderAccessError.operationFailed(error)
                 }
             }
-            throw SharedFolderAccessError(.fsConflict, "No free destination name was found.")
+            let message = requireAbsent ? "The destination name is now in use." : "No free destination name was found."
+            throw SharedFolderAccessError(.fsConflict, message)
         }
     }
 

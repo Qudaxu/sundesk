@@ -65,7 +65,8 @@ public:
                                                       const std::string& expectedMime);
     [[nodiscard]] FsTransferReceipt FsUpload(
         const SyncCredentials& credentials, const FsUploadRequest& request,
-        const std::filesystem::path& source, const TransferControl& control = {});
+        const std::filesystem::path& source, const TransferControl& control = {},
+        std::string_view localRevision = {});
     [[nodiscard]] std::filesystem::path FsDownload(
         const SyncCredentials& credentials, const FsDownloadRequest& request,
         const std::filesystem::path& destinationDir, const TransferControl& control = {},
