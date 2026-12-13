@@ -5,7 +5,7 @@
 #include "ui/FileTransferWindowLayout.hpp"
 
 #include "ui/WinI18n.hpp"
-#include "ui/WebViewFileDrop.hpp"
+#include "ui/WebViewNavigation.hpp"
 
 #include <dwmapi.h>
 
@@ -327,7 +327,7 @@ void SettingsWindow::OnControllerReady(HRESULT result,
         &messageToken_);
     messageHooked_ = SUCCEEDED(hook);
 
-    PreventWebViewFileNavigation(webview_.get());
+    LimitWebViewNavigation(controller_.get(), webview_.get());
     NavigateToBuiltFrontend();
     ResizeWebView();
     ::ShowWindow(hwnd_, SW_SHOW);
@@ -473,32 +473,11 @@ void SettingsWindow::OnWebMessage(
             (*preference == "system" || *preference == "light" || *preference == "dark")) {
             themePreference_ = preference->get<std::string>();
             ApplyNativeTitleBarTheme(hwnd_, themePreference_);
-            if (callbacks_.onCommand) callbacks_.onCommand(msg, {});
+            if (callbacks_.onCommand) callbacks_.onCommand(msg);
         }
         return;
     }
-    std::vector<std::wstring> files;
-    if (type == "upload_files") {
-        wil::com_ptr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
-        wil::com_ptr<ICoreWebView2ObjectCollectionView> objects;
-        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(args2.put()))) && args2 &&
-            SUCCEEDED(args2->get_AdditionalObjects(objects.put())) && objects) {
-            UINT count = 0;
-            if (SUCCEEDED(objects->get_Count(&count))) {
-                for (UINT i = 0; i < count; ++i) {
-                    wil::com_ptr<IUnknown> item;
-                    wil::com_ptr<ICoreWebView2File> file;
-                    wil::unique_cotaskmem_string path;
-                    if (SUCCEEDED(objects->GetValueAtIndex(i, item.put())) && item &&
-                        SUCCEEDED(item.try_query_to(file.put())) && file &&
-                        SUCCEEDED(file->get_Path(path.put())) && path) {
-                        files.emplace_back(path.get());
-                    }
-                }
-            }
-        }
-    }
-    if (callbacks_.onCommand) callbacks_.onCommand(msg, files);
+    if (callbacks_.onCommand) callbacks_.onCommand(msg);
 }
 
 void SettingsWindow::Destroy() {

@@ -9,7 +9,12 @@
 
 namespace sundeck::win {
 
-inline void PreventWebViewFileNavigation(ICoreWebView2* webview) {
+inline void LimitWebViewNavigation(ICoreWebView2Controller* controller, ICoreWebView2* webview) {
+    wil::com_ptr<ICoreWebView2Controller4> externalDrop;
+    if (SUCCEEDED(controller->QueryInterface(IID_PPV_ARGS(externalDrop.put()))) && externalDrop) {
+        (void)externalDrop->put_AllowExternalDrop(FALSE);
+    }
+
     using Microsoft::WRL::Callback;
     EventRegistrationToken navigationToken{};
     const auto navigation = Callback<ICoreWebView2NavigationStartingEventHandler>(

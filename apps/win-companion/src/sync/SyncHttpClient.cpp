@@ -5,9 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
-#include <fstream>
 #include <memory>
-#include <regex>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core.hpp>
@@ -17,7 +15,6 @@
 
 #include "sync/CredentialStore.hpp"
 #include "sync/ConnectionRoutes.hpp"
-#include "sync/MultipartBuilder.hpp"
 #include "sync/FsTransferFile.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/ProtocolProbe.hpp"
@@ -129,15 +126,9 @@ std::unique_ptr<sslStream> ConnectNegotiated(asio::io_context& io, TlsContext& t
 }
 
 constexpr std::uint64_t kMaxImageBytes = 10485760;
-constexpr std::uint64_t kMaxFileBytes = 4294967296ULL;
 
 [[noreturn]] void ThrowTransport(const std::string& message) {
     throw SyncError("NETWORK_UNAVAILABLE", message, 0, true);
-}
-
-std::string FilenameUtf8(const std::filesystem::path& path) {
-    const auto native = path.filename().u8string();
-    return std::string(native.begin(), native.end());
 }
 
 ServerStatusResponse VerifiedStatus(const SyncCredentials& credentials, const std::string& body) {
@@ -413,217 +404,6 @@ std::vector<std::byte> SyncHttpClient::DownloadBlob(const SyncCredentials& crede
     }
     return response.body;
 }
-
-FileUploadResponse SyncHttpClient::UploadFile(const SyncCredentials& credentials,
-                                              const std::filesystem::path& file,
-                                              const Progress& progress) {
-    std::error_code ec;
-    const auto fileSize = std::filesystem::file_size(file, ec);
-    if (ec || !std::filesystem::is_regular_file(file)) {
-        throw SyncError("FILE_IO_ERROR", "Upload source is not a readable regular file.", 0, true);
-    }
-    if (fileSize > kMaxFileBytes) {
-        throw SyncError("FILE_TOO_LARGE", "Upload file exceeds the 4 GiB protocol limit.");
-    }
-    std::ifstream input(file, std::ios::binary);
-    if (!input) throw SyncError("FILE_IO_ERROR", "Unable to open upload source.", 0, true);
-    Sha256 hash;
-    std::array<char, 64 * 1024> buffer{};
-    while (input) {
-        input.read(buffer.data(), buffer.size());
-        const auto count = input.gcount();
-        if (count > 0) {
-            hash.Update(std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(count))));
-        }
-    }
-    if (!input.eof()) throw SyncError("FILE_IO_ERROR", "Failed while hashing upload source.", 0, true);
-    const auto digest = hash.FinalHex();
-    input.clear();
-    input.seekg(0);
-    if (!input) throw SyncError("FILE_IO_ERROR", "Unable to rewind upload source.", 0, true);
-
-    MultipartBuilder multipart(FilenameUtf8(file), fileSize);
-    MultipartStream multipartStream(multipart, input);
-    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
-    try {
-        auto connection = ConnectNegotiated(io_, tls, credentials.Target());
-        auto& stream = *connection;
-
-        http::request<http::buffer_body> request;
-        request.version(11);
-        request.method(http::verb::post);
-        request.target("/api/v1/files/upload");
-        request.set(http::field::host, credentials.Target().HostHeader());
-        request.set("X-SunDeck-Generation", "2");
-        request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
-        request.set(http::field::authorization, "Bearer " + credentials.token);
-        request.set(http::field::content_type, multipart.contentType());
-        request.set("X-File-Name", MultipartBuilder::PercentEncodeFilename(FilenameUtf8(file)));
-        request.set("X-File-SHA256", digest);
-        request.set("X-File-Size", std::to_string(fileSize));
-        request.content_length(multipart.contentLength());
-        request.body().data = nullptr;
-        request.body().size = 0;
-        request.body().more = true;
-
-        http::request_serializer<http::buffer_body> serializer{request};
-        http::write_header(stream, serializer);
-        std::uint64_t sent = 0;
-        while (!serializer.is_done()) {
-            const auto count = multipartStream.ReadSome(buffer);
-            request.body().data = buffer.data();
-            request.body().size = count;
-            request.body().more = !multipartStream.done();
-            boost::system::error_code writeError;
-            http::write(stream, serializer, writeError);
-            if (writeError && writeError != http::error::need_buffer) {
-                throw boost::system::system_error(writeError);
-            }
-            sent += count;
-            if (progress) {
-                const auto fileSent = sent <= multipart.header().size() ? 0ULL :
-                    std::min<std::uint64_t>(fileSize, sent - multipart.header().size());
-                progress(fileSent, fileSize);
-            }
-        }
-
-        beast::flat_buffer readBuffer;
-        http::response<http::dynamic_body> response;
-        http::read(stream, readBuffer, response);
-        HttpResponse result;
-        result.status = response.result_int();
-        result.contentType = std::string(response[http::field::content_type]);
-        result.body = Bytes(beast::buffers_to_string(response.body().data()));
-        CheckStatus(result);
-        auto parsed = FileUploadResponseFromJson(nlohmann::json::parse(Text(result.body)));
-        if (parsed.sha256 != digest || parsed.size_bytes != fileSize) {
-            throw SyncError("FILE_HASH_MISMATCH", "Server upload confirmation does not match the local file.");
-        }
-        return parsed;
-    } catch (const SyncError&) {
-        throw;
-    } catch (const std::exception& error) {
-        if (tls.fingerprintMismatch()) {
-            throw SyncError(std::string(kFingerprintMismatchError),
-                            "Server certificate fingerprint changed during upload.");
-        }
-        ThrowTransport(error.what());
-    }
-}
-
-FileDownloadCommitResult SyncHttpClient::DownloadFile(
-    const SyncCredentials& credentials,
-    const FileOffer& offer,
-    const std::filesystem::path& destinationDir,
-    const Progress& progress,
-    const std::atomic<bool>* cancelFlag,
-    const DiskFreeSpaceProbe& diskProbe) {
-    static const std::regex kDownloadPathRegex(
-        "^/api/v1/files/download/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
-    if (!std::regex_match(offer.download_url, kDownloadPathRegex)) {
-        throw SyncError("PROTO_BAD_REQUEST", "Invalid or unsafe download_url in file_offer.");
-    }
-    if (offer.size_bytes > kMaxFileBytes) {
-        throw SyncError("FILE_TOO_LARGE", "Offered file exceeds the 4 GiB protocol limit.");
-    }
-
-    const auto sanitizedName = SanitizeWindowsFilename(offer.file_name);
-    EnsureSufficientDiskSpace(destinationDir, offer.size_bytes, diskProbe);
-
-    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
-    try {
-        auto connection = ConnectNegotiated(io_, tls, credentials.Target());
-        auto& stream = *connection;
-
-        http::request<http::empty_body> request{http::verb::get, offer.download_url, 11};
-        request.set(http::field::host, credentials.Target().HostHeader());
-        request.set("X-SunDeck-Generation", "2");
-        request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
-        request.set(http::field::authorization, "Bearer " + credentials.token);
-        request.set(http::field::connection, "close");
-        http::write(stream, request);
-
-        beast::flat_buffer readBuffer;
-        http::response_parser<http::buffer_body> headerParser;
-        headerParser.body_limit(kMaxFileBytes + 65536);
-        http::read_header(stream, readBuffer, headerParser);
-
-        const unsigned int status = headerParser.get().result_int();
-        if (status >= 300 && status < 400) {
-            throw SyncError("PROTO_BAD_REQUEST", "HTTP redirects are forbidden on file downloads.", status, false);
-        }
-        if (status < 200 || status >= 300) {
-            std::string errorBody;
-            std::array<char, 8192> errBuf{};
-            while (!headerParser.is_done() && errorBody.size() < 65536) {
-                headerParser.get().body().data = errBuf.data();
-                headerParser.get().body().size = errBuf.size();
-                boost::system::error_code readErr;
-                http::read_some(stream, readBuffer, headerParser, readErr);
-                const std::size_t got = errBuf.size() - headerParser.get().body().size;
-                if (got > 0) errorBody.append(errBuf.data(), got);
-                if (readErr && readErr != http::error::need_buffer) break;
-            }
-            HttpResponse errResp;
-            errResp.status = status;
-            errResp.body = Bytes(errorBody);
-            CheckStatus(errResp);
-            throw SyncError("PROTO_BAD_REQUEST", "Download failed with HTTP status " + std::to_string(status), status, false);
-        }
-
-        if (headerParser.content_length().has_value() && *headerParser.content_length() != offer.size_bytes) {
-            throw SyncError("FILE_HASH_MISMATCH",
-                            "Download Content-Length does not match file_offer size.", 422, true);
-        }
-
-        StreamingFileDownloadWriter writer(destinationDir, offer.transfer_id, sanitizedName);
-        if (progress) {
-            progress(0, offer.size_bytes);
-        }
-
-        std::array<std::byte, 64 * 1024> chunk{};
-        while (!headerParser.is_done()) {
-            if (cancelFlag != nullptr && cancelFlag->load()) {
-                writer.Abort();
-                throw SyncError("FILE_OFFER_CANCELLED", "File download cancelled.", 0, false);
-            }
-            headerParser.get().body().data = chunk.data();
-            headerParser.get().body().size = chunk.size();
-            boost::system::error_code readErr;
-            http::read_some(stream, readBuffer, headerParser, readErr);
-            const std::size_t received = chunk.size() - headerParser.get().body().size;
-            if (received > 0) {
-                if (writer.bytesWritten() + received > offer.size_bytes) {
-                    writer.Abort();
-                    throw SyncError("FILE_HASH_MISMATCH",
-                                    "Downloaded stream exceeded declared file_offer size.", 422, true);
-                }
-                writer.WriteChunk(std::span<const std::byte>(chunk.data(), received));
-                if (progress) {
-                    progress(writer.bytesWritten(), offer.size_bytes);
-                }
-            }
-            if (readErr && readErr != http::error::need_buffer && readErr != http::error::end_of_stream) {
-                throw boost::system::system_error(readErr);
-            }
-            if (readErr == http::error::end_of_stream && !headerParser.is_done()) {
-                throw SyncError("NETWORK_UNAVAILABLE", "Download stream ended prematurely.", 0, true);
-            }
-        }
-
-        auto committed = writer.Commit(offer.size_bytes, offer.sha256);
-        return committed;
-    } catch (const SyncError&) {
-        throw;
-    } catch (const std::exception& error) {
-        if (tls.fingerprintMismatch()) {
-            throw SyncError(std::string(kFingerprintMismatchError),
-                            "Server certificate fingerprint changed during download.");
-        }
-        ThrowTransport(error.what());
-    }
-}
-
 
 namespace {
 

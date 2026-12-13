@@ -198,26 +198,12 @@ test('activation review is specific to the connection, target Mac and encrypted 
   assert.notEqual(reviewed, activationReviewId(state, { ...record, revision: 'replacement' }));
 });
 
-test('dock distinguishes unknown file entitlement from expired trial', async () => {
-  const { FilesPanel } = await vite.ssrLoadModule('/src/dock/FilesPanel.tsx');
-  const state = {
-    ...browserPreviewState,
-    paired: true,
-    sync_state: 'connected',
-    license: { ...browserPreviewState.license, tier: 'unknown' },
-  };
-  setLanguageOverrideForTests('en');
-  try {
-    const unknown = renderToStaticMarkup(createElement(FilesPanel, { state }));
-    assert.match(unknown, /Check Mac status/);
-    assert.doesNotMatch(unknown, /Trial ended|Activate|>Browse</);
-    const expired = renderToStaticMarkup(createElement(FilesPanel, {
-      state: { ...state, license: { ...state.license, tier: 'expired' } },
-    }));
-    assert.match(expired, /Trial ended/);
-    assert.match(expired, />Activate</);
-  } finally {
-    setLanguageOverrideForTests(null);
+test('the WebView bridge exposes the shared transfer window and retires blind file commands', async () => {
+  const bridge = await vite.ssrLoadModule('/src/bridge.ts');
+  assert.equal(typeof bridge.openFileTransfers, 'function');
+  for (const retired of ['chooseFiles', 'sendDroppedFiles', 'cancelDownload', 'openReceivedFile',
+    'openInboxFolder', 'onDockFileToast', 'setHotkey']) {
+    assert.equal(bridge[retired], undefined, retired);
   }
 });
 

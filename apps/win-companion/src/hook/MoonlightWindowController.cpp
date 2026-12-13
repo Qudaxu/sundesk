@@ -139,30 +139,12 @@ bool DisconnectMoonlight() {
 }
 
 void RevealFileInExplorer(const std::filesystem::path& filePath) {
-    if (const auto info = FindMoonlightWindow(); info.has_value() && info->foreground) {
-        (void)SwitchToWindowsDesktop();
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(filePath, ec)) {
-        PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(filePath.c_str());
-        if (pidl != nullptr) {
-            const HRESULT hr = ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-            ::ILFree(pidl);
-            if (SUCCEEDED(hr)) {
-                return;
-            }
-        }
-    }
-    OpenInboxFolderInExplorer(filePath.parent_path());
-}
-
-void OpenInboxFolderInExplorer(const std::filesystem::path& directory) {
-    if (const auto info = FindMoonlightWindow(); info.has_value() && info->foreground) {
-        (void)SwitchToWindowsDesktop();
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(directory, ec);
-    ::ShellExecuteW(nullptr, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(filePath, error) || error) return;
+    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(filePath.c_str());
+    if (!pidl) return;
+    (void)::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+    ::ILFree(pidl);
 }
 
 }  // namespace sundeck::win

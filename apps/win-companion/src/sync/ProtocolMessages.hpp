@@ -123,14 +123,6 @@ struct BlobUploadResponse {
     std::int64_t expires_at = 0;
 };
 
-struct FileUploadResponse {
-    std::string file_id;
-    std::string saved_name;
-    std::string saved_path;
-    std::uint64_t size_bytes = 0;
-    std::string sha256;
-};
-
 struct RemoteControlChanges {
     std::optional<std::string> keymap_mode;
     std::optional<bool> keymap_paused;
@@ -212,29 +204,6 @@ struct RemoteStateSync {
     std::optional<ErrorDetail> error;
 };
 
-struct FileOffer {
-    std::string transfer_id;
-    std::string file_name;
-    std::uint64_t size_bytes = 0;
-    std::string sha256;
-    std::optional<std::string> mime;
-    std::string download_url;
-    std::int64_t expires_at = 0;
-    std::int64_t timestamp = 0;
-    std::optional<std::string> origin_device_id;
-    bool auto_accept_hint = true;
-};
-
-struct FileTransferAck {
-    std::string transfer_id;
-    std::string status;  // "accepted" | "downloading" | "completed" | "rejected" | "failed" | "cancelled"
-    std::optional<std::uint64_t> transferred_bytes;
-    std::optional<std::uint64_t> total_bytes;
-    std::optional<std::string> saved_name;
-    std::int64_t timestamp = 0;
-    std::optional<ErrorDetail> error;
-};
-
 [[nodiscard]] nlohmann::json ToJson(const PairRequest& value);
 [[nodiscard]] nlohmann::json ToJson(const PairResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const ServerStatusResponse& value);
@@ -245,13 +214,10 @@ struct FileTransferAck {
 [[nodiscard]] nlohmann::json ToJson(const ClipboardAck& value);
 [[nodiscard]] nlohmann::json ToJson(const PingPong& value);
 [[nodiscard]] nlohmann::json ToJson(const BlobUploadResponse& value);
-[[nodiscard]] nlohmann::json ToJson(const FileUploadResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const ErrorDetail& value);
 [[nodiscard]] nlohmann::json ToJson(const ErrorResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const RemoteControlRequest& value);
 [[nodiscard]] nlohmann::json ToJson(const RemoteStateSync& value);
-[[nodiscard]] nlohmann::json ToJson(const FileOffer& value);
-[[nodiscard]] nlohmann::json ToJson(const FileTransferAck& value);
 
 [[nodiscard]] PairRequest PairRequestFromJson(const nlohmann::json& value);
 [[nodiscard]] PairResponse PairResponseFromJson(const nlohmann::json& value);
@@ -263,12 +229,9 @@ struct FileTransferAck {
 [[nodiscard]] ClipboardAck ClipboardAckFromJson(const nlohmann::json& value);
 [[nodiscard]] PingPong PingPongFromJson(const nlohmann::json& value);
 [[nodiscard]] BlobUploadResponse BlobUploadResponseFromJson(const nlohmann::json& value);
-[[nodiscard]] FileUploadResponse FileUploadResponseFromJson(const nlohmann::json& value);
 [[nodiscard]] ErrorDetail ErrorDetailFromJson(const nlohmann::json& value);
 [[nodiscard]] ErrorResponse ErrorResponseFromJson(const nlohmann::json& value);
 [[nodiscard]] RemoteControlRequest RemoteControlRequestFromJson(const nlohmann::json& value);
 [[nodiscard]] RemoteStateSync RemoteStateSyncFromJson(const nlohmann::json& value);
-[[nodiscard]] FileOffer FileOfferFromJson(const nlohmann::json& value);
-[[nodiscard]] FileTransferAck FileTransferAckFromJson(const nlohmann::json& value);
 
 }  // namespace sundeck::sync

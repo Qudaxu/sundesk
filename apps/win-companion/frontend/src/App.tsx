@@ -55,7 +55,6 @@ const emptyState: SundeckState = {
   moonlight_path: '',
   moonlight_optimized: false,
   last_clipboard: null,
-  downloads: [],
   remote_state: null,
   remote_control_feedback: null,
 };

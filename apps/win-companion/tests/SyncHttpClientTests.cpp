@@ -180,27 +180,14 @@ private:
     std::string requestMime_;
 };
 
-struct TemporaryFile {
-    explicit TemporaryFile(const std::string& contents) {
-        path = std::filesystem::temp_directory_path() / "sundeck-upload-loopback.bin";
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
-        output << contents;
-    }
-    ~TemporaryFile() {
-        std::error_code ignored;
-        std::filesystem::remove(path, ignored);
-    }
-    std::filesystem::path path;
-};
-
-struct TemporaryInboxDir {
-    explicit TemporaryInboxDir(const std::string& suffix) {
+struct TemporaryDirectory {
+    explicit TemporaryDirectory(const std::string& suffix) {
         path = std::filesystem::temp_directory_path() / ("sundeck-dl-inbox-" + suffix);
         std::error_code ignored;
         std::filesystem::remove_all(path, ignored);
         std::filesystem::create_directories(path, ignored);
     }
-    ~TemporaryInboxDir() {
+    ~TemporaryDirectory() {
         std::error_code ignored;
         std::filesystem::remove_all(path, ignored);
     }
@@ -310,20 +297,6 @@ sundeck::sync::SyncCredentials LoopbackCreds(std::uint16_t port, const std::stri
     return credentials;
 }
 
-sundeck::sync::FileOffer MakeOffer(const std::string& transferId,
-                                   const std::string& fileName,
-                                   const std::string& payload) {
-    sundeck::sync::FileOffer offer;
-    offer.transfer_id = transferId;
-    offer.file_name = fileName;
-    offer.size_bytes = payload.size();
-    offer.sha256 = sundeck::sync::Sha256::Hex(payload);
-    offer.download_url = "/api/v1/files/download/" + transferId;
-    offer.expires_at = 4000000000LL;
-    offer.timestamp = 1732500000LL;
-    return offer;
-}
-
 }  // namespace
 
 TEST_CASE("TLS generation probe withholds PIN and bearer on incompatible or silent hosts") {
@@ -371,7 +344,7 @@ TEST_CASE("TLS generation probe withholds PIN and bearer on incompatible or sile
     REQUIRE(error.empty());
 }
 
-TEST_CASE("saved pairing survives Mac rollback and the next WSS upgrade negotiates again") {
+TEST_CASE("saved pairing survives rollback and G2 WebSocket ignores retired file messages") {
     using namespace sundeck::sync;
     auto certificate = MakeCertificate();
     asio::ssl::context context(asio::ssl::context::tls_server);
@@ -380,198 +353,74 @@ TEST_CASE("saved pairing survives Mac rollback and the next WSS upgrade negotiat
     asio::io_context io;
     tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto credentials = LoopbackCreds(acceptor.local_endpoint().port(), certificate.fingerprint);
-    TemporaryInboxDir dir(CredentialStore::NewUuid());
+    TemporaryDirectory dir(CredentialStore::NewUuid());
     CredentialStore store(dir.path / "devices.dat");
     SavedDevices saved;
     saved.activeId = credentials.server_id;
     saved.devices.emplace(saved.activeId, credentials);
     store.Save(saved);
     std::atomic<bool> updateMac = false;
+    std::atomic<bool> retiredTransfer = false;
+    std::mutex mutex;
+    std::condition_variable readFence;
+    bool sawLegacyCode = false;
     SyncClientService::Callbacks callbacks;
     callbacks.onEvent = [&](const nlohmann::json& event) {
-        if (event.value("code", "") == "PROTO_UNSUPPORTED_VERSION") updateMac = true;
+        const auto code = event.value("code", "");
+        if (code == "PROTO_UNSUPPORTED_VERSION") updateMac = true;
+        if (event.value("type", "").starts_with("download_")) retiredTransfer = true;
+        if (code == "FILE_OFFER_EXPIRED") {
+            std::lock_guard lock(mutex);
+            sawLegacyCode = true;
+            readFence.notify_all();
+        }
     };
     SyncClientService service(store, callbacks, sundeck::license::LicenseStore(dir.path / "license.dat"));
     service.Start();
     ServeProbe(acceptor, context, http::status::not_found, "legacy");
     ServeProbe(acceptor, context);
     CHECK(updateMac.load());
-    asio::ssl::stream<tcp::socket> stream(io, context);
-    Accept(acceptor, stream.next_layer());
-    stream.handshake(asio::ssl::stream_base::server);
+    beast::websocket::stream<asio::ssl::stream<tcp::socket>> ws(io, context);
+    Accept(acceptor, ws.next_layer().next_layer());
+    ws.next_layer().handshake(asio::ssl::stream_base::server);
     beast::flat_buffer buffer;
     http::request<http::empty_body> upgrade;
-    http::read(stream, buffer, upgrade);
+    http::read(ws.next_layer(), buffer, upgrade);
     CHECK(upgrade.target() == "/api/v1/ws");
     CHECK(upgrade["X-SunDeck-Generation"] == "2");
     CHECK(upgrade.count("X-SunDeck-Generation") == 1);
     CHECK(upgrade[http::field::authorization] == "Bearer " + credentials.token);
+    ws.accept(upgrade);
+    const nlohmann::json retiredOffer{{"type", "file_offer"},
+        {"transfer_id", "550e8400-e29b-41d4-a716-446655440020"}, {"file_name", "retired.bin"},
+        {"size_bytes", 1}, {"sha256", std::string(64, 'a')},
+        {"download_url", "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440020"},
+        {"expires_at", 4102444800LL}, {"timestamp", 1732500000}};
+    const nlohmann::json retiredAck{{"type", "file_transfer_ack"},
+        {"transfer_id", "550e8400-e29b-41d4-a716-446655440020"}, {"status", "cancelled"},
+        {"timestamp", 1732500000}};
+    for (const auto& frame : {retiredOffer, retiredAck}) ws.write(asio::buffer(frame.dump()));
+    // A known old error remains readable and confirms both earlier frames were received.
+    const auto fence = R"({"type":"error","error":{"code":"FILE_OFFER_EXPIRED","message":"Historical error","retryable":false}})";
+    ws.write(asio::buffer(std::string_view(fence)));
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(readFence.wait_for(lock, std::chrono::seconds(3), [&] { return sawLegacyCode; }));
+    }
+    CHECK_FALSE(retiredTransfer.load());
+    // Let the automatic status refresh finish before tearing down the service.
+    ServeProbe(acceptor, context);
+    asio::ssl::stream<tcp::socket> statusStream(io, context);
+    Accept(acceptor, statusStream.next_layer());
+    statusStream.handshake(asio::ssl::stream_base::server);
+    http::request<http::string_body> statusRequest;
+    http::read(statusStream, buffer, statusRequest);
+    CHECK(statusRequest.target() == "/api/v1/status");
+    http::response<http::string_body> status(http::status::internal_server_error, 11);
+    status.body() = "{}";
+    status.prepare_payload();
+    http::write(statusStream, status);
     CHECK(store.Load().devices.at(saved.activeId).token == credentials.token);
-}
-
-TEST_CASE("loopback file upload streams a multipart body without needing another buffer") {
-    const std::string payload(50 * 1024 * 1024, 'x');
-    const auto digest = sundeck::sync::Sha256::Hex(payload);
-    auto certificate = MakeCertificate();
-    asio::ssl::context serverContext(asio::ssl::context::tls_server);
-    SSL_CTX_set_min_proto_version(serverContext.native_handle(), TLS1_2_VERSION);
-    SSL_CTX_use_certificate(serverContext.native_handle(), certificate.certificate.get());
-    SSL_CTX_use_PrivateKey(serverContext.native_handle(), certificate.key.get());
-
-    const nlohmann::json responseJson = {
-        {"ok", true}, {"file_id", "550e8400-e29b-41d4-a716-446655440000"},
-        {"saved_name", "sundeck-upload-loopback.bin"},
-        {"saved_path", "~/Downloads/SunDeckInbox/sundeck-upload-loopback.bin"},
-        {"size_bytes", payload.size()}, {"sha256", digest}};
-    LoopbackUploadServer server(serverContext, responseJson.dump());
-    TemporaryFile file(payload);
-    sundeck::sync::SyncCredentials credentials;
-    credentials.token = std::string(64, 'b');
-    credentials.server_id = "550e8400-e29b-41d4-a716-446655440001";
-    credentials.server_name = "Loopback";
-    credentials.host = "127.0.0.1";
-    credentials.port = server.port();
-    credentials.cert_sha256 = certificate.fingerprint;
-    credentials.client_id = "550e8400-e29b-41d4-a716-446655440002";
-
-    sundeck::sync::SyncHttpClient client;
-    try {
-        const auto response = client.UploadFile(credentials, file.path);
-        server.Wait();
-        REQUIRE(server.error().empty());
-        REQUIRE(server.digestHeader() == digest);
-        REQUIRE(server.body().find(payload) != std::string::npos);
-        REQUIRE(response.sha256 == digest);
-    } catch (const std::exception& error) {
-        server.Wait();
-        FAIL(error.what());
-    }
-}
-
-TEST_CASE("loopback DownloadFile streams chunks, avoids overwrite, verifies SHA-256, and handles errors and cancel") {
-    auto certificate = MakeCertificate();
-    asio::ssl::context serverContext(asio::ssl::context::tls_server);
-    SSL_CTX_set_min_proto_version(serverContext.native_handle(), TLS1_2_VERSION);
-    SSL_CTX_use_certificate(serverContext.native_handle(), certificate.certificate.get());
-    SSL_CTX_use_PrivateKey(serverContext.native_handle(), certificate.key.get());
-
-    const std::string transferId = "550e8400-e29b-41d4-a716-446655440010";
-    const std::string payload(320 * 1024, 'K');
-    auto spaceProbe = [](const std::filesystem::path&) -> std::optional<std::uint64_t> {
-        return 1024ULL * 1024ULL * 1024ULL;
-    };
-
-    SECTION("streams multi-chunk download and auto-numbers duplicate filename") {
-        TemporaryInboxDir inbox("ok");
-        {
-            std::ofstream existing(inbox.path / "report.bin", std::ios::binary);
-            existing << "original";
-        }
-        LoopbackDownloadServer server(serverContext, http::status::ok, payload);
-        sundeck::sync::SyncHttpClient client;
-        std::uint64_t lastProgress = 0;
-        const auto committed = client.DownloadFile(
-            LoopbackCreds(server.port(), certificate.fingerprint),
-            MakeOffer(transferId, "report.bin", payload),
-            inbox.path,
-            [&lastProgress](std::uint64_t received, std::uint64_t total) {
-                REQUIRE(received >= lastProgress);
-                REQUIRE(received <= total);
-                lastProgress = received;
-            },
-            nullptr,
-            spaceProbe);
-        server.Wait();
-        REQUIRE(server.error().empty());
-        REQUIRE(server.requestTarget() == "/api/v1/files/download/" + transferId);
-        REQUIRE(committed.saved_name == "report (1).bin");
-        REQUIRE(committed.size_bytes == payload.size());
-        REQUIRE(lastProgress == payload.size());
-        REQUIRE_FALSE(std::filesystem::exists(inbox.path / (".sundeck-download-" + transferId + ".tmp")));
-    }
-
-    SECTION("hash mismatch deletes temporary file and throws FILE_HASH_MISMATCH") {
-        TemporaryInboxDir inbox("bad-hash");
-        auto offer = MakeOffer(transferId, "bad.bin", payload);
-        offer.sha256 = std::string(64, '0');
-        LoopbackDownloadServer server(serverContext, http::status::ok, payload);
-        sundeck::sync::SyncHttpClient client;
-        try {
-            (void)client.DownloadFile(
-                LoopbackCreds(server.port(), certificate.fingerprint),
-                offer, inbox.path, {}, nullptr, spaceProbe);
-            FAIL("Expected FILE_HASH_MISMATCH");
-        } catch (const sundeck::sync::SyncError& err) {
-            REQUIRE(err.code == "FILE_HASH_MISMATCH");
-        }
-        server.Wait();
-        REQUIRE_FALSE(std::filesystem::exists(inbox.path / "bad.bin"));
-        REQUIRE_FALSE(std::filesystem::exists(inbox.path / (".sundeck-download-" + transferId + ".tmp")));
-    }
-
-    SECTION("propagates HTTP 410 FILE_OFFER_EXPIRED and HTTP 403 LICENSE_PRO_REQUIRED") {
-        TemporaryInboxDir inbox("http-errors");
-        {
-            const nlohmann::json expiredJson = {
-                {"ok", false},
-                {"error", {{"code", "FILE_OFFER_EXPIRED"}, {"message", "Expired"}, {"retryable", false}}}
-            };
-            LoopbackDownloadServer server(serverContext, http::status::gone, expiredJson.dump(), "application/json");
-            sundeck::sync::SyncHttpClient client;
-            try {
-                (void)client.DownloadFile(
-                    LoopbackCreds(server.port(), certificate.fingerprint),
-                    MakeOffer(transferId, "expired.bin", payload),
-                    inbox.path, {}, nullptr, spaceProbe);
-                FAIL("Expected FILE_OFFER_EXPIRED");
-            } catch (const sundeck::sync::SyncError& err) {
-                REQUIRE(err.code == "FILE_OFFER_EXPIRED");
-            }
-            server.Wait();
-        }
-        {
-            const nlohmann::json gateJson = {
-                {"ok", false},
-                {"error", {{"code", "LICENSE_PRO_REQUIRED"}, {"message", "Pro required"}, {"retryable", false}}}
-            };
-            LoopbackDownloadServer server(serverContext, http::status::forbidden, gateJson.dump(), "application/json");
-            sundeck::sync::SyncHttpClient client;
-            try {
-                (void)client.DownloadFile(
-                    LoopbackCreds(server.port(), certificate.fingerprint),
-                    MakeOffer(transferId, "pro.bin", payload),
-                    inbox.path, {}, nullptr, spaceProbe);
-                FAIL("Expected LICENSE_PRO_REQUIRED");
-            } catch (const sundeck::sync::SyncError& err) {
-                REQUIRE(err.code == "LICENSE_PRO_REQUIRED");
-            }
-            server.Wait();
-        }
-    }
-
-    SECTION("mid-stream cancellation removes .tmp and throws FILE_OFFER_CANCELLED") {
-        TemporaryInboxDir inbox("cancel");
-        LoopbackDownloadServer server(serverContext, http::status::ok, payload, "application/octet-stream", true);
-        sundeck::sync::SyncHttpClient client;
-        std::atomic<bool> cancelFlag{false};
-        try {
-            (void)client.DownloadFile(
-                LoopbackCreds(server.port(), certificate.fingerprint),
-                MakeOffer(transferId, "cancel.bin", payload),
-                inbox.path,
-                [&cancelFlag](std::uint64_t received, std::uint64_t) {
-                    if (received > 0) cancelFlag.store(true);
-                },
-                &cancelFlag,
-                spaceProbe);
-            FAIL("Expected FILE_OFFER_CANCELLED");
-        } catch (const sundeck::sync::SyncError& err) {
-            REQUIRE(err.code == "FILE_OFFER_CANCELLED");
-        }
-        server.Wait();
-        REQUIRE_FALSE(std::filesystem::exists(inbox.path / "cancel.bin"));
-        REQUIRE_FALSE(std::filesystem::exists(inbox.path / (".sundeck-download-" + transferId + ".tmp")));
-    }
 }
 
 TEST_CASE("manual pairing refuses a replacement certificate after an anonymous probe") {
@@ -657,7 +506,7 @@ TEST_CASE("Legacy activation checks the reviewed Mac and only removes acknowledg
     const auto credentials = LoopbackCreds(acceptor.local_endpoint().port(), certificate.fingerprint);
     auto other = credentials;
     other.server_id.back() = '9';
-    TemporaryInboxDir dir(CredentialStore::NewUuid());
+    TemporaryDirectory dir(CredentialStore::NewUuid());
     const auto legacyPath = dir.path / "license.dat";
     const sundeck::license::LicenseStore legacy(legacyPath);
     const auto perDevice = legacy.ForDevice(credentials.server_id);
@@ -793,7 +642,7 @@ TEST_CASE("G2 upload sends fixed-length raw bytes, base64url metadata and a zero
 
     for (const auto& payload : {std::string(), std::string(170 * 1024, 's')}) {
         LoopbackUploadServer server(context, receipt);
-        TemporaryInboxDir temp("g2-upload");
+        TemporaryDirectory temp("g2-upload");
         const auto source = std::filesystem::canonical(temp.path) / "source.bin";
         { std::ofstream stream(source, std::ios::binary); stream << payload; }
         const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
@@ -835,7 +684,7 @@ TEST_CASE("G2 download sends a revision and hides incomplete or cancelled files"
     const std::string root = "550e8400-e29b-41d4-a716-446655440011";
     const std::string payload(156 * 1024, 'g');
     const FsDownloadRequest request{root, "folder/CON.txt", "picked-revision", payload.size()};
-    TemporaryInboxDir temp("g2-download");
+    TemporaryDirectory temp("g2-download");
     const auto destination = std::filesystem::canonical(temp.path);
     SyncHttpClient client;
 

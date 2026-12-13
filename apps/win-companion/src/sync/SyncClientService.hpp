@@ -66,13 +66,10 @@ public:
 
     void SendLocalText(std::string text, std::string sha256);
     void SendLocalImage(std::vector<std::byte> png, std::string sha256);
-    void EnqueueFiles(std::vector<std::filesystem::path> files);
-    [[nodiscard]] bool CanUploadFiles();
     void BeginStreamIntent();
     void CancelStreamIntent();
     void RequestRemoteState();
     void SendRemoteControlUpdate(RemoteControlChanges changes);
-    void CancelFileDownload(const std::string& transferId);
 
     bool SubmitSunshinePin(const SyncCredentials& target, std::uint64_t generation,
                           const std::string& pin, std::string& errorOut);
@@ -107,22 +104,13 @@ private:
     void RefreshCompanionSession();
     void SendAck(const std::string& id, const std::string& status,
                  std::optional<ErrorDetail> error = std::nullopt);
-    void SendFileTransferAck(const std::string& transferId,
-                             const std::string& status,
-                             std::optional<std::uint64_t> transferredBytes = std::nullopt,
-                             std::optional<std::uint64_t> totalBytes = std::nullopt,
-                             std::optional<std::string> savedName = std::nullopt,
-                             std::optional<ErrorDetail> error = std::nullopt);
-    void HandleFileOffer(const FileOffer& offer);
     struct QueuedJob {
         std::function<void()> fn;
         bool counted = true;
     };
 
     void EnqueueJob(std::function<void()> job, bool countsAsActiveWork = true, bool enforceGeneration = true);
-    void EnqueueDownloadJob(std::function<void()> job);
-    void UploadLoop();
-    void DownloadLoop();
+    void JobLoop();
     [[nodiscard]] Capabilities CurrentEntitlements();
     void SetHostEntitlement(std::optional<HostEntitlement> host);
     void EmitLicenseState();
@@ -160,16 +148,8 @@ private:
     std::condition_variable jobsReady_;
     std::deque<QueuedJob> jobs_;
     bool jobsStopped_ = false;
-    std::thread uploadThread_;
+    std::thread jobThread_;
 
-    std::mutex downloadJobsMutex_;
-    std::condition_variable downloadJobsReady_;
-    std::deque<std::function<void()>> downloadJobs_;
-    bool downloadJobsStopped_ = false;
-    std::thread downloadThread_;
-
-    std::mutex activeDownloadsMutex_;
-    std::map<std::string, std::shared_ptr<std::atomic<bool>>> activeDownloads_;
 };
 
 }  // namespace sundeck::sync

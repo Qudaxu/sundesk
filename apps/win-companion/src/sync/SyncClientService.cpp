@@ -18,7 +18,6 @@
 #include "logging/AsyncLogger.hpp"
 #include "setup/EndpointSelector.hpp"
 #include "setup/LanDiscovery.hpp"
-#include "sync/FileDownloadReceiver.hpp"
 #include "sync/ReconnectBackoff.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/SafeJson.hpp"
@@ -574,21 +573,8 @@ SyncClientService::~SyncClientService() {
         jobs_.clear();
     }
     jobsReady_.notify_all();
-    {
-        std::lock_guard lock(downloadJobsMutex_);
-        downloadJobsStopped_ = true;
-        downloadJobs_.clear();
-    }
-    downloadJobsReady_.notify_all();
-    {
-        std::lock_guard lock(activeDownloadsMutex_);
-        for (const auto& [_, flag] : activeDownloads_) {
-            if (flag) flag->store(true);
-        }
-    }
     if (ioThread_.joinable()) ioThread_.join();
-    if (uploadThread_.joinable()) uploadThread_.join();
-    if (downloadThread_.joinable()) downloadThread_.join();
+    if (jobThread_.joinable()) jobThread_.join();
 }
 
 void SyncClientService::Start() {
@@ -603,8 +589,7 @@ void SyncClientService::Start() {
     }
     LoadActiveDevice();
     if (!storeReadable_) EmitError("FILE_IO_ERROR", "无法读取已配对设备。原有凭据已保留。");
-    uploadThread_ = std::thread([this] { UploadLoop(); });
-    downloadThread_ = std::thread([this] { DownloadLoop(); });
+    jobThread_ = std::thread([this] { JobLoop(); });
     ioThread_ = std::thread([this] {
         try {
             if (Credentials()) CreateSession();
@@ -928,13 +913,6 @@ void SyncClientService::LoadActiveDevice() {
     ++licenseConnectionGeneration_;
     licenseConnected_ = false;
     activating_ = false;
-    {
-        std::lock_guard lock(activeDownloadsMutex_);
-        for (const auto& [id, flag] : activeDownloads_) {
-            (void)id;
-            flag->store(true);
-        }
-    }
     ResetSession();
     auto payload = nlohmann::json{{"paired", false}, {"server_id", savedDevices_.activeId}};
     {
@@ -1136,23 +1114,6 @@ void SyncClientService::SendAck(const std::string& id, const std::string& status
     SendJson(ToJson(ClipboardAck{id, status, std::move(error)}));
 }
 
-void SyncClientService::SendFileTransferAck(const std::string& transferId,
-                                            const std::string& status,
-                                            std::optional<std::uint64_t> transferredBytes,
-                                            std::optional<std::uint64_t> totalBytes,
-                                            std::optional<std::string> savedName,
-                                            std::optional<ErrorDetail> error) {
-    FileTransferAck ack;
-    ack.transfer_id = transferId;
-    ack.status = status;
-    ack.transferred_bytes = transferredBytes;
-    ack.total_bytes = totalBytes;
-    ack.saved_name = std::move(savedName);
-    ack.timestamp = Now();
-    ack.error = std::move(error);
-    SendJson(ToJson(ack));
-}
-
 void SyncClientService::BeginStreamIntent() {
     asio::post(io_, [this, generation = EventGeneration()] {
         const auto device = Credentials();
@@ -1234,17 +1195,6 @@ void SyncClientService::SendRemoteControlUpdate(RemoteControlChanges changes) {
     });
 }
 
-void SyncClientService::CancelFileDownload(const std::string& transferId) {
-    {
-        std::lock_guard lock(activeDownloadsMutex_);
-        if (const auto it = activeDownloads_.find(transferId); it != activeDownloads_.end() && it->second) {
-            it->second->store(true);
-        }
-    }
-    SendFileTransferAck(transferId, "cancelled");
-    Emit("download_cancelled", {{"id", transferId}});
-}
-
 void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     const auto type = message.at("type").get<std::string>();
     if (type == "ping") {
@@ -1283,23 +1233,6 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
             {"error", sync.error ? ToJson(*sync.error) : nlohmann::json(nullptr)}
         };
         Emit("remote_state_sync", std::move(payload));
-        return;
-    }
-    if (type == "file_offer") {
-        const auto offer = FileOfferFromJson(message);
-        HandleFileOffer(offer);
-        return;
-    }
-    if (type == "file_transfer_ack") {
-        const auto ack = FileTransferAckFromJson(message);
-        if (ack.status == "cancelled") {
-            std::lock_guard lock(activeDownloadsMutex_);
-            if (const auto it = activeDownloads_.find(ack.transfer_id);
-                it != activeDownloads_.end() && it->second) {
-                it->second->store(true);
-            }
-            Emit("download_cancelled", {{"id", ack.transfer_id}});
-        }
         return;
     }
     if (type != "clipboard_sync") throw std::invalid_argument("unsupported WebSocket message type");
@@ -1350,216 +1283,6 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     });
 }
 
-void SyncClientService::HandleFileOffer(const FileOffer& offer) {
-    auto credentials = Credentials();
-    if (!credentials) {
-        SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt,
-                            ErrorDetail{"AUTH_TOKEN_MISSING", "Windows client is not paired.", false, std::nullopt});
-        return;
-    }
-    if (!CurrentEntitlements().file_download) {
-        const ErrorDetail err{"LICENSE_PRO_REQUIRED",
-                              "Mac 端试用已到期，接收来自 Mac 的文件需要激活 SunDeck 永久授权。", false, std::nullopt};
-        SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt, err);
-        Emit("download_error", {{"id", offer.transfer_id}, {"name", offer.file_name},
-                                {"code", err.code}, {"message", err.message}});
-        return;
-    }
-
-    const auto inboxDir = DefaultInboxDirectory();
-    try {
-        (void)SanitizeWindowsFilename(offer.file_name);
-        if (offer.size_bytes > kMaxFileTransferBytes) {
-            throw SyncError("FILE_TOO_LARGE", "Offered file exceeds 4 GiB limit.", 413, false);
-        }
-        EnsureSufficientDiskSpace(inboxDir, offer.size_bytes);
-    } catch (const SyncError& err) {
-        SendFileTransferAck(offer.transfer_id, "rejected", std::nullopt, std::nullopt, std::nullopt,
-                            ErrorDetail{err.code, err.what(), err.retryable, std::nullopt});
-        Emit("download_error", {{"id", offer.transfer_id}, {"name", offer.file_name},
-                                {"code", err.code}, {"message", err.what()}});
-        return;
-    }
-
-    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-    {
-        std::lock_guard lock(activeDownloadsMutex_);
-        activeDownloads_[offer.transfer_id] = cancelFlag;
-    }
-
-    SendFileTransferAck(offer.transfer_id, "accepted");
-    Emit("download_started", {
-        {"id", offer.transfer_id},
-        {"name", offer.file_name},
-        {"total_bytes", offer.size_bytes},
-        {"sha256", offer.sha256},
-        {"timestamp", Now()}
-    });
-
-    EnqueueDownloadJob([this, credentials = *credentials, offer, inboxDir, cancelFlag] {
-        struct CleanupGuard {
-            std::mutex& mtx;
-            std::map<std::string, std::shared_ptr<std::atomic<bool>>>& map;
-            std::string id;
-            ~CleanupGuard() {
-                std::lock_guard lock(mtx);
-                map.erase(id);
-            }
-        } guard{activeDownloadsMutex_, activeDownloads_, offer.transfer_id};
-
-        constexpr int kMaxAttempts = 3;
-        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
-            if (cancelFlag->load()) {
-                Emit("download_cancelled", {{"id", offer.transfer_id}});
-                return;
-            }
-            try {
-                SyncHttpClient client;
-                auto lastAckAt = steadyClock::now();
-                std::uint64_t lastAckBytes = 0;
-
-                const auto committed = client.DownloadFile(
-                    credentials, offer, inboxDir,
-                    [this, &offer, &lastAckAt, &lastAckBytes](std::uint64_t received, std::uint64_t total) {
-                        const auto now = steadyClock::now();
-                        const bool fivePercent = (total > 0 && received > lastAckBytes &&
-                                                  (received - lastAckBytes) * 20 >= total);
-                        const bool halfSecond = (now - lastAckAt >= std::chrono::milliseconds(500));
-                        if (received == total || fivePercent || halfSecond) {
-                            lastAckAt = now;
-                            lastAckBytes = received;
-                            SendFileTransferAck(offer.transfer_id, "downloading", received, total);
-                            Emit("download_progress", {
-                                {"id", offer.transfer_id},
-                                {"received_bytes", received},
-                                {"total_bytes", total}
-                            });
-                        }
-                    },
-                    cancelFlag.get());
-
-                // Only report saved_name over WebSocket (never leak Windows local directory path).
-                SendFileTransferAck(offer.transfer_id, "completed",
-                                    committed.size_bytes, committed.size_bytes,
-                                    committed.saved_name);
-                Emit("download_complete", {
-                    {"id", offer.transfer_id},
-                    {"name", offer.file_name},
-                    {"saved_name", committed.saved_name},
-                    {"saved_path", Utf8FromPath(committed.saved_path)},
-                    {"size_bytes", committed.size_bytes},
-                    {"sha256", committed.sha256},
-                    {"timestamp", Now()}
-                });
-                return;
-            } catch (const SyncError& err) {
-                if (err.code == "FILE_OFFER_CANCELLED" || cancelFlag->load()) {
-                    Emit("download_cancelled", {{"id", offer.transfer_id}});
-                    return;
-                }
-                const bool canRetry = err.retryable && attempt < kMaxAttempts && Now() < offer.expires_at;
-                if (canRetry) {
-                    sundeck::log::Log()->warn("download retry attempt={} code={}", attempt, err.code);
-                    continue;
-                }
-                SendFileTransferAck(offer.transfer_id, "failed", std::nullopt, std::nullopt, std::nullopt,
-                                    ErrorDetail{err.code, err.what(), false, std::nullopt});
-                Emit("download_error", {
-                    {"id", offer.transfer_id},
-                    {"name", offer.file_name},
-                    {"code", err.code},
-                    {"message", err.what()}
-                });
-                return;
-            } catch (const std::exception& err) {
-                SendFileTransferAck(offer.transfer_id, "failed", std::nullopt, std::nullopt, std::nullopt,
-                                    ErrorDetail{"FILE_IO_ERROR", err.what(), false, std::nullopt});
-                Emit("download_error", {
-                    {"id", offer.transfer_id},
-                    {"name", offer.file_name},
-                    {"code", "FILE_IO_ERROR"},
-                    {"message", err.what()}
-                });
-                return;
-            } catch (...) {
-                SendFileTransferAck(offer.transfer_id, "failed", std::nullopt, std::nullopt, std::nullopt,
-                                    ErrorDetail{"FILE_IO_ERROR", "下载文件时发生未知异常。", false, std::nullopt});
-                Emit("download_error", {
-                    {"id", offer.transfer_id},
-                    {"name", offer.file_name},
-                    {"code", "FILE_IO_ERROR"},
-                    {"message", "下载文件时发生未知异常。"}
-                });
-                return;
-            }
-        }
-    });
-}
-
-bool SyncClientService::CanUploadFiles() {
-    return CurrentEntitlements().file_upload;
-}
-
-void SyncClientService::EnqueueFiles(std::vector<std::filesystem::path> files) {
-    asio::post(io_, [this, generation = EventGeneration(), files = std::move(files)]() mutable {
-        if (generation != deviceGeneration_) return;
-        auto credentials = Credentials();
-        if (!credentials) {
-            EmitError("AUTH_TOKEN_MISSING", "Pair with a Mac before sending files.");
-            return;
-        }
-        const bool uploadAllowed = CurrentEntitlements().file_upload;
-        const bool trialEnded = hostEntitlement_ && hostEntitlement_->license_tier == "expired";
-        const char* deniedCode = trialEnded ? "LICENSE_PRO_REQUIRED" : "FILE_SEND_UNAVAILABLE";
-        const char* deniedMessage = trialEnded ? "Mac 端试用已到期，发送文件到 Mac 需要激活 SunDeck 永久授权。"
-                                               : "暂时无法发送文件，请刷新 Mac 状态。";
-        if (!uploadAllowed) EmitError(deniedCode, deniedMessage);
-        for (const auto& file : files) {
-            const auto id = CredentialStore::NewUuid();
-            const auto name = FilenameUtf8(file);
-            if (!uploadAllowed) {
-                Emit("upload_error", {{"id", id}, {"name", name},
-                                      {"code", deniedCode}, {"message", deniedMessage}});
-                continue;
-            }
-            std::error_code ec;
-            if (std::filesystem::is_directory(file, ec)) {
-                Emit("upload_error", {{"id", id}, {"name", name},
-                                      {"code", "FILE_INVALID_FILENAME"},
-                                      {"message", "暂不支持直接发送文件夹，请先压缩为 ZIP 后发送。"}});
-                continue;
-            }
-            const auto size = std::filesystem::file_size(file, ec);
-            if (ec) {
-                Emit("upload_error", {{"id", id}, {"name", name}, {"message", "File is unavailable."}});
-                continue;
-            }
-            Emit("upload_queued", {{"id", id}, {"name", name}, {"size_bytes", size}});
-            EnqueueJob([this, credentials = *credentials, file, id, name, size] {
-                try {
-                    SyncHttpClient client;
-                    std::uint64_t lastReported = 0;
-                    auto response = client.UploadFile(credentials, file,
-                        [this, &id, &lastReported](std::uint64_t sent, std::uint64_t total) {
-                            if (sent == total || sent == 0 || sent - lastReported >= 1048576) {
-                                lastReported = sent;
-                                Emit("upload_progress", {{"id", id}, {"sent_bytes", sent}, {"total_bytes", total}});
-                            }
-                        });
-                    Emit("upload_complete", {{"id", id}, {"name", name}, {"saved_name", response.saved_name},
-                                             {"size_bytes", response.size_bytes}, {"sha256", response.sha256}});
-                } catch (const SyncError& error) {
-                    Emit("upload_error", {{"id", id}, {"name", name}, {"code", error.code}, {"message", error.what()}});
-                } catch (const std::exception& error) {
-                    Emit("upload_error", {{"id", id}, {"name", name}, {"message", error.what()}});
-                } catch (...) {
-                    Emit("upload_error", {{"id", id}, {"name", name}, {"message", "上传文件时发生未知异常。"}});
-                }
-            });
-        }
-    });
-}
-
 void SyncClientService::EnqueueJob(std::function<void()> job, bool countsAsActiveWork, bool enforceGeneration) {
     {
         std::lock_guard lock(jobsMutex_);
@@ -1581,55 +1304,6 @@ void SyncClientService::EnqueueJob(std::function<void()> job, bool countsAsActiv
     jobsReady_.notify_one();
 }
 
-void SyncClientService::EnqueueDownloadJob(std::function<void()> job) {
-    {
-        std::lock_guard lock(downloadJobsMutex_);
-        if (downloadJobsStopped_) return;
-        downloadJobs_.push_back([this, generation = deviceGeneration_.load(), job = std::move(job)] {
-            workerDeviceGeneration = generation;
-            if (generation == deviceGeneration_ && job) job();
-        });
-        ++activeWork_;
-    }
-    downloadJobsReady_.notify_one();
-}
-
-void SyncClientService::DownloadLoop() {
-    try {
-        while (true) {
-            std::function<void()> job;
-            {
-                std::unique_lock lock(downloadJobsMutex_);
-                downloadJobsReady_.wait(lock, [this] { return downloadJobsStopped_ || !downloadJobs_.empty(); });
-                if (downloadJobsStopped_) return;
-                job = std::move(downloadJobs_.front());
-                downloadJobs_.pop_front();
-            }
-            struct LoopGuard {
-                std::atomic<unsigned>& work;
-                ~LoopGuard() {
-                    workerDeviceGeneration.reset();
-                    --work;
-                }
-            } guard{activeWork_};
-
-            try {
-                if (job) job();
-            } catch (const std::exception& error) {
-                sundeck::log::Log()->error("DownloadLoop job exception: {}", error.what());
-                try { ReportException(error); } catch (...) {}
-            } catch (...) {
-                sundeck::log::Log()->error("DownloadLoop job unknown exception");
-                try { EmitError("PROTO_INTERNAL_ERROR", "后台下载任务发生未知异常。"); } catch (...) {}
-            }
-        }
-    } catch (const std::exception& fatal) {
-        sundeck::log::Log()->error("DownloadLoop top-level exception: {}", fatal.what());
-    } catch (...) {
-        sundeck::log::Log()->error("DownloadLoop top-level unknown exception");
-    }
-}
-
 Capabilities SyncClientService::CurrentEntitlements() {
     std::lock_guard lock(licenseMutex_);
     if (hostEntitlement_ && hostEntitlement_->license_tier != "expired") return hostEntitlement_->capabilities;
@@ -1638,7 +1312,7 @@ Capabilities SyncClientService::CurrentEntitlements() {
     return disabled;
 }
 
-void SyncClientService::UploadLoop() {
+void SyncClientService::JobLoop() {
     try {
         while (true) {
             QueuedJob job;
@@ -1661,17 +1335,17 @@ void SyncClientService::UploadLoop() {
             try {
                 if (job.fn) job.fn();
             } catch (const std::exception& error) {
-                sundeck::log::Log()->error("UploadLoop job exception: {}", error.what());
+                sundeck::log::Log()->error("JobLoop job exception: {}", error.what());
                 try { ReportException(error); } catch (...) {}
             } catch (...) {
-                sundeck::log::Log()->error("UploadLoop job unknown exception");
+                sundeck::log::Log()->error("JobLoop job unknown exception");
                 try { EmitError("PROTO_INTERNAL_ERROR", "后台任务发生未知异常。"); } catch (...) {}
             }
         }
     } catch (const std::exception& fatal) {
-        sundeck::log::Log()->error("UploadLoop top-level exception: {}", fatal.what());
+        sundeck::log::Log()->error("JobLoop top-level exception: {}", fatal.what());
     } catch (...) {
-        sundeck::log::Log()->error("UploadLoop top-level unknown exception");
+        sundeck::log::Log()->error("JobLoop top-level unknown exception");
     }
 }
 

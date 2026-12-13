@@ -49,8 +49,8 @@ void TrayController::UpdateTooltip(std::wstring text) {
     (void)::Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 
-void TrayController::ShowBalloon(std::wstring title, std::wstring text) {
-    if (!added_) return;
+bool TrayController::ShowBalloon(std::wstring title, std::wstring text) {
+    if (!added_) return false;
     NOTIFYICONDATAW balloon = nid_;
     balloon.uFlags = NIF_INFO;
     balloon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
@@ -58,7 +58,7 @@ void TrayController::ShowBalloon(std::wstring title, std::wstring text) {
     if (text.size() >= 256) text.resize(255);
     wcscpy_s(balloon.szInfoTitle, title.c_str());
     wcscpy_s(balloon.szInfo, text.c_str());
-    (void)::Shell_NotifyIconW(NIM_MODIFY, &balloon);
+    return ::Shell_NotifyIconW(NIM_MODIFY, &balloon) == TRUE;
 }
 
 void TrayController::HandleTaskbarRestart() {

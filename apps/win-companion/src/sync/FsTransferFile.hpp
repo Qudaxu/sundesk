@@ -6,7 +6,7 @@
 #include <span>
 #include <string_view>
 
-#include "sync/FileDownloadReceiver.hpp"
+#include "sync/FilePath.hpp"
 
 namespace sundeck::sync {
 

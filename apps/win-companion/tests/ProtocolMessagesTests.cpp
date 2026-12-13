@@ -83,12 +83,9 @@ TEST_CASE("clipboard ack heartbeat and errors round trip") {
     REQUIRE(decoded.error.details->at("remaining_attempts") == 0);
 }
 
-TEST_CASE("blob and file upload responses round trip") {
+TEST_CASE("clipboard Blob upload responses round trip") {
     const BlobUploadResponse blob{kDigest, "/api/v1/blobs/" + kDigest, "image/jpeg", 100, 1732500300};
     REQUIRE(BlobUploadResponseFromJson(ToJson(blob)).mime == "image/jpeg");
-    const FileUploadResponse file{kId, "设计稿 v2.pdf", "~/Downloads/SunDeckInbox/设计稿 v2.pdf",
-                                  52428800, kDigest};
-    REQUIRE(FileUploadResponseFromJson(ToJson(file)).saved_name == "设计稿 v2.pdf");
 }
 
 TEST_CASE("unknown fields malformed UUIDs and invalid enums are rejected") {
@@ -245,56 +242,7 @@ TEST_CASE("remote_control_request and remote_state_sync enforce G2 shapes") {
     REQUIRE_THROWS(RemoteStateSyncFromJson(rejected));
 }
 
-TEST_CASE("file_offer file_transfer_ack and v1.0 error codes validate strictly") {
-    FileOffer offer;
-    offer.transfer_id = kId;
-    offer.file_name = "设计稿 v2.pdf";
-    offer.size_bytes = 52428800;
-    offer.sha256 = kDigest;
-    offer.mime = "application/pdf";
-    offer.download_url = "/api/v1/files/download/" + kId;
-    offer.expires_at = 1732500600;
-    offer.timestamp = 1732500000;
-    offer.auto_accept_hint = true;
-    const auto offerJson = ToJson(offer);
-    REQUIRE(FileOfferFromJson(offerJson).file_name == "设计稿 v2.pdf");
-
-    json externalUrl = offerJson;
-    externalUrl["download_url"] = "https://evil.example.com/payload.exe";
-    REQUIRE_THROWS(FileOfferFromJson(externalUrl));
-
-    json wrongUuidUrl = offerJson;
-    wrongUuidUrl["download_url"] = "/api/v1/files/download/" + kOtherId;
-    REQUIRE_THROWS(FileOfferFromJson(wrongUuidUrl));
-
-    json oversize = offerJson;
-    oversize["size_bytes"] = kMaxFileTransferBytes + 1ULL;
-    REQUIRE_THROWS(FileOfferFromJson(oversize));
-
-    FileTransferAck ack;
-    ack.transfer_id = kId;
-    ack.status = "downloading";
-    ack.transferred_bytes = 65536;
-    ack.total_bytes = 52428800;
-    ack.timestamp = 1732500002;
-    REQUIRE(FileTransferAckFromJson(ToJson(ack)).status == "downloading");
-
-    FileTransferAck completed;
-    completed.transfer_id = kId;
-    completed.status = "completed";
-    completed.transferred_bytes = 52428800;
-    completed.total_bytes = 52428800;
-    completed.saved_name = "设计稿 v2 (1).pdf";
-    completed.timestamp = 1732500005;
-    REQUIRE(FileTransferAckFromJson(ToJson(completed)).saved_name == "设计稿 v2 (1).pdf");
-
-    REQUIRE_THROWS(FileTransferAckFromJson(json{
-        {"type", "file_transfer_ack"},
-        {"transfer_id", kId},
-        {"status", "failed"},
-        {"timestamp", 1732500006}
-    }));
-
+TEST_CASE("retired file error codes still decode for compatibility") {
     const std::vector<std::string> v1Codes = {
         "FILE_OFFER_NOT_FOUND", "FILE_OFFER_EXPIRED", "FILE_OFFER_CANCELLED",
         "FILE_SOURCE_UNREADABLE", "LICENSE_PRO_REQUIRED",

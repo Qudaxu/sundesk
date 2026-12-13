@@ -18,6 +18,5 @@ constexpr int kTrayCmdClipboardPause = 113;
 constexpr int kTrayCmdReturnToRemote = 114;
 constexpr int kTrayCmdExit = 130;
 constexpr UINT kTrayIconId = 1;
-constexpr int kFileHotkeyId = 0x5344;
 
 }  // namespace sundeck::win
