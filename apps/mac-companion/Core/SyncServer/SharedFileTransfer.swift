@@ -104,11 +104,12 @@ final class SharedUpload: @unchecked Sendable {
         guard metadata.size_bytes <= capacity else {
             throw SharedFolderAccessError(.fileTooLarge, "File exceeds the permitted limit.")
         }
-        // There is no conditional replacement primitive safe against unrelated local writers.
-        guard metadata.conflict == "keep_both" else {
-            throw SharedFolderAccessError(.fsConflict, "This location cannot safely overwrite a concurrently editable file. Keep both instead.")
-        }
         let opened = try scope.withParent { parent, _ in
+            // A path-based swap cannot compare the destination revision at publication.
+            // Check the grant before rejecting and before allocating a temporary file.
+            guard metadata.conflict == "keep_both" else {
+                throw SharedFolderAccessError(.fsConflict, "This location cannot safely overwrite a concurrently editable file. Keep both instead.")
+            }
             var space = statvfs()
             guard fstatvfs(parent, &space) == 0 else { throw SharedFolderAccessError.operationFailed(errno) }
             let (available, overflow) = UInt64(space.f_frsize).multipliedReportingOverflow(by: UInt64(space.f_bavail))

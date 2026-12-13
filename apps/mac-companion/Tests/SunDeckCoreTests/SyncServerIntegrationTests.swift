@@ -56,9 +56,10 @@ final class SyncServerIntegrationTests: XCTestCase {
             }
         }
 
-        func request(_ endpoint: String, body: Data = Data(), headers: [String: String] = [:]) throws -> (Int, Data) {
+        func request(_ endpoint: String, body: Data = Data(), headers: [String: String] = [:],
+                     token: String? = nil) throws -> (Int, Data) {
             var auth = headers
-            auth["Authorization"] = "Bearer " + pair.token
+            auth["Authorization"] = "Bearer " + (token ?? pair.token)
             return try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
                 method: endpoint == "roots" ? "GET" : "POST", path: "/api/v1/fs/" + endpoint,
                 headers: auth, body: body))
@@ -78,16 +79,28 @@ final class SyncServerIntegrationTests: XCTestCase {
 
         let incoming = Data(repeating: 0xAB, count: 130_000)
         func upload(_ data: Data, path: String = "报告.txt", match: Bool = true,
-                    requireAbsent: Bool = false) throws -> (Int, Data) {
+                    requireAbsent: Bool = false, replaceRevision: String? = nil,
+                    token: String? = nil) throws -> (Int, Data) {
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            let fields: [String: Any] = ["root_id": root, "path": path, "transfer_id": UUID().uuidString,
+            var fields: [String: Any] = ["root_id": root, "path": path, "transfer_id": UUID().uuidString,
                 "size_bytes": data.count, "sha256": match ? digest : String(repeating: "a", count: 64),
-                "conflict": "keep_both"]
+                "conflict": replaceRevision == nil ? "keep_both" : "overwrite"]
+            if let replaceRevision { fields["revision"] = replaceRevision }
             let metadata = Base64URLCodec.encodeUnpadded(try JSONSerialization.data(withJSONObject: fields))
             var headers = ["X-SunDeck-Metadata": metadata]
             if requireAbsent { headers["X-SunDeck-Require-Absent"] = "1" }
-            return try request("upload", body: data, headers: headers)
+            return try request("upload", body: data, headers: headers, token: token)
         }
+        let ungranted = try pairSessionClient(server, id: UUID().uuidString)
+        XCTAssertEqual(try upload(Data(), replaceRevision: revision, token: ungranted).0, 403)
+        XCTAssertEqual(try upload(Data(), replaceRevision: revision).0, 409)
+        let refreshed = try JSONSerialization.jsonObject(with: request("stat-batch", body: statBody).1)
+            as? [String: [[String: Any]]]
+        let freshRevision = try XCTUnwrap(refreshed?["entries"]?.first?["revision"] as? String)
+        XCTAssertNotEqual(revision, freshRevision)
+        XCTAssertEqual(try upload(Data(), replaceRevision: freshRevision).0, 409)
+        XCTAssertEqual(try Data(contentsOf: target), Data("Changed".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["报告.txt"])
         let conflict = try upload(incoming, requireAbsent: true)
         XCTAssertEqual(conflict.0, 409)
         XCTAssertTrue(String(decoding: conflict.1, as: UTF8.self).contains("FS_CONFLICT"))
