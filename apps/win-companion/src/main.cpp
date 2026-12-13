@@ -243,6 +243,7 @@ nlohmann::json BuildTransferState(const AppContext& ctx) {
     const auto up = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_upload_file_bytes", maximum) : maximum;
     const auto down = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_download_file_bytes", maximum) : maximum;
     return {{"type", "transfer_state"}, {"mac_name", ctx.serverName}, {"remote_ready", remote},
+            {"mac_id", ctx.activeDeviceId},
             {"scope", std::to_string(ctx.transferEpoch.load())}, {"jobs", ctx.transferJobs},
             {"notification_job", ctx.transferFocusJob}, {"upload_limit", std::min(maximum, up)},
             {"download_limit", std::min(maximum, down)}};
