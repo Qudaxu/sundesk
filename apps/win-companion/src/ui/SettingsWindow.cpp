@@ -430,6 +430,10 @@ void SettingsWindow::PushState(const nlohmann::json& state) {
     if (!webview_) {
         return;
     }
+    if (page_ == Page::FileTransfers) {
+        webview_->PostWebMessageAsJson(Utf8ToWide(state.dump()).c_str());
+        return;
+    }
     nlohmann::json envelope;
     envelope["type"] = "state";
     envelope["payload"] = state;

@@ -80,6 +80,8 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
     ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
                   kTrayCmdReturnToRemote, i18n::W(L"Check Moonlight Picture (&R)", L"核对 Moonlight 画面(&R)"));
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, i18n::W(L"Open Dashboard (&S)...", L"打开主控台(&S)..."));
+    if (data.fileTransfersReady)
+        ::AppendMenuW(menu, MF_STRING, kTrayCmdFileTransfers, i18n::W(L"File Transfers (&F)...", L"文件传输(&F)..."));
     ::AppendMenuW(menu, MF_STRING | (data.dockEnabled ? MF_CHECKED : MF_UNCHECKED),
                   kTrayCmdToggleDock, i18n::W(L"Show Floating Dock (&D)", L"显示悬浮控制坞(&D)"));
     ::AppendMenuW(menu, MF_STRING | (data.clipboardPaused ? MF_CHECKED : MF_UNCHECKED),

@@ -32,6 +32,7 @@ public:
     void Show();
     void ShowTransfer(HWND origin, bool verifiedStream, std::function<bool()> originStillCurrent);
     void HideTransfer();
+    [[nodiscard]] bool IsShown() const noexcept { return hwnd_ && ::IsWindowVisible(hwnd_); }
     [[nodiscard]] bool IsVisible() const noexcept { return hwnd_ != nullptr; }
     void PushState(const nlohmann::json& state);
     void Destroy();

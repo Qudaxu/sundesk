@@ -14,6 +14,7 @@ struct TrayMenuData {
     bool clipboardPaused = false;
     bool dockEnabled = true;
     bool moonlightRunning = false;
+    bool fileTransfersReady = false;
 };
 
 class TrayController {
