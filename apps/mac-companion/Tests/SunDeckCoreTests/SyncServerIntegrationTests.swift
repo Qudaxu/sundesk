@@ -1775,3 +1775,45 @@ private final class IntegrationMockDisplayDriver: VirtualDisplayDriver, @uncheck
         waitForVirtualDisplayOffline: Bool
     ) -> Bool { true }
 }
+
+extension SyncServerIntegrationTests {
+    func testLoopbackTransfersExactlyFourGiB() throws {
+        guard let script = ProcessInfo.processInfo.environment["SUNDECK_G2_SOAK_CLIENT"], !script.isEmpty else {
+            throw XCTSkip("Set SUNDECK_G2_SOAK_CLIENT to the absolute path of scripts/test-g2-4gib-client.py.")
+        }
+        let temp = FileManager.default.temporaryDirectory.path
+        let base = URL(fileURLWithPath: temp.hasPrefix("/var/") ? "/private" + temp : temp)
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let shared = base.appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Loopback")
+        try server.setSharedFolder(shared, allowedClientIds: [id])
+        let request = buildHTTPRequest(method: "GET", path: "/api/v1/fs/roots",
+                                       headers: ["Authorization": "Bearer " + pair.token], body: Data())
+        let response = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: request)
+        XCTAssertEqual(response.statusCode, 200)
+        let roots = try JSONSerialization.jsonObject(with: response.body) as? [String: [[String: String]]]
+        let root = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let input = Pipe()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        child.arguments = ["python3", "-E", script]
+        child.standardInput = input
+        try child.run()
+        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: [
+            "root": root, "token": pair.token, "fingerprint": fp, "port": port
+        ]))
+        try input.fileHandleForWriting.close()
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationStatus, 0)
+    }
+}
