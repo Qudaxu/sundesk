@@ -217,7 +217,13 @@ void RefreshUi(AppContext& ctx);
 void SpawnSetupWorker(AppContext& ctx, std::function<void()> work);
 
 using sundeck::sync::FileTransferQueue;
+using sundeck::sync::FsEntry;
+using sundeck::sync::LocalDirectoryLease;
+using sundeck::sync::SyncCredentials;
+using sundeck::sync::SyncHttpClient;
 using sundeck::sync::TransferAccess;
+using sundeck::sync::TransferConflictReview;
+using sundeck::sync::TransferControl;
 using sundeck::sync::TransferDirection;
 using sundeck::sync::TransferJob;
 using sundeck::sync::TransferState;
@@ -292,80 +298,126 @@ void NotifyTransferScopeChanged(AppContext& ctx) {
     });
 }
 
-sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob& job,
-                                             const sundeck::sync::TransferControl& control) {
-    using namespace sundeck::sync;
+SyncCredentials TransferCredentials(const AppContext& ctx, const TransferJob& job) {
     const auto credentials = ctx.sync ? ctx.sync->CurrentCredentialsCopy() : std::nullopt;
     if (!credentials || credentials->server_id != job.serverId || ctx.sync->DeviceGeneration() != job.deviceGeneration)
-        throw SyncError("FS_PATH_FORBIDDEN", "The selected Mac changed.");
-    const auto current = [&] {
+        throw sundeck::sync::SyncError("FS_PATH_FORBIDDEN", "The selected Mac changed.");
+    return *credentials;
+}
+
+struct TransferDestination {
+    const AppContext& ctx;
+    const TransferJob& job;
+    const TransferControl& control;
+    SyncCredentials credentials = TransferCredentials(ctx, job);
+    SyncHttpClient client;
+    bool upload = job.direction == TransferDirection::Upload;
+    LocalDirectoryLease lease = OpenDirectory();
+    std::string directory = upload ? ParentPath(job.remotePath) : job.localPath;
+    std::string originalName = upload ? LeafName(job.remotePath)
+                                      : sundeck::sync::SanitizeWindowsFilename(LeafName(job.remotePath));
+    std::string original = JoinPath(directory, originalName);
+
+    bool IsCurrent() const {
         control.Checkpoint();
         return !ctx.shuttingDown && ctx.sync->DeviceGeneration() == job.deviceGeneration;
-    };
-    if (!current()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
-    SyncHttpClient client;
-    const bool upload = job.direction == TransferDirection::Upload;
-    const auto lease = LocalFsOpenDirectory(job.localRoot, upload
-        ? ParentPath(job.localPath) : job.localPath);
-    const auto destinationDirectory = upload ? ParentPath(job.remotePath) : job.localPath;
-    const auto sourceName = LeafName(job.remotePath);
-    const auto originalName = upload ? sourceName : SanitizeWindowsFilename(sourceName);
-    const auto original = JoinPath(destinationDirectory, originalName);
+    }
 
-    const auto inspect = [&](const std::string& path) -> std::optional<FsEntry> {
-        if (!current()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
+    LocalDirectoryLease OpenDirectory() const {
+        if (!IsCurrent()) throw sundeck::sync::SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
+        return sundeck::sync::LocalFsOpenDirectory(job.localRoot, upload ? ParentPath(job.localPath) : job.localPath);
+    }
+
+    std::optional<FsEntry> Inspect(const std::string& path) {
+        using namespace sundeck::sync;
+        if (!IsCurrent()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
         try {
             if (!upload) return LocalFsStat(lease, path);
-            auto entries = client.FsStatBatch(*credentials, job.remoteRoot, {path}, current);
+            auto entries = client.FsStatBatch(credentials, job.remoteRoot, {path}, [this] { return IsCurrent(); });
             if (!entries.empty()) return std::move(entries.front());
-            return std::nullopt;
         } catch (const SyncError& error) {
             if (error.code != "FS_PATH_FORBIDDEN") throw;
             // A missing or restricted entry supplies no metadata. Only exclusive
             // creation can decide that a proposed destination is still available.
-            return std::nullopt;
         }
-    };
-    const auto review = [&](const std::string& path, std::optional<FsEntry> target) -> TransferNameConflict {
+        return std::nullopt;
+    }
+
+    void ValidateSource() {
+        using namespace sundeck::sync;
+        if (!IsCurrent()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
+        std::optional<FsEntry> source;
+        if (upload) {
+            source = LocalFsStat(lease, job.localPath);
+        } else {
+            auto entries = client.FsStatBatch(credentials, job.remoteRoot, {job.remotePath}, [this] { return IsCurrent(); });
+            if (!entries.empty()) source = std::move(entries.front());
+        }
+        const auto& revision = upload ? job.localRevision : job.remoteRevision;
+        if (!source || source->kind != FsKind::File || source->revision != revision || source->sizeBytes != job.sizeBytes)
+            throw SyncError("FS_SOURCE_CHANGED", "The selected source changed.");
+    }
+
+    TransferConflictReview Review(const std::string& path, std::optional<FsEntry> target, bool initial = false) {
         for (unsigned index = 1; index <= 32; ++index) {
-            const auto name = NumberedTransferFilename(originalName, index);
-            auto candidate = JoinPath(destinationDirectory, name);
-            if (candidate.size() > 4096) continue;
-            if (candidate != path && !inspect(candidate)) {
-                return TransferNameConflict({path, std::move(target), std::move(candidate)});
-            }
+            auto candidate = JoinPath(directory, sundeck::sync::NumberedTransferFilename(originalName, index));
+            if (candidate.size() <= 4096 && candidate != path && !Inspect(candidate))
+                return {path, std::move(target), std::move(candidate), initial};
         }
-        return TransferNameConflict({path, std::move(target), {}});
-    };
-    const auto selectedPath = job.reviewedConflict ? job.reviewedConflict->previewPath : original;
+        return {path, std::move(target), {}, initial};
+    }
+};
+
+std::optional<TransferConflictReview> PreflightFileConflict(AppContext& ctx, const TransferJob& job,
+                                                           const TransferControl& control) {
+    using sundeck::sync::FsKind;
+    TransferDestination destination{ctx, job, control};
+    auto target = destination.Inspect(destination.original);
+    if (!target || target->kind != FsKind::File) return std::nullopt;
+    destination.ValidateSource();
+    return destination.Review(destination.original, std::move(target), true);
+}
+
+sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob& job, const TransferControl& control) {
+    using namespace sundeck::sync;
+    TransferDestination destination{ctx, job, control};
+    auto& client = destination.client;
+    const auto& credentials = destination.credentials;
+    const auto& lease = destination.lease;
+    const auto current = [&] { return destination.IsCurrent(); };
+    const auto selectedPath = job.reviewedConflict ? job.reviewedConflict->previewPath : destination.original;
     if (job.reviewedConflict) {
         const auto& previous = *job.reviewedConflict;
-        const auto target = inspect(previous.targetPath);
+        const auto target = destination.Inspect(previous.targetPath);
         if (target.has_value() != previous.target.has_value() ||
-            (target && target->revision != previous.target->revision)) {
-            throw review(previous.targetPath, target);
+            (target && (target->revision != previous.target->revision || target->kind != previous.target->kind ||
+                        target->sizeBytes != previous.target->sizeBytes || target->modifiedAt != previous.target->modifiedAt))) {
+            throw TransferNameConflict(destination.Review(previous.targetPath, target));
         }
     }
-    if (auto target = inspect(selectedPath)) throw review(selectedPath, std::move(target));
+    if (auto target = destination.Inspect(selectedPath)) {
+        if (!job.reviewedConflict && target->kind == FsKind::File) destination.ValidateSource();
+        throw TransferNameConflict(destination.Review(selectedPath, std::move(target), !job.reviewedConflict));
+    }
 
     try {
-        if (upload) {
+        if (destination.upload) {
             const FsUploadRequest request{.rootId = job.remoteRoot, .path = selectedPath, .transferId = job.id,
                 .sizeBytes = job.sizeBytes, .maxBytes = job.maxBytes, .requireAbsent = true};
-            const auto receipt = client.FsUpload(*credentials, request,
+            const auto receipt = client.FsUpload(credentials, request,
                 lease.path() / PathFromUtf8(LeafName(job.localPath)), control, job.localRevision);
             return {receipt.path, std::nullopt};
         }
         const FsDownloadRequest request{.rootId = job.remoteRoot, .path = job.remotePath,
             .revision = job.remoteRevision, .sizeBytes = job.sizeBytes, .maxBytes = job.maxBytes, .requireAbsent = true,
             .reviewedFilename = LeafName(selectedPath)};
-        const auto destination = client.FsDownload(*credentials, request, lease.path(), control);
-        return {job.remotePath, destination};
+        const auto savedPath = client.FsDownload(credentials, request, lease.path(), control);
+        return {job.remotePath, savedPath};
     } catch (const SyncError& error) {
-        if (!upload && error.code == "NETWORK_UNAVAILABLE") {
+        if (!destination.upload && error.code == "NETWORK_UNAVAILABLE") {
             std::vector<FsEntry> source;
             try {
-                source = client.FsStatBatch(*credentials, job.remoteRoot, {job.remotePath}, current);
+                source = client.FsStatBatch(credentials, job.remoteRoot, {job.remotePath}, current);
             } catch (const SyncError&) {
                 // Preserve the transport error when the host cannot verify the source.
             }
@@ -374,7 +426,7 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
         }
         if (error.code != "FS_CONFLICT") throw;
     }
-    throw review(selectedPath, inspect(selectedPath));
+    throw TransferNameConflict(destination.Review(selectedPath, destination.Inspect(selectedPath)));
 }
 
 void TransferReply(AppContext& ctx, const std::string& requestId, nlohmann::json value, const std::string& code = {}) {
@@ -498,7 +550,7 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                 job.destinationRootName = JsonString(destination.at("root"), "name");
                 jobs.push_back(std::move(job));
             }
-            for (auto& job : jobs) applied = queue.Enqueue(std::move(job)) && applied;
+            applied = queue.EnqueueSelection(std::move(jobs));
         } else if (type == "transfer_cancel_all") {
             queue.CancelAll();
         } else if (type == "transfer_clear") {
@@ -508,9 +560,9 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
         } else if (type == "transfer_retry") {
             applied = queue.Retry(id);
         } else if (type == "transfer_skip") {
-            applied = queue.Skip(id, JsonUint64(message, "review_number", 0));
+            applied = queue.Skip(id, JsonUint64(message, "review_number", 0), JsonBool(message, "apply_to_batch", false));
         } else if (type == "transfer_keep_both") {
-            applied = queue.KeepBoth(id, JsonUint64(message, "review_number", 0));
+            applied = queue.KeepBoth(id, JsonUint64(message, "review_number", 0), JsonBool(message, "apply_to_batch", false));
         } else if (type == "transfer_reveal") {
             applied = false;
             for (const auto& item : queue.Snapshot()) {
@@ -574,7 +626,8 @@ void RefreshTransferJobs(AppContext& ctx) {
                         {"transferred", item.transferredBytes}, {"size", item.job.sizeBytes}, {"code", item.errorCode},
                         {"canReveal", item.state == TransferState::Completed && item.result && item.result->localPath.has_value()}});
         if (item.state == TransferState::Conflict) {
-            nlohmann::json review{{"number", item.reviewNumber}, {"sourceModifiedAt", item.job.sourceModifiedAt}};
+            nlohmann::json review{{"number", item.reviewNumber}, {"sourceModifiedAt", item.job.sourceModifiedAt},
+                                  {"batchEligible", item.batchEligible}};
             if (item.conflictReview) {
                 const auto& conflict = *item.conflictReview;
                 review["targetPath"] = JoinPath(destinationRoot, conflict.targetPath);
@@ -609,6 +662,8 @@ void OpenFileTransfers(AppContext& ctx, HWND returnTo, std::string focusJob = {}
     if (!ctx.transferQueue) {
         ctx.transferQueue = std::make_unique<FileTransferQueue>([&ctx](const auto& job, const auto& control) {
             return RunFileTransfer(ctx, job, control);
+        }, [&ctx](const auto& job, const auto& control) {
+            return PreflightFileConflict(ctx, job, control);
         });
         ctx.transferQueue->SetAccess(CurrentTransferAccess(ctx));
     }
