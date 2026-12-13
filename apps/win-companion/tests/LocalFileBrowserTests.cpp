@@ -10,7 +10,7 @@
 #include <winioctl.h>
 
 #include "sync/CredentialStore.hpp"
-#include "sync/FileDownloadReceiver.hpp"
+#include "sync/FilePath.hpp"
 #include "sync/FsTransferFile.hpp"
 #include "sync/LocalFileBrowser.hpp"
 #include "sync/SyncError.hpp"
