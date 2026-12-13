@@ -126,7 +126,17 @@ final class SyncServerIntegrationTests: XCTestCase {
             return try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["roots"] as? [[String: String]])
         }
         XCTAssertTrue(try roots(first.token).isEmpty)
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: first.token, clientId: a)
+        defer { ws.close() }
+        let initial = try readObject(ws)
+        XCTAssertEqual(initial["type"] as? String, "remote_state_sync")
         try server.setSharedFolder(shared, allowedClientIds: [a])
+        let changed = try readObject(ws)
+        XCTAssertEqual(changed["type"] as? String, "file_access_changed")
+        XCTAssertEqual(changed["server_id"] as? String, server.config.serverId)
+        server.broadcastHostState(reason: .sessionChanged)
+        let videoActivity = try readObject(ws)
+        XCTAssertEqual(videoActivity["type"] as? String, "remote_state_sync")
         XCTAssertTrue(try roots(second.token).isEmpty)
         let id = try XCTUnwrap(roots(first.token).first?["root_id"])
         let requestFields: [String: Any] = ["root_id": id, "path": "", "show_hidden": true]

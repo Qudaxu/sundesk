@@ -436,7 +436,7 @@ public final class SyncServer: @unchecked Sendable {
             let previous = self.sharedFolder.status(currentRevisions: current).allowedClientIds
             try self.sharedFolder.updateGrants(current.filter { selected.contains($0.key) })
             self.cancelSharedFolderRequests(clientIds: previous.subtracting(selected))
-            self.invalidateFolderViews()
+            self.invalidateFolderViews(clientIds: previous.symmetricDifference(selected))
         }
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             try change()
@@ -459,8 +459,22 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
-    private func invalidateFolderViews() {
-        broadcastHostState(reason: .sessionChanged)
+    private func invalidateFolderViews(clientIds: Set<String>? = nil) {
+        struct FileAccessChanged: Encodable {
+            let type = "file_access_changed"
+            let server_id: String
+        }
+        lock.lock()
+        let targets = connections.values.filter { connection in
+            guard connection.isWebSocketActive, let id = connection.authenticatedClientId else { return false }
+            return clientIds?.contains(id.lowercased()) ?? true
+        }
+        let serverId = config.serverId
+        lock.unlock()
+        if !targets.isEmpty, let data = try? JSONEncoder().encode(FileAccessChanged(server_id: serverId)) {
+            let frame = WebSocketCodec.encodeServerFrame(opcode: .text, payload: data)
+            for target in targets { target.sendRaw(frame) }
+        }
         emitSnapshot()
     }
 
@@ -497,7 +511,7 @@ public final class SyncServer: @unchecked Sendable {
                 excludingClientId: nil)
         }
         broadcastHostState(reason: .sessionChanged)
-        emitSnapshot()
+        invalidateFolderViews(clientIds: sharedFolderStatus().allowedClientIds)
     }
 
     public func resumeRemoteData() {
@@ -512,7 +526,7 @@ public final class SyncServer: @unchecked Sendable {
             self.lock.unlock()
             self.refreshClipboardDelivery()
             self.broadcastHostState(reason: .hostChanged)
-            self.emitSnapshot()
+            self.invalidateFolderViews(clientIds: self.sharedFolderStatus().allowedClientIds)
         }
     }
 

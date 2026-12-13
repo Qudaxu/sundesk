@@ -230,7 +230,6 @@ public:
     }
     [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
     [[nodiscard]] const std::string& requestTarget() const noexcept { return requestTarget_; }
-    [[nodiscard]] const std::string& requestBody() const noexcept { return requestBody_; }
     [[nodiscard]] const std::string& requestAuthorization() const noexcept { return requestAuthorization_; }
     [[nodiscard]] http::verb requestMethod() const noexcept { return requestMethod_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }

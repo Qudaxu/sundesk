@@ -14,6 +14,15 @@
       "properties": {"type": {"const": "error"}, "error": {"$ref": "common-error.schema.json#/$defs/ErrorDetail"}}
     },
     {"$ref": "remote-control.schema.json"},
-    {"$ref": "session.schema.json"}
+    {"$ref": "session.schema.json"},
+    {
+      "type": "object",
+      "required": ["type", "server_id"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "file_access_changed"},
+        "server_id": {"type": "string", "format": "uuid"}
+      }
+    }
   ]
 }
