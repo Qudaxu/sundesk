@@ -6,6 +6,7 @@ type JobState = 'queued' | 'preparing' | 'streaming' | 'conflict' | 'completed' 
 interface ConflictReview {
   number: number;
   sourceModifiedAt: number;
+  batchEligible: boolean;
   targetPath?: string;
   previewPath?: string;
   target?: { size: number; modifiedAt: number; kind: 'file' | 'directory' };
@@ -82,6 +83,7 @@ export function TransferWindow() {
   const [state, setState] = useState(initial);
   const [review, setReview] = useState<{ selection: BrowseSelection; scope: string; macId: string } | null>(null);
   const [error, setError] = useState('');
+  const [batchReview, setBatchReview] = useState<number | null>(null);
   const local = useMemo(() => browse('local', ''), []);
   const mac = useMemo(() => state.remote_ready && state.mac_id ? browse('mac', state.scope) : null,
     [state.remote_ready, state.mac_id, state.scope]);
@@ -121,6 +123,16 @@ export function TransferWindow() {
     });
   };
 
+  const resolveConflict = (type: 'transfer_keep_both' | 'transfer_skip', job: Job) => {
+    if (!job.conflict) return;
+    run(type, {
+      id: job.id,
+      review_number: job.conflict.number,
+      apply_to_batch: job.conflict.batchEligible && batchReview === job.conflict.number,
+    });
+    setBatchReview(null);
+  };
+
   const byteCount = new Intl.NumberFormat(lang, { style: 'unit', unit: 'byte', unitDisplay: 'short' });
   const dateTime = new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' });
   const modified = (seconds: number) => {
@@ -151,10 +163,10 @@ export function TransferWindow() {
           )}
           {job.state === 'conflict' && <>
             {job.conflict?.previewPath && <button type="button" className="font-semibold"
-              onClick={() => run('transfer_keep_both', { id: job.id, review_number: job.conflict?.number })}>
+              onClick={() => resolveConflict('transfer_keep_both', job)}>
               {t('Keep both', '保留两者')}
             </button>}
-            <button type="button" onClick={() => run('transfer_skip', { id: job.id, review_number: job.conflict?.number })}>
+            <button type="button" onClick={() => resolveConflict('transfer_skip', job)}>
               {t('Skip', '跳过')}
             </button>
           </>}
@@ -171,6 +183,13 @@ export function TransferWindow() {
                   : t('Check access and try again.', '请检查共享权限后重试。')}</span>
           )}
         </div>
+        {job.state === 'conflict' && job.conflict?.batchEligible && (
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" checked={batchReview === job.conflict.number}
+              onChange={event => setBatchReview(event.target.checked ? job.conflict?.number ?? null : null)} />
+            {t('Apply this choice to matching conflicts in this selection', '对此次所选文件中的同类冲突应用此操作')}
+          </label>
+        )}
         {job.state === 'conflict' && job.conflict && <dl className="grid gap-2 text-sm">
           <div>
             <dt className="font-medium">{t('Selected file', '所选文件')}</dt>

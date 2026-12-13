@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -26,6 +27,7 @@ struct TransferConflictReview {
     std::string targetPath;
     std::optional<FsEntry> target;
     std::string previewPath;
+    bool initialCollision = false;
 };
 
 class TransferNameConflict : public SyncError {
@@ -69,6 +71,7 @@ struct TransferSnapshot {
     std::optional<TransferResult> result;
     std::optional<TransferConflictReview> conflictReview;
     std::uint64_t reviewNumber = 0;
+    bool batchEligible = false;
 };
 
 struct TransferControl {
@@ -86,26 +89,39 @@ struct TransferControl {
 class FileTransferQueue {
 public:
     using Runner = std::function<TransferResult(const TransferJob&, const TransferControl&)>;
-    explicit FileTransferQueue(Runner runner);
+    using Inspector = std::function<std::optional<TransferConflictReview>(const TransferJob&, const TransferControl&)>;
+    explicit FileTransferQueue(Runner runner, Inspector inspector = {});
     ~FileTransferQueue();
     FileTransferQueue(const FileTransferQueue&) = delete;
     FileTransferQueue& operator=(const FileTransferQueue&) = delete;
 
     bool Enqueue(TransferJob job);
+    bool EnqueueSelection(std::vector<TransferJob> jobs);
     bool Cancel(std::string_view id);
-    bool Skip(std::string_view id, std::optional<std::uint64_t> reviewNumber = std::nullopt);
+    bool Skip(std::string_view id, std::optional<std::uint64_t> reviewNumber = std::nullopt,
+              bool applyToBatch = false);
     bool Retry(std::string_view id);
-    bool KeepBoth(std::string_view id, std::uint64_t reviewNumber);
+    bool KeepBoth(std::string_view id, std::uint64_t reviewNumber, bool applyToBatch = false);
     void SetAccess(TransferAccess access);
     void CancelAll();
     void ClearFinished();
     [[nodiscard]] std::vector<TransferSnapshot> Snapshot() const;
 
 private:
+    enum class BatchDecision { KeepBoth, Skip };
+
+    struct Selection {
+        bool inspected = false;
+        std::optional<BatchDecision> decision;
+    };
+
     struct Item {
         TransferSnapshot view;
         std::string stopCode;
         bool committed = false;
+        std::shared_ptr<Selection> selection;
+        std::optional<TransferConflictReview> initialReview;
+        bool confirmBatchSkip = false;
     };
 
     Item* Find(std::string_view id);
@@ -113,13 +129,19 @@ private:
     void Check(const Item& item) const;
     void Run();
     void Requeue(Item& item);
+    void MarkSkipped(Item& item);
+    void InspectSelection(Item& item, const TransferControl& control);
+    bool CanApplyToBatch(const Item& item) const;
+    void HandleConflict(Item& item, std::optional<TransferConflictReview> review);
 
     Runner runner_;
+    Inspector inspector_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::list<Item> items_;
     TransferAccess access_ = TransferAccess::Available;
     bool stopping_ = false;
+    std::uint64_t reviewNumber_ = 0;
     std::jthread worker_;
 };
 
