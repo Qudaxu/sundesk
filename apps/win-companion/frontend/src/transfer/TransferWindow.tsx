@@ -1,0 +1,170 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useLanguage } from '../i18n';
+import { FileBrowser, type BrowseClient, type BrowseSelection } from './FileBrowser';
+
+type JobState = 'queued' | 'preparing' | 'streaming' | 'conflict' | 'completed' | 'skipped' | 'cancelled' | 'failed';
+interface Job {
+  id: string;
+  source: string;
+  destination: string;
+  state: JobState;
+  transferred: number;
+  size: number;
+  code?: string;
+  canReveal: boolean;
+}
+interface TransferState {
+  mac_name: string;
+  remote_ready: boolean;
+  scope: string;
+  upload_limit: number;
+  download_limit: number;
+  jobs: Job[];
+  notification_job?: string;
+}
+interface TransferHost {
+  postMessage(value: unknown): void;
+  addEventListener(name: 'message', listener: (event: MessageEvent) => void): void;
+  removeEventListener(name: 'message', listener: (event: MessageEvent) => void): void;
+}
+const webview = () => (window as Window & { chrome?: { webview?: TransferHost } }).chrome?.webview;
+
+function invoke<T>(type: string, fields: Record<string, unknown> = {}): Promise<T> {
+  const host = webview();
+  if (!host) return Promise.reject(new Error('NETWORK_UNAVAILABLE'));
+  const request_id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const dispose = () => {
+      window.clearTimeout(timeout);
+      host.removeEventListener('message', receive);
+    };
+    const receive = ({ data }: MessageEvent) => {
+      if (data?.type !== 'transfer_reply' || data.request_id !== request_id) return;
+      dispose();
+      if (data.ok) resolve(data.result as T);
+      else reject(new Error(data.code || 'FILE_IO_ERROR'));
+    };
+    const timeout = window.setTimeout(() => { dispose(); reject(new Error('NETWORK_UNAVAILABLE')); }, 20000);
+    host.addEventListener('message', receive);
+    host.postMessage({ type, request_id, ...fields });
+  });
+}
+
+function browse(side: 'local' | 'mac', scope: string): BrowseClient {
+  return {
+    roots: () => invoke('transfer_roots', { side, scope }),
+    list: (root, path, show_hidden) => invoke('transfer_list', { side, scope, root, path, show_hidden }),
+    mkdir: (root, path, name) => invoke('transfer_mkdir', { side, scope, root, path, name }),
+  };
+}
+
+const initial: TransferState = { mac_name: '', remote_ready: false, scope: '', upload_limit: 0, download_limit: 0, jobs: [] };
+const statusNames: Record<JobState, [string, string]> = {
+  preparing: ['Preparing', '准备中'], queued: ['Queued', '排队'], streaming: ['Transferring', '传输中'],
+  conflict: ['Needs confirmation', '待确认'], completed: ['Completed', '已完成'],
+  failed: ['Failed', '失败'], cancelled: ['Cancelled', '已取消'], skipped: ['Skipped', '已跳过'],
+};
+const hide = () => webview()?.postMessage({ type: 'hide_file_transfers' });
+
+export function TransferWindow() {
+  const { lang, t } = useLanguage();
+  const [state, setState] = useState(initial);
+  const [review, setReview] = useState<{ selection: BrowseSelection; scope: string } | null>(null);
+  const [error, setError] = useState('');
+  const local = useMemo(() => browse('local', ''), []);
+  const mac = useMemo(() => state.remote_ready ? browse('mac', state.scope) : null, [state.remote_ready, state.scope]);
+
+  useEffect(() => {
+    const view = webview();
+    const receive = ({ data }: MessageEvent) => {
+      if (data?.type === 'transfer_state') setState(data as TransferState);
+    };
+    view?.addEventListener('message', receive);
+    view?.postMessage({ type: 'get_state' });
+    return () => view?.removeEventListener('message', receive);
+  }, []);
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (review) setReview(null);
+      else hide();
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [review]);
+  useEffect(() => {
+    if (state.notification_job) document.getElementById('transfer-job-' + state.notification_job)?.scrollIntoView({ block: 'nearest' });
+  }, [state.notification_job]);
+
+  const run = (type: string, fields: Record<string, unknown> = {}) => {
+    setError('');
+    void invoke(type, fields).catch((failure: Error) => {
+      setError(failure.message === 'FS_PATH_FORBIDDEN'
+        ? t('Access changed. Refresh the shared folder.', '共享权限已变更。请刷新共享文件夹。')
+        : t('The operation could not be completed.', '操作未能完成。'));
+    });
+  };
+
+  const queue = <div className="sd-transfer-queue">
+    <header className="flex flex-wrap items-center justify-between gap-2 pb-2">
+      <strong>{t('Transfer queue', '传输队列')}</strong>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={() => run('transfer_cancel_all')}>{t('Cancel all', '全部取消')}</button>
+        <button type="button" onClick={() => run('transfer_clear')}>{t('Clear finished', '清理已结束')}</button>
+      </div>
+    </header>
+    {state.jobs.length === 0 && <p>{t('Select files to start.', '请选择要传输的文件。')}</p>}
+    <ul className="space-y-1">{state.jobs.map(job => (
+      <li id={'transfer-job-' + job.id} className="grid gap-1 rounded-md border border-[var(--sd-border-subtle)] p-2" key={job.id}>
+        <span className="break-all">{job.source} → {job.destination}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span>{t(...statusNames[job.state])}</span>
+          {job.state === 'streaming' && <progress aria-label={t('File progress', '文件进度')} max={Math.max(job.size, 1)} value={job.transferred} />}
+          {['queued', 'preparing', 'streaming', 'conflict'].includes(job.state) && (
+            <button type="button" onClick={() => run('transfer_cancel', { id: job.id })}>{t('Cancel', '取消')}</button>
+          )}
+          {['failed', 'cancelled'].includes(job.state) && (
+            <button type="button" onClick={() => run('transfer_retry', { id: job.id })}>{t('Retry from start', '从头重试')}</button>
+          )}
+          {job.state === 'conflict' && <>
+            <button type="button" onClick={() => run('transfer_keep_both', { id: job.id })}>{t('Keep both', '保留两者')}</button>
+            <button type="button" onClick={() => run('transfer_skip', { id: job.id })}>{t('Skip', '跳过')}</button>
+            <span>{t('Safe replacement is unavailable here.', '此位置无法安全覆盖。')}</span>
+          </>}
+          {job.canReveal && <button type="button" onClick={() => run('transfer_reveal', { id: job.id })}>{t('Show file', '定位文件')}</button>}
+          {job.code && job.state === 'failed' && (
+            <span title={job.code}>{job.code === 'FS_SOURCE_CHANGED'
+              ? t('The source changed. Refresh and select it again.', '源文件已变更。请刷新后重新选择。')
+              : job.code === 'FILE_INSUFFICIENT_SPACE'
+                ? t('Not enough free space.', '磁盘可用空间不足。')
+                : job.code === 'LICENSE_PRO_REQUIRED'
+                  ? t('Activate this Mac to start another transfer.', '激活此 Mac 后可开始新传输。')
+                  : t('Check access and try again.', '请检查共享权限后重试。')}</span>
+          )}
+        </div>
+      </li>
+    ))}</ul>
+  </div>;
+
+  return <main className="sd-transfer-window">
+    <header className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+      <h1 className="font-semibold">{t('File transfers', '文件传输')}</h1>
+      <button type="button" onClick={hide}>{t('Hide', '收起')}</button>
+    </header>
+    {error && <p role="alert" className="px-3 pb-2">{error}</p>}
+    {review && <section role="dialog" aria-label={t('Review transfer', '核对传输')} className="m-2 rounded border border-[var(--sd-border-default)] p-2">
+      <p>{review.selection.direction === 'upload' ? t('Send to Mac', '发到 Mac') : t('Save to Windows', '存到本机')}</p>
+      <p className="break-words">{t('Destination', '目标目录')} {[review.selection.destination.root.name, review.selection.destination.path].filter(Boolean).join(' / ')}</p>
+      <p>{t(`${review.selection.entries.length} selected`, `已选 ${review.selection.entries.length} 个文件`)}</p>
+      <button type="button" disabled={review.scope !== state.scope} onClick={() => {
+        run('transfer_enqueue', { scope: review.scope, selection: review.selection });
+        setReview(null);
+      }}>{t('Start transfer', '开始传输')}</button>
+      <button type="button" onClick={() => setReview(null)}>{t('Cancel', '取消')}</button>
+    </section>}
+    <FileBrowser local={local} mac={mac} macName={state.mac_name} macScope={state.scope} locale={lang}
+      uploadLimit={state.upload_limit} downloadLimit={state.download_limit} queue={queue}
+      onTransfer={selection => setReview({ selection, scope: state.scope })}
+      onRecover={action => run('transfer_recover', { action })} />
+  </main>;
+}

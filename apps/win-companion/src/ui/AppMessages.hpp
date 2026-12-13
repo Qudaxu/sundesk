@@ -12,7 +12,7 @@ constexpr UINT WM_SUNDECK_REMOTE_IMAGE = WM_APP + 5;
 constexpr UINT WM_SUNDECK_ASYNC_TASK = WM_APP + 6;
 
 constexpr int kTrayCmdSettings = 110;
-constexpr int kTrayCmdSendFiles = 111;
+constexpr int kTrayCmdFileTransfers = 111;
 constexpr int kTrayCmdToggleDock = 112;
 constexpr int kTrayCmdClipboardPause = 113;
 constexpr int kTrayCmdReturnToRemote = 114;

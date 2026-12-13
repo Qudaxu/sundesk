@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,6 +30,9 @@
 #include "setup/MoonlightPresetLogic.hpp"
 #include "setup/TailscaleStatusParser.hpp"
 #include "sync/FileDownloadReceiver.hpp"
+#include "sync/FileTransferQueue.hpp"
+#include "sync/LocalFileBrowser.hpp"
+#include "sync/SyncHttpClient.hpp"
 #include "sync/SafeJson.hpp"
 #include "sync/SyncClientService.hpp"
 #include "sync/SyncError.hpp"
@@ -76,6 +80,16 @@ struct AppContext {
     UINT taskbarCreatedMsg = 0;
     sundeck::win::TrayController tray;
     std::unique_ptr<sundeck::win::SettingsWindow> settings;
+    std::unique_ptr<sundeck::win::SettingsWindow> transferWindow;
+    std::unique_ptr<sundeck::sync::FileTransferQueue> transferQueue;
+    bool fileTransfersReady = false;
+    bool transferAuthorized = false;
+    std::atomic<std::uint64_t> transferEpoch = 0;
+    unsigned fileTransferTaskCount = 0;
+    std::string sharedFolderName;
+    std::string transferNotificationJob;
+    std::set<std::string> notifiedTransfers;
+    nlohmann::json transferJobs = nlohmann::json::array();
     std::unique_ptr<sundeck::win::FloatingDockWindow> dock;
     std::unique_ptr<sundeck::sync::SyncClientService> sync;
     sundeck::clipboard::ClipboardService clipboard;
@@ -258,6 +272,351 @@ std::string HotkeyLabel(const HotkeySettings& hotkey) {
     return label;
 }
 
+using sundeck::sync::FileTransferQueue;
+using sundeck::sync::TransferAccess;
+using sundeck::sync::TransferConflict;
+using sundeck::sync::TransferDirection;
+using sundeck::sync::TransferJob;
+using sundeck::sync::TransferState;
+
+std::string ParentPath(const std::string& path) {
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? std::string{} : path.substr(0, slash);
+}
+
+std::string LeafName(const std::string& path) {
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string JoinPath(const std::string& parent, const std::string& name) {
+    return parent.empty() ? name : parent + "/" + name;
+}
+
+nlohmann::json BuildTransferState(const AppContext& ctx) {
+    const auto remote = ctx.paired && ctx.syncState == "connected";
+    const auto* capabilities = sundeck::sync::JsonObjectOrNull(ctx.remoteState, "capabilities");
+    const auto maximum = sundeck::sync::kFsMaxFileBytes;
+    const auto up = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_upload_file_bytes", maximum) : maximum;
+    const auto down = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_download_file_bytes", maximum) : maximum;
+    return {{"type", "transfer_state"}, {"mac_name", ctx.serverName}, {"remote_ready", remote},
+            {"scope", std::to_string(ctx.transferEpoch.load())}, {"jobs", ctx.transferJobs},
+            {"notification_job", ctx.transferNotificationJob}, {"upload_limit", std::min(maximum, up)},
+            {"download_limit", std::min(maximum, down)}};
+}
+
+TransferAccess CurrentTransferAccess(const AppContext& ctx) {
+    if (!ctx.paired || ctx.syncState != "connected" || !ctx.transferAuthorized) return TransferAccess::Revoked;
+    const auto tier = sundeck::sync::JsonString(ctx.license, "tier", "unknown");
+    if (tier == "expired") return TransferAccess::Expired;
+    return (tier == "trial" || tier == "pro") ? TransferAccess::Available : TransferAccess::Revoked;
+}
+
+void NotifyTransferScopeChanged(AppContext& ctx) {
+    ++ctx.transferEpoch;
+    ctx.transferAuthorized = false;
+    ctx.sharedFolderName.clear();
+    ctx.transferNotificationJob.clear();
+    if (ctx.transferQueue) ctx.transferQueue->SetAccess(TransferAccess::Revoked);
+    if (ctx.transferWindow) ctx.transferWindow->PushState(BuildTransferState(ctx));
+
+    if (!ctx.fileTransfersReady || !ctx.sync || !ctx.paired || ctx.syncState != "connected") return;
+    const auto credentials = ctx.sync->CurrentCredentialsCopy();
+    if (!credentials) return;
+    const auto epoch = ctx.transferEpoch.load();
+    SpawnSetupWorker(ctx, [&ctx, credentials = *credentials, epoch] {
+        std::string name;
+        try {
+            const auto roots = sundeck::sync::SyncHttpClient().FsRoots(credentials, [&] {
+                return !ctx.shuttingDown && ctx.transferEpoch == epoch;
+            });
+            if (!roots.empty()) name = roots.front().name;
+        } catch (...) {}
+        PostMainTask(ctx, [&ctx, epoch, name = std::move(name)] {
+            if (ctx.transferEpoch != epoch) return;
+            ctx.sharedFolderName = name;
+            ctx.transferAuthorized = !name.empty();
+            if (ctx.transferQueue) ctx.transferQueue->SetAccess(CurrentTransferAccess(ctx));
+            RefreshUi(ctx);
+        });
+    });
+}
+
+sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob& job,
+                                             const sundeck::sync::TransferControl& control) {
+    using namespace sundeck::sync;
+    const auto credentials = ctx.sync ? ctx.sync->CurrentCredentialsCopy() : std::nullopt;
+    if (!credentials || credentials->server_id != job.serverId || ctx.sync->DeviceGeneration() != job.deviceGeneration)
+        throw SyncError("FS_PATH_FORBIDDEN", "The selected Mac changed.");
+    const auto current = [&] {
+        control.Checkpoint();
+        return !ctx.shuttingDown && ctx.sync->DeviceGeneration() == job.deviceGeneration;
+    };
+    if (!current()) throw SyncError("FS_PATH_FORBIDDEN", "File access has changed.");
+    SyncHttpClient client;
+    const auto lease = LocalFsOpenDirectory(job.localRoot, job.direction == TransferDirection::Upload
+        ? ParentPath(job.localPath) : job.localPath);
+    if (job.direction == TransferDirection::Upload) {
+        if (!job.conflictReviewed) {
+            try {
+                const auto found = client.FsStatBatch(*credentials, job.remoteRoot, {job.remotePath}, current);
+                if (!found.empty()) throw SyncError("FS_CONFLICT", "That Mac name is already in use.");
+            } catch (const SyncError& error) {
+                if (error.code != "FS_PATH_FORBIDDEN") throw;
+                // A missing target falls through to the server's no-clobber commit.
+            }
+        }
+        FsUploadRequest request{};
+        request.rootId = job.remoteRoot;
+        request.path = job.remotePath;
+        request.transferId = job.id;
+        request.sizeBytes = job.sizeBytes;
+        request.maxBytes = kFsMaxFileBytes;
+        request.conflict = job.conflict;
+        request.overwriteRevision = job.overwriteRevision;
+        const auto receipt = client.FsUpload(*credentials, request, lease.path() / PathFromUtf8(LeafName(job.localPath)), control);
+        return {receipt.path, std::nullopt};
+    }
+    const auto cleaned = SanitizeWindowsFilename(LeafName(job.remotePath));
+    if (!job.conflictReviewed && std::filesystem::exists(lease.path() / PathFromUtf8(cleaned)))
+        throw SyncError("FS_CONFLICT", "That Windows name is already in use.");
+    FsDownloadRequest request{};
+    request.rootId = job.remoteRoot;
+    request.path = job.remotePath;
+    request.revision = job.remoteRevision;
+    request.sizeBytes = job.sizeBytes;
+    request.maxBytes = kFsMaxFileBytes;
+    request.conflict = job.conflict;
+    const auto destination = client.FsDownload(*credentials, request, lease.path(), control);
+    return {job.remotePath, destination};
+}
+
+void TransferReply(AppContext& ctx, const std::string& requestId, nlohmann::json value, const std::string& code = {}) {
+    if (!ctx.transferWindow) return;
+    ctx.transferWindow->PushState({{"type", "transfer_reply"}, {"request_id", requestId},
+                                   {"ok", code.empty()}, {"result", std::move(value)}, {"code", code}});
+}
+
+void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
+    using namespace sundeck::sync;
+    const auto type = JsonString(message, "type");
+    const auto requestId = JsonString(message, "request_id");
+    if (!IsFsUuid(requestId) || !ctx.fileTransfersReady || !ctx.transferQueue) return;
+    try {
+        if (type == "transfer_roots" || type == "transfer_list" || type == "transfer_mkdir") {
+            const auto side = JsonString(message, "side");
+            const auto root = JsonString(message, "root");
+            const auto path = JsonString(message, "path");
+            const auto name = JsonString(message, "name");
+            const auto hidden = JsonBool(message, "show_hidden", false);
+            const auto epoch = ctx.transferEpoch.load();
+            const auto credentials = ctx.sync->CurrentCredentialsCopy();
+            const bool remote = side == "mac";
+            if (side != "local" && !remote) throw SyncError("PROTO_BAD_REQUEST", "Unknown browse pane.");
+            if (remote && (!credentials || ctx.syncState != "connected" ||
+                           JsonString(message, "scope") != std::to_string(epoch)))
+                throw SyncError("FS_PATH_FORBIDDEN", "The selected Mac changed.");
+            if (type == "transfer_mkdir" && (!IsFsPath(name) || name.find('/') != std::string::npos))
+                throw SyncError("FS_PATH_FORBIDDEN", "Enter a single folder name.");
+            SpawnSetupWorker(ctx, [&ctx, type, requestId, root, path, name, hidden, epoch, remote, credentials] {
+                auto result = nlohmann::json::array();
+                std::string code;
+                try {
+                    const auto current = [&] { return !ctx.shuttingDown && ctx.transferEpoch == epoch; };
+                    SyncHttpClient http;
+                    if (type == "transfer_roots") {
+                        const auto roots = remote ? http.FsRoots(*credentials, current) : LocalFsRoots();
+                        for (const auto& row : roots) result.push_back({{"id", row.id}, {"name", row.name}});
+                    } else if (type == "transfer_list") {
+                        const auto add = [&](const auto& entry, const std::string& revision) {
+                            result.push_back({{"path", entry.path}, {"kind", entry.kind == FsKind::File ? "file" : "directory"},
+                                              {"sizeBytes", entry.sizeBytes}, {"modifiedAt", entry.modifiedAt}, {"revision", revision}});
+                        };
+                        if (remote) {
+                            for (const auto& entry : http.FsList(*credentials, root, path, hidden, current)) add(entry, entry.revision);
+                        } else {
+                            for (const auto& entry : LocalFsList(root, path, hidden)) add(entry, {});
+                        }
+                    } else if (remote) {
+                        (void)http.FsMkdir(*credentials, root, JoinPath(path, name), current);
+                    } else {
+                        LocalFsMkdir(root, path, name);
+                    }
+                } catch (const SyncError& error) {
+                    code = error.code;
+                } catch (...) {
+                    code = "FILE_IO_ERROR";
+                }
+                PostMainTask(ctx, [&ctx, requestId, epoch, remote, result = std::move(result), code] {
+                    if (remote && epoch != ctx.transferEpoch) {
+                        TransferReply(ctx, requestId, nullptr, "FS_PATH_FORBIDDEN");
+                    } else {
+                        TransferReply(ctx, requestId, result, code);
+                    }
+                });
+            });
+            return;
+        }
+
+        auto& queue = *ctx.transferQueue;
+        const auto id = JsonString(message, "id");
+        bool applied = true;
+        if (type == "transfer_enqueue") {
+            if (JsonString(message, "scope") != std::to_string(ctx.transferEpoch.load()) ||
+                CurrentTransferAccess(ctx) != TransferAccess::Available)
+                throw SyncError("FS_PATH_FORBIDDEN", "The shared folder changed.");
+            const auto& selection = message.at("selection");
+            const auto direction = JsonString(selection, "direction");
+            if (direction != "upload" && direction != "download")
+                throw SyncError("PROTO_BAD_REQUEST", "Unknown file direction.");
+            const bool upload = direction == "upload";
+            const auto& source = selection.at("source");
+            const auto& destination = selection.at("destination");
+            const auto sourceRoot = JsonString(source.at("root"), "id");
+            const auto destinationRoot = JsonString(destination.at("root"), "id");
+            const auto sourcePath = JsonString(source, "path");
+            const auto destinationPath = JsonString(destination, "path");
+            const auto& entries = selection.at("entries");
+            if (!entries.is_array() || entries.empty() || entries.size() > 128 ||
+                (!sourcePath.empty() && !IsFsPath(sourcePath)) ||
+                (!destinationPath.empty() && !IsFsPath(destinationPath)))
+                throw SyncError("FS_PATH_FORBIDDEN", "Review file selection.");
+            if (!IsFsUuid(upload ? destinationRoot : sourceRoot))
+                throw SyncError("FS_PATH_FORBIDDEN", "Review the shared folder.");
+            std::vector<TransferJob> jobs;
+            for (const auto& entry : entries) {
+                const auto path = JsonString(entry, "path");
+                const auto size = JsonUint64(entry, "sizeBytes", kFsMaxFileBytes + 1);
+                const auto revision = JsonString(entry, "revision");
+                const auto remotePath = upload ? JoinPath(destinationPath, LeafName(path)) : path;
+                if (!IsFsPath(path) || ParentPath(path) != sourcePath || !IsFsPath(remotePath) ||
+                    JsonString(entry, "kind") != "file" || (!upload && (revision.empty() || revision.size() > 128)) ||
+                    size > kFsMaxFileBytes)
+                    throw SyncError("FS_PATH_FORBIDDEN", "Review file selection.");
+                TransferJob job{};
+                job.id = CredentialStore::NewUuid();
+                job.direction = upload ? TransferDirection::Upload : TransferDirection::Download;
+                job.remotePath = remotePath;
+                job.remoteRoot = upload ? destinationRoot : sourceRoot;
+                job.remoteRevision = upload ? std::string{} : revision;
+                job.localRoot = upload ? sourceRoot : destinationRoot;
+                job.localPath = upload ? path : destinationPath;
+                job.serverId = ctx.activeDeviceId;
+                job.deviceGeneration = ctx.sync->DeviceGeneration();
+                job.sizeBytes = size;
+                jobs.push_back(std::move(job));
+            }
+            for (auto& job : jobs) applied = queue.Enqueue(std::move(job)) && applied;
+        } else if (type == "transfer_cancel_all") {
+            queue.CancelAll();
+        } else if (type == "transfer_clear") {
+            queue.ClearFinished();
+        } else if (type == "transfer_cancel") {
+            applied = queue.Cancel(id);
+        } else if (type == "transfer_retry") {
+            applied = queue.Retry(id);
+        } else if (type == "transfer_skip") {
+            applied = queue.Skip(id);
+        } else if (type == "transfer_keep_both") {
+            applied = queue.Resolve(id, TransferConflict::KeepBoth);
+        } else if (type == "transfer_reveal") {
+            applied = false;
+            for (const auto& item : queue.Snapshot()) {
+                if (item.job.id == id && item.job.serverId == ctx.activeDeviceId &&
+                    item.state == TransferState::Completed && item.result && item.result->localPath) {
+                    sundeck::win::RevealFileInExplorer(*item.result->localPath);
+                    applied = true;
+                    break;
+                }
+            }
+        } else if (type == "transfer_recover") {
+            if (JsonString(message, "action") == "activation") ++ctx.openLicenseRequest;
+            OpenSettingsNow(ctx);
+            RefreshUi(ctx);
+        } else {
+            applied = false;
+        }
+        TransferReply(ctx, requestId, nullptr, applied ? "" : "FILE_IO_ERROR");
+    } catch (const SyncError& error) {
+        TransferReply(ctx, requestId, nullptr, error.code);
+    } catch (...) {
+        TransferReply(ctx, requestId, nullptr, "PROTO_BAD_REQUEST");
+    }
+}
+
+std::string TransferStateName(TransferState state) {
+    switch (state) {
+    case TransferState::Queued: return "queued";
+    case TransferState::Preparing: return "preparing";
+    case TransferState::Streaming: return "streaming";
+    case TransferState::Conflict: return "conflict";
+    case TransferState::Completed: return "completed";
+    case TransferState::Skipped: return "skipped";
+    case TransferState::Cancelled: return "cancelled";
+    case TransferState::Failed: return "failed";
+    }
+    return "failed";
+}
+
+void RefreshTransferJobs(AppContext& ctx) {
+    if (!ctx.transferQueue) return;
+    auto jobs = nlohmann::json::array();
+    unsigned count = 0;
+    for (const auto& item : ctx.transferQueue->Snapshot()) {
+        if (item.job.serverId != ctx.activeDeviceId) continue;
+        const auto status = TransferStateName(item.state);
+        const bool active = item.state == TransferState::Queued || item.state == TransferState::Preparing ||
+                            item.state == TransferState::Streaming || item.state == TransferState::Conflict;
+        if (active) ++count;
+        const bool upload = item.job.direction == TransferDirection::Upload;
+        const auto local = sundeck::win::i18n::U8Str("Windows", "Windows 本机");
+        const auto source = upload ? JoinPath(local, item.job.localPath) : JoinPath(ctx.serverName, item.job.remotePath);
+        const auto destination = upload ? JoinPath(ctx.serverName, item.result ? item.result->remotePath : item.job.remotePath)
+                                        : JoinPath(local, item.job.localPath);
+        jobs.push_back({{"id", item.job.id}, {"state", status}, {"source", source}, {"destination", destination},
+                        {"transferred", item.transferredBytes}, {"size", item.job.sizeBytes}, {"code", item.errorCode},
+                        {"canReveal", item.state == TransferState::Completed && item.result && item.result->localPath.has_value()}});
+        if (ctx.transferWindow && !ctx.transferWindow->IsShown() &&
+            (item.state == TransferState::Completed || item.state == TransferState::Failed || item.state == TransferState::Conflict) &&
+            ctx.notifiedTransfers.insert(item.job.id + "/" + status).second) {
+            ctx.transferNotificationJob = item.job.id;
+            ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck File Transfers", L"SunDeck 文件传输"),
+                sundeck::win::i18n::W(L"Open the transfer queue to check the result.", L"打开传输队列查看结果。"));
+        }
+    }
+    if (ctx.transferJobs != jobs || ctx.fileTransferTaskCount != count) {
+        ctx.transferJobs = std::move(jobs);
+        ctx.fileTransferTaskCount = count;
+        RefreshUi(ctx);
+    }
+}
+
+void OpenFileTransfers(AppContext& ctx, HWND returnTo) {
+    if (!ctx.fileTransfersReady || !ctx.sync) return;
+    if (!ctx.transferQueue) {
+        ctx.transferQueue = std::make_unique<FileTransferQueue>([&ctx](const auto& job, const auto& control) {
+            return RunFileTransfer(ctx, job, control);
+        });
+        ctx.transferQueue->SetAccess(CurrentTransferAccess(ctx));
+    }
+    if (!ctx.transferWindow) {
+        sundeck::win::SettingsWindowCallbacks callbacks;
+        callbacks.buildState = [&ctx] { return BuildTransferState(ctx); };
+        callbacks.onCommand = [&ctx](const auto& message, const auto&) { HandleTransferCommand(ctx, message); };
+        ctx.transferWindow = std::make_unique<sundeck::win::SettingsWindow>(std::move(callbacks),
+            sundeck::win::SettingsWindow::Page::FileTransfers);
+        if (!ctx.transferWindow->Create(ctx.instance, LocalAppDataSunDeck() / L"WebView2")) {
+            ctx.transferWindow.reset();
+            return;
+        }
+    }
+    const auto generation = ctx.sync->DeviceGeneration();
+    ctx.transferWindow->ShowTransfer(returnTo, false, [&ctx, generation] {
+        // Hardware verification has not established a video-window binding.
+        return ctx.sync && ctx.sync->DeviceGeneration() == generation;
+    });
+}
+
 sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx);
 sundeck::setup::RouteTier CurrentRouteTier(const AppContext& ctx);
 
@@ -278,9 +637,9 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"open_license_request", openLicenseRequest},
             {"open_dashboard_request", openDashboardRequest},
             {"device_changing", deviceChanging},
-            {"file_transfers_ready", false},
-            {"file_transfer_task_count", 0},
-            {"shared_folder_name", nullptr},
+            {"file_transfers_ready", fileTransfersReady},
+            {"file_transfer_task_count", fileTransferTaskCount},
+            {"shared_folder_name", sharedFolderName.empty() ? nlohmann::json(nullptr) : nlohmann::json(sharedFolderName)},
             {"theme_preference", themePreference.empty() ? nlohmann::json(nullptr)
                                                           : nlohmann::json(themePreference)},
             {"device_generation", deviceGeneration},
@@ -428,6 +787,8 @@ void LoadSettings(AppContext& ctx) {
     }
 }
 
+nlohmann::json BuildTransferState(const AppContext& ctx);
+
 void RefreshUi(AppContext& ctx) {
     ctx.clipboard.SetPeerEligible(ctx.sync && ctx.sync->CanExchangeClipboard());
     ctx.tray.UpdateTooltip(Utf8ToWide("SunDeck — " +
@@ -437,6 +798,7 @@ void RefreshUi(AppContext& ctx) {
     const auto stateJson = ctx.BuildStateJson();
     if (ctx.settings) ctx.settings->PushState(stateJson);
     if (ctx.dock) ctx.dock->PushState(stateJson);
+    if (ctx.transferWindow) ctx.transferWindow->PushState(BuildTransferState(ctx));
 }
 
 void SyncDockVisibility(AppContext& ctx) {
@@ -562,6 +924,20 @@ void SendFilesWithDialog(AppContext& ctx) {
 }
 
 bool CheckDeviceChange(AppContext& ctx) {
+    if (ctx.transferQueue) {
+        using sundeck::sync::TransferState;
+        const auto jobs = ctx.transferQueue->Snapshot();
+        if (std::any_of(jobs.begin(), jobs.end(), [](const auto& item) {
+            return item.state == TransferState::Queued || item.state == TransferState::Preparing ||
+                   item.state == TransferState::Streaming || item.state == TransferState::Conflict;
+        })) {
+            ctx.lastErrorCode = "DEVICE_BUSY";
+            ctx.lastError = sundeck::win::i18n::U8Str("Finish or cancel file transfers before switching Macs.",
+                                                    "请完成或取消文件传输后再切换 Mac。");
+            RefreshUi(ctx);
+            return false;
+        }
+    }
     if (!ctx.deviceChanging && !ctx.streamLaunching && !sundeck::win::HasMoonlightStream()) return true;
     ctx.lastErrorCode = "DEVICE_BUSY";
     ctx.lastError = ctx.deviceChanging
@@ -1093,7 +1469,7 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
                 ::ShellExecuteW(ctx.window, L"open", ctx.moonlightPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
         } else if (type == "open_file_transfers") {
-            // The shared transfer window is wired up with the file cutover.
+            OpenFileTransfers(ctx, ::GetForegroundWindow());
         } else if (type == "cancel_download") {
             ctx.sync->CancelFileDownload(message.at("id").get<std::string>());
         } else if (type == "open_received_file") {
@@ -1270,6 +1646,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.legacyLicenses = nlohmann::json::array();
         ctx.activeDeviceId = JsonString(event, "server_id");
         ctx.syncState = "disconnected";
+        NotifyTransferScopeChanged(ctx);
         ctx.rttMs.reset();
         ctx.networkProfile = nullptr;
         ctx.remoteState = nullptr;
@@ -1333,7 +1710,10 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             }
         }
         RefreshLanReturnState(ctx);
+    } else if (type == "file_access_changed") {
+        NotifyTransferScopeChanged(ctx);
     } else if (type == "sync_state") {
+        const auto previousSyncState = ctx.syncState;
         ctx.syncState = JsonString(event, "state", "disconnected");
         if (ctx.syncState != "connected") {
             ctx.rttMs.reset();
@@ -1350,6 +1730,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.lastErrorCode.clear();
             ctx.lastError.clear();
         }
+        if (previousSyncState != ctx.syncState) NotifyTransferScopeChanged(ctx);
     } else if (type == "sync_rtt") {
         ctx.rttMs = JsonInt(event, "rtt_ms", 0);
     } else if (type == "companion_session") {
@@ -1392,6 +1773,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
         ctx.license = std::move(clean);
+        if (ctx.transferQueue) ctx.transferQueue->SetAccess(CurrentTransferAccess(ctx));
     } else if (type == "license_feedback_clear") {
         ctx.licenseFeedback = nullptr;
     } else if (type == "license_feedback") {
@@ -1502,15 +1884,19 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             case sundeck::win::WM_SUNDECK_TRAY:
                 if (lParam == WM_LBUTTONDBLCLK) {
                     OpenDashboard(*ctx);
+                } else if (lParam == NIN_BALLOONUSERCLICK && !ctx->transferNotificationJob.empty()) {
+                    OpenFileTransfers(*ctx, nullptr);
                 } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                    const auto origin = ::GetForegroundWindow();
                     const int command = ctx->tray.ShowContextMenu(
                         {ctx->syncState == "connected", ctx->clipboardPaused,
-                         ctx->dockEnabled, ctx->moonlightStreaming});
+                         ctx->dockEnabled, ctx->moonlightStreaming, ctx->fileTransfersReady});
                     if (command == sundeck::win::kTrayCmdReturnToRemote) {
                         ShowMoonlightCheck(*ctx);
                         OpenDashboard(*ctx);
                     }
                     if (command == sundeck::win::kTrayCmdSettings) OpenDashboard(*ctx);
+                    if (command == sundeck::win::kTrayCmdFileTransfers) OpenFileTransfers(*ctx, origin);
                     if (command == sundeck::win::kTrayCmdToggleDock) SetDockEnabled(*ctx, !ctx->dockEnabled);
                     if (command == sundeck::win::kTrayCmdClipboardPause) SetClipboardPaused(*ctx, !ctx->clipboardPaused);
                     if (command == sundeck::win::kTrayCmdExit) ::DestroyWindow(hwnd);
@@ -1583,6 +1969,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return 0;
             case WM_TIMER:
                 if (wParam == kFocusTimer) {
+                    RefreshTransferJobs(*ctx);
                     const auto moonlightInfo = sundeck::win::FindMoonlightWindow();
                     const bool running = moonlightInfo.has_value();
                     const bool streaming = sundeck::win::HasMoonlightStream();
@@ -1770,6 +2157,11 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     dockCallbacks.buildState = [&ctx] { return ctx.BuildStateJson(); };
     dockCallbacks.onCommand = [&ctx](const nlohmann::json& message,
                                      const std::vector<std::wstring>& files) {
+        if (sundeck::sync::JsonString(message, "type") == "open_file_transfers") {
+            // Unverified stream windows cannot be selected as focus origins.
+            OpenFileTransfers(ctx, nullptr);
+            return;
+        }
         HandleUiCommand(ctx, message, files);
     };
     dockCallbacks.onTopOffsetChanged = [&ctx](int newTopOffset, bool persist) {
@@ -1823,6 +2215,8 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     if (ctx.macScanWorker.joinable()) ctx.macScanWorker.join();
     ctx.dock.reset();
     ctx.settings.reset();
+    ctx.transferQueue.reset();
+    ctx.transferWindow.reset();
     ctx.sync.reset();
     ctx.clipboard.Stop();
     ctx.tray.Remove();

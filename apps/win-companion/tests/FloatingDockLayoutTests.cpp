@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "ui/FloatingDockLayout.hpp"
+#include "ui/FileTransferWindowLayout.hpp"
 
 using namespace sundeck::win;
 
@@ -57,4 +58,29 @@ TEST_CASE("Expanding the dock keeps the edge trigger inside its new hit area") {
     REQUIRE(expanded.x + expanded.width == strip.x + strip.width);
     REQUIRE(expanded.y == strip.y);
     REQUIRE(expanded.height >= strip.height);
+}
+
+TEST_CASE("file window fits small and negative-coordinate monitor work areas") {
+    const auto ordinary = TransferWindowPlacement(0, 0, 1920, 1040, 96);
+    CHECK(ordinary.width == 920);
+    CHECK(ordinary.height == 620);
+    CHECK(ordinary.minimumWidth == 760);
+    CHECK(ordinary.minimumHeight == 500);
+    const auto small = TransferWindowPlacement(-1280, 24, 0, 750, 192);
+    CHECK(small.x == -1280);
+    CHECK(small.y == 24);
+    CHECK(small.width == 1280);
+    CHECK(small.height == 726);
+    CHECK(small.minimumWidth == 1280);
+    CHECK(small.minimumHeight == 726);
+    const auto mixed = TransferWindowPlacement(1920, 0, 4480, 1400, 144);
+    CHECK(mixed.width == 1380);
+    CHECK(mixed.height == 930);
+}
+
+TEST_CASE("file window returns focus only to the still-current origin") {
+    CHECK(CanReturnTransferFocus(true, true, true));
+    CHECK_FALSE(CanReturnTransferFocus(false, true, true));
+    CHECK_FALSE(CanReturnTransferFocus(true, false, true));
+    CHECK_FALSE(CanReturnTransferFocus(true, true, false));
 }
