@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, ArrowUp, ChevronRight, FileText, Folder, FolderPlus, HardDrive, Laptop, RefreshCw } from 'lucide-react';
 import './fileBrowser.css';
 
@@ -25,6 +25,7 @@ export interface BrowseSelection {
 interface Props {
   local: BrowseClient;
   mac: BrowseClient | null;
+  macId: string;
   macName: string;
   /** Advances when the authenticated device, access generation or connection changes. */
   macScope: string;
@@ -74,6 +75,7 @@ const text = {
 type Strings = typeof text[keyof typeof text];
 type Sort = 'name' | 'size' | 'modified';
 type PaneData = { directory: BrowseDirectory | null; selection: BrowseEntry[] };
+type SavedLocation = { rootId: string; path: string };
 const emptyPane: PaneData = { directory: null, selection: [] };
 const maxBytes = 4 * 1024 ** 3;
 const entryName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -91,7 +93,7 @@ function bytesLabel(bytes: number, locale: string): string {
 
 function errorCode(error: unknown): string {
   return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
-    ? error.code : 'UNKNOWN';
+    ? error.code : error instanceof Error ? error.message : 'UNKNOWN';
 }
 
 function errorText(code: string, t: Strings): string {
@@ -117,16 +119,20 @@ interface PaneProps {
   locale: Props['locale'];
   limit: number;
   other: PaneData;
+  savedLocation?: SavedLocation;
+  onRoots?: (roots: BrowseRoot[]) => void;
   onChange: (pane: PaneData) => void;
   onTransfer: Props['onTransfer'];
   onRecover: Props['onRecover'];
 }
-function Pane({ side, client, heading, locale, limit, other, onChange, onTransfer, onRecover }: PaneProps) {
+function Pane({
+  side, client, heading, locale, limit, other, savedLocation, onRoots, onChange, onTransfer, onRecover,
+}: PaneProps) {
   const t = text[locale];
   const remote = side === 'remote';
   const [roots, setRoots] = useState<BrowseRoot[]>([]);
-  const [rootId, setRootId] = useState('');
-  const [path, setPath] = useState('');
+  const [rootId, setRootId] = useState(savedLocation?.rootId ?? '');
+  const [path, setPath] = useState(savedLocation?.path ?? '');
   const [listing, setListing] = useState<BrowseEntry[] | null>(null);
   const [selection, setSelection] = useState<ReadonlySet<string>>(new Set());
   const [showHidden, setShowHidden] = useState(false);
@@ -151,6 +157,7 @@ function Pane({ side, client, heading, locale, limit, other, onChange, onTransfe
     client.roots().then(freshRoots => {
       if (!current) return;
       setRoots(freshRoots);
+      onRoots?.(freshRoots);
       const previousRoot = freshRoots.find(item => item.id === rootId);
       const nextRoot = previousRoot ?? (remote ? freshRoots[0] : undefined);
       if (nextRoot?.id !== rootId) {
@@ -169,7 +176,7 @@ function Pane({ side, client, heading, locale, limit, other, onChange, onTransfe
       setBusy(false);
     });
     return () => { current = false; };
-  }, [client, path, refresh, remote, rootId, showHidden]);
+  }, [client, onRoots, path, refresh, remote, rootId, showHidden]);
 
   const sorted = useMemo(() => {
     const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' });
@@ -326,14 +333,38 @@ function localRootName(name: string, locale: Props['locale']): string {
 
 function ActivePanes(props: Props) {
   const [local, setLocal] = useState<PaneData>(emptyPane);
-  const [remote, setRemote] = useState<PaneData>(emptyPane);
+  const [remote, setRemote] = useState<{ client: BrowseClient | null; pane: PaneData } | null>(null);
+  const [macLocations, setMacLocations] = useState<ReadonlyMap<string, SavedLocation>>(() => new Map());
+  const { mac, macId, macScope } = props;
+  const changeMacPane = useCallback((pane: PaneData) => {
+    setRemote({ client: mac, pane });
+    if (!macId || !pane.directory) return;
+    const { root, path } = pane.directory;
+    setMacLocations(previous => {
+      const saved = previous.get(macId);
+      if (saved?.rootId === root.id && saved.path === path) return previous;
+      return new Map(previous).set(macId, { rootId: root.id, path });
+    });
+  }, [mac, macId]);
+  const changeMacRoots = useCallback((roots: BrowseRoot[]) => {
+    setMacLocations(previous => {
+      const saved = previous.get(macId);
+      if (!saved || roots.some(root => root.id === saved.rootId)) return previous;
+      const current = new Map(previous);
+      current.delete(macId);
+      return current;
+    });
+  }, [macId]);
   const t = text[props.locale];
   return <div className="sd-file-panes">
     <Pane side="local" client={props.local} heading={t.local} locale={props.locale}
-      limit={Math.min(maxBytes, props.uploadLimit)} other={remote} onChange={setLocal}
+      limit={Math.min(maxBytes, props.uploadLimit)}
+      other={remote && remote.client === mac ? remote.pane : emptyPane} onChange={setLocal}
       onTransfer={props.onTransfer} onRecover={props.onRecover} />
-    {props.mac ? <Pane side="remote" client={props.mac} heading={props.macName || t.remote} locale={props.locale}
-      limit={Math.min(maxBytes, props.downloadLimit)} other={local} onChange={setRemote}
+    {mac ? <Pane key={JSON.stringify([macId, macScope])} side="remote" client={mac}
+      heading={props.macName || t.remote} locale={props.locale}
+      limit={Math.min(maxBytes, props.downloadLimit)} other={local} savedLocation={macLocations.get(macId)}
+      onRoots={changeMacRoots} onChange={changeMacPane}
       onTransfer={props.onTransfer} onRecover={props.onRecover} /> :
       <section className="sd-file-pane" aria-label={props.macName || t.remote}>
         <header className="sd-file-between">
@@ -348,7 +379,7 @@ function ActivePanes(props: Props) {
 
 export function FileBrowser(props: Props) {
   return <div className="sd-file-browser">
-    <ActivePanes key={JSON.stringify([props.macScope, !!props.mac])} {...props} />
+    <ActivePanes {...props} />
     {props.queue && <div className="sd-file-queue">{props.queue}</div>}
   </div>;
 }

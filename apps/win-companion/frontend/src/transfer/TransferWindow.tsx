@@ -14,6 +14,7 @@ interface Job {
   canReveal: boolean;
 }
 interface TransferState {
+  mac_id: string;
   mac_name: string;
   remote_ready: boolean;
   scope: string;
@@ -58,7 +59,9 @@ function browse(side: 'local' | 'mac', scope: string): BrowseClient {
   };
 }
 
-const initial: TransferState = { mac_name: '', remote_ready: false, scope: '', upload_limit: 0, download_limit: 0, jobs: [] };
+const initial: TransferState = {
+  mac_id: '', mac_name: '', remote_ready: false, scope: '', upload_limit: 0, download_limit: 0, jobs: [],
+};
 const statusNames: Record<JobState, [string, string]> = {
   preparing: ['Preparing', '准备中'], queued: ['Queued', '排队'], streaming: ['Transferring', '传输中'],
   conflict: ['Needs confirmation', '待确认'], completed: ['Completed', '已完成'],
@@ -69,15 +72,20 @@ const hide = () => webview()?.postMessage({ type: 'hide_file_transfers' });
 export function TransferWindow() {
   const { lang, t } = useLanguage();
   const [state, setState] = useState(initial);
-  const [review, setReview] = useState<{ selection: BrowseSelection; scope: string } | null>(null);
+  const [review, setReview] = useState<{ selection: BrowseSelection; scope: string; macId: string } | null>(null);
   const [error, setError] = useState('');
   const local = useMemo(() => browse('local', ''), []);
-  const mac = useMemo(() => state.remote_ready ? browse('mac', state.scope) : null, [state.remote_ready, state.scope]);
+  const mac = useMemo(() => state.remote_ready && state.mac_id ? browse('mac', state.scope) : null,
+    [state.remote_ready, state.mac_id, state.scope]);
 
   useEffect(() => {
     const view = webview();
     const receive = ({ data }: MessageEvent) => {
-      if (data?.type === 'transfer_state') setState(data as TransferState);
+      if (data?.type !== 'transfer_state') return;
+      const next = data as TransferState;
+      setReview(current => next.remote_ready && current?.scope === next.scope && current.macId === next.mac_id
+        ? current : null);
+      setState(next);
     };
     view?.addEventListener('message', receive);
     view?.postMessage({ type: 'get_state' });
@@ -156,15 +164,15 @@ export function TransferWindow() {
       <p>{review.selection.direction === 'upload' ? t('Send to Mac', '发到 Mac') : t('Save to Windows', '存到本机')}</p>
       <p className="break-words">{t('Destination', '目标目录')} {[review.selection.destination.root.name, review.selection.destination.path].filter(Boolean).join(' / ')}</p>
       <p>{t(`${review.selection.entries.length} selected`, `已选 ${review.selection.entries.length} 个文件`)}</p>
-      <button type="button" disabled={review.scope !== state.scope} onClick={() => {
+      <button type="button" onClick={() => {
         run('transfer_enqueue', { scope: review.scope, selection: review.selection });
         setReview(null);
       }}>{t('Start transfer', '开始传输')}</button>
       <button type="button" onClick={() => setReview(null)}>{t('Cancel', '取消')}</button>
     </section>}
-    <FileBrowser local={local} mac={mac} macName={state.mac_name} macScope={state.scope} locale={lang}
+    <FileBrowser local={local} mac={mac} macId={state.mac_id} macName={state.mac_name} macScope={state.scope} locale={lang}
       uploadLimit={state.upload_limit} downloadLimit={state.download_limit} queue={queue}
-      onTransfer={selection => setReview({ selection, scope: state.scope })}
+      onTransfer={selection => setReview({ selection, scope: state.scope, macId: state.mac_id })}
       onRecover={action => run('transfer_recover', { action })} />
   </main>;
 }
