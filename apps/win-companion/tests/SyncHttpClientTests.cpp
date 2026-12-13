@@ -721,6 +721,49 @@ TEST_CASE("G2 download sends a revision and hides incomplete or cancelled files"
     }
 }
 
+TEST_CASE("A reviewed G2 download saves only to its displayed numbered name", "[fs][tls]") {
+    using namespace sundeck::sync;
+    const auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    REQUIRE(SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get()) == 1);
+    REQUIRE(SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get()) == 1);
+    const std::string payload("new");
+    const FsDownloadRequest request{.rootId = "550e8400-e29b-41d4-a716-446655440011",
+        .path = "report.txt", .revision = "selected", .sizeBytes = payload.size(),
+        .requireAbsent = true, .reviewedFilename = "report (1).txt"};
+    TemporaryDirectory temp("g2-reviewed-download");
+    const auto destination = std::filesystem::canonical(temp.path);
+    const auto target = destination / "report (1).txt";
+    std::ofstream(destination / "report.txt") << "original";
+    SyncHttpClient client;
+
+    {
+        LoopbackDownloadServer server(context, http::status::ok, payload);
+        const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
+            .port = server.port(), .cert_sha256 = certificate.fingerprint};
+        TransferControl control;
+        control.commit = [&](const auto& rename) {
+            std::ofstream(target) << "created after review";
+            rename();
+        };
+        CHECK_THROWS_AS(client.FsDownload(credentials, request, destination, control), SyncError);
+        server.Wait();
+        CHECK_FALSE(std::filesystem::exists(destination / "report (2).txt"));
+        std::string bytes;
+        std::getline(std::ifstream(target), bytes);
+        CHECK(bytes == "created after review");
+    }
+    std::filesystem::remove(target);
+    {
+        LoopbackDownloadServer server(context, http::status::ok, payload);
+        const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
+            .port = server.port(), .cert_sha256 = certificate.fingerprint};
+        CHECK(client.FsDownload(credentials, request, destination) == target);
+        server.Wait();
+        CHECK(std::filesystem::file_size(target) == payload.size());
+    }
+}
+
 TEST_CASE("G2 browse uses the paired TLS identity and token after the anonymous probe") {
     using namespace sundeck::sync;
     const auto cert = MakeCertificate();

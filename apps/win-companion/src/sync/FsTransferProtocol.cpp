@@ -106,7 +106,8 @@ FsTransferReceipt ParseFsUploadReceipt(std::string_view body, const FsUploadRequ
         receipt["status"] != "completed" || !receipt["path"].is_string()) InvalidTransfer();
     auto path = receipt["path"].get<std::string>();
     if (!IsTransferPath(path) || Parent(path) != Parent(request.path) ||
-        (request.conflict == TransferConflict::Overwrite && path != request.path)) InvalidTransfer();
+        ((request.requireAbsent || request.conflict == TransferConflict::Overwrite) && path != request.path))
+        InvalidTransfer();
     return {request.transferId, std::move(path)};
 }
 

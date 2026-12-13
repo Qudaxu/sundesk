@@ -12,12 +12,30 @@
 #include <thread>
 #include <vector>
 
+#include "sync/FileBrowseProtocol.hpp"
+#include "sync/SyncError.hpp"
+
 namespace sundeck::sync {
 
 enum class TransferDirection { Upload, Download };
 enum class TransferAccess { Available, Expired, Revoked };
 enum class TransferState { Queued, Preparing, Streaming, Conflict, Completed, Skipped, Cancelled, Failed };
 enum class TransferConflict { KeepBoth, Overwrite };
+
+struct TransferConflictReview {
+    std::string targetPath;
+    std::optional<FsEntry> target;
+    std::string previewPath;
+};
+
+class TransferNameConflict : public SyncError {
+public:
+    explicit TransferNameConflict(TransferConflictReview details)
+        : SyncError("FS_CONFLICT", "Review the destination before continuing.", 409),
+          review(std::move(details)) {}
+
+    TransferConflictReview review;
+};
 
 struct TransferJob {
     std::string id;
@@ -31,9 +49,11 @@ struct TransferJob {
     std::string serverId;
     std::uint64_t deviceGeneration = 0;
     std::uint64_t sizeBytes = 0;
-    TransferConflict conflict = TransferConflict::KeepBoth;
-    std::string overwriteRevision;
-    bool conflictReviewed = false;
+    std::uint64_t maxBytes = 0;
+    std::uint64_t sourceModifiedAt = 0;
+    std::string sourceRootName;
+    std::string destinationRootName;
+    std::optional<TransferConflictReview> reviewedConflict;
 };
 
 struct TransferResult {
@@ -47,6 +67,8 @@ struct TransferSnapshot {
     std::uint64_t transferredBytes = 0;
     std::string errorCode;
     std::optional<TransferResult> result;
+    std::optional<TransferConflictReview> conflictReview;
+    std::uint64_t reviewNumber = 0;
 };
 
 struct TransferControl {
@@ -71,9 +93,9 @@ public:
 
     bool Enqueue(TransferJob job);
     bool Cancel(std::string_view id);
-    bool Skip(std::string_view id);
+    bool Skip(std::string_view id, std::optional<std::uint64_t> reviewNumber = std::nullopt);
     bool Retry(std::string_view id);
-    bool Resolve(std::string_view id, TransferConflict choice, std::string revision = {});
+    bool KeepBoth(std::string_view id, std::uint64_t reviewNumber);
     void SetAccess(TransferAccess access);
     void CancelAll();
     void ClearFinished();

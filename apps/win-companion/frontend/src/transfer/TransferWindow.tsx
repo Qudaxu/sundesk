@@ -3,6 +3,13 @@ import { useLanguage } from '../i18n';
 import { FileBrowser, type BrowseClient, type BrowseSelection } from './FileBrowser';
 
 type JobState = 'queued' | 'preparing' | 'streaming' | 'conflict' | 'completed' | 'skipped' | 'cancelled' | 'failed';
+interface ConflictReview {
+  number: number;
+  sourceModifiedAt: number;
+  targetPath?: string;
+  previewPath?: string;
+  target?: { size: number; modifiedAt: number; kind: 'file' | 'directory' };
+}
 interface Job {
   id: string;
   source: string;
@@ -12,6 +19,7 @@ interface Job {
   size: number;
   code?: string;
   canReveal: boolean;
+  conflict?: ConflictReview;
 }
 interface TransferState {
   mac_id: string;
@@ -113,6 +121,13 @@ export function TransferWindow() {
     });
   };
 
+  const byteCount = new Intl.NumberFormat(lang, { style: 'unit', unit: 'byte', unitDisplay: 'short' });
+  const dateTime = new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' });
+  const modified = (seconds: number) => {
+    const date = new Date(seconds * 1000);
+    return Number.isNaN(date.getTime()) ? t('Unknown time', '修改时间未知') : dateTime.format(date);
+  };
+
   const queue = <div className="sd-transfer-queue">
     <header className="flex flex-wrap items-center justify-between gap-2 pb-2">
       <strong>{t('Transfer queue', '传输队列')}</strong>
@@ -135,9 +150,13 @@ export function TransferWindow() {
             <button type="button" onClick={() => run('transfer_retry', { id: job.id })}>{t('Retry from start', '从头重试')}</button>
           )}
           {job.state === 'conflict' && <>
-            <button type="button" onClick={() => run('transfer_keep_both', { id: job.id })}>{t('Keep both', '保留两者')}</button>
-            <button type="button" onClick={() => run('transfer_skip', { id: job.id })}>{t('Skip', '跳过')}</button>
-            <span>{t('Safe replacement is unavailable here.', '此位置无法安全覆盖。')}</span>
+            {job.conflict?.previewPath && <button type="button" className="font-semibold"
+              onClick={() => run('transfer_keep_both', { id: job.id, review_number: job.conflict?.number })}>
+              {t('Keep both', '保留两者')}
+            </button>}
+            <button type="button" onClick={() => run('transfer_skip', { id: job.id, review_number: job.conflict?.number })}>
+              {t('Skip', '跳过')}
+            </button>
           </>}
           {job.canReveal && <button type="button" onClick={() => run('transfer_reveal', { id: job.id })}>{t('Show file', '定位文件')}</button>}
           {job.code && job.state === 'failed' && (
@@ -147,9 +166,31 @@ export function TransferWindow() {
                 ? t('Not enough free space.', '磁盘可用空间不足。')
                 : job.code === 'LICENSE_PRO_REQUIRED'
                   ? t('Activate this Mac to start another transfer.', '激活此 Mac 后可开始新传输。')
+                  : job.code === 'NETWORK_UNAVAILABLE'
+                    ? t('The connection was interrupted. Reconnect and retry from the start.', '连接已中断。请重新连接并从头重试。')
                   : t('Check access and try again.', '请检查共享权限后重试。')}</span>
           )}
         </div>
+        {job.state === 'conflict' && job.conflict && <dl className="grid gap-2 text-sm">
+          <div>
+            <dt className="font-medium">{t('Selected file', '所选文件')}</dt>
+            <dd className="break-all">{job.source}</dd>
+            <dd>{byteCount.format(job.size)} · {modified(job.conflict.sourceModifiedAt)}</dd>
+          </div>
+          <div>
+            <dt className="font-medium">{t('Existing destination', '已有目标')}</dt>
+            <dd className="break-all">{job.conflict.targetPath ?? job.destination}</dd>
+            <dd>{job.conflict.target
+              ? `${job.conflict.target.kind === 'directory' ? t('Folder', '文件夹') : byteCount.format(job.conflict.target.size)} · ${modified(job.conflict.target.modifiedAt)}`
+              : t('Destination details are unavailable.', '无法读取目标详情。')}</dd>
+          </div>
+          <div>
+            <dt className="font-medium">{t('Keep Both destination', '保留两者时的目标')}</dt>
+            <dd className="break-all">{job.conflict.previewPath ??
+              t('No numbered name is available to review.', '暂无可供核对的编号名称。')}</dd>
+            {job.conflict.previewPath && <dd>{t('A new conflict will ask for confirmation again.', '如果此名称被占用，会再次请求确认。')}</dd>}
+          </div>
+        </dl>}
       </li>
     ))}</ul>
   </div>;

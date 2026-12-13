@@ -575,7 +575,12 @@ std::filesystem::path SyncHttpClient::FsDownload(
     const auto slash = request.path.rfind('/');
     const auto filename = slash == std::string::npos ? std::string_view(request.path)
                                                      : std::string_view(request.path).substr(slash + 1);
-    FsDownloadFile writer(destinationDir, filename, request.sizeBytes, diskProbe);
+    if (!request.reviewedFilename.empty() && (!request.requireAbsent ||
+        SanitizeWindowsFilename(request.reviewedFilename) != request.reviewedFilename)) {
+        throw SyncError("FILE_INVALID_FILENAME", "The reviewed filename cannot be used unchanged.");
+    }
+    const auto targetName = request.reviewedFilename.empty() ? filename : std::string_view(request.reviewedFilename);
+    FsDownloadFile writer(destinationDir, targetName, request.sizeBytes, diskProbe);
 
     TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
     try {
@@ -627,6 +632,7 @@ std::filesystem::path SyncHttpClient::FsDownload(
         }
         if (replyBuffer.size() != 0)
             throw SyncError("PROTO_BAD_REQUEST", "The download exceeded its declared Content-Length.");
+        writer.PrepareCommit();
         std::filesystem::path result;
         control.Commit([&] { result = writer.Commit(request.requireAbsent); });
         return result;

@@ -226,6 +226,33 @@ LocalDirectoryLease LocalFsOpenDirectory(std::string_view root, std::string_view
         LocalDirectoryLease::State{OpenPath(root, path)}));
 }
 
+std::optional<FsEntry> LocalFsStat(const LocalDirectoryLease& directory, std::string_view path) {
+    const auto name = StrictWide(path.substr(path.rfind('/') + 1));
+    if (!SafeComponent(name)) Forbidden();
+    // The lease pins all parent directories. Open the final entry without following reparse points.
+    const auto leaf = directory.path() / name;
+    const auto raw = CreateFileW(leaf.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND) return std::nullopt;
+        DirectoryError(error);
+    }
+    FileHandle handle(raw);
+    FILE_BASIC_INFO basic{};
+    BY_HANDLE_FILE_INFORMATION identity{};
+    if (!GetFileInformationByHandleEx(raw, FileBasicInfo, &basic, sizeof(basic)) ||
+        !GetFileInformationByHandle(raw, &identity)) DirectoryError(GetLastError());
+    if ((basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) != 0) Forbidden();
+    const bool isDirectory = (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const auto fileIndex = (static_cast<std::uint64_t>(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow;
+    const auto size = (static_cast<std::uint64_t>(identity.nFileSizeHigh) << 32) | identity.nFileSizeLow;
+    return FsEntry{std::string(path), isDirectory ? FsKind::Directory : FsKind::File,
+        isDirectory ? 0 : size, UnixSeconds(basic.LastWriteTime),
+        WindowsFileRevision(fileIndex, basic.CreationTime.QuadPart, basic.ChangeTime.QuadPart, basic.LastWriteTime.QuadPart)};
+}
+
 std::vector<FsRoot> LocalFsRoots() {
     std::vector<FsRoot> roots;
     for (const auto& location : RootLocations()) {

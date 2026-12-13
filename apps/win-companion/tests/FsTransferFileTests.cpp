@@ -5,6 +5,8 @@
 #include <fstream>
 
 #include "sync/FsTransferFile.hpp"
+#include "sync/FsTransferProtocol.hpp"
+#include <nlohmann/json.hpp>
 #include "sync/SyncError.hpp"
 
 using namespace sundeck::sync;
@@ -69,4 +71,30 @@ TEST_CASE("An unreviewed download collision cannot select another name", "[fs][d
     std::string existing;
     std::ifstream(target) >> existing;
     CHECK(existing == "local");
+}
+
+TEST_CASE("A reviewed download name is checked exclusively after its data has been flushed", "[fs][download]") {
+    Folder folder;
+    const auto reviewed = NumberedTransferFilename("report.txt", 1);
+    REQUIRE(reviewed == "report (1).txt");
+    const auto target = folder.path / reviewed;
+    {
+        FsDownloadFile writer(folder.path, reviewed, 0);
+        writer.PrepareCommit();
+        std::ofstream(target) << "written while this download was awaiting commit";
+        CHECK_THROWS_AS(writer.Commit(true), SyncError);
+    }
+    REQUIRE(std::filesystem::is_regular_file(target));
+    CHECK_FALSE(std::filesystem::exists(folder.path / "report (1) (1).txt"));
+    CHECK(std::filesystem::file_size(target) > 0);
+}
+
+TEST_CASE("An exclusive upload receipt cannot substitute another destination", "[fs]") {
+    using namespace sundeck::sync;
+    FsUploadRequest request{.path = "folder/report (1).txt",
+                            .transferId = "550e8400-e29b-41d4-a716-446655440010"};
+    request.requireAbsent = true;
+    const auto receipt = nlohmann::json{{"transfer_id", request.transferId},
+        {"path", "folder/report (2).txt"}, {"status", "completed"}}.dump();
+    CHECK_THROWS_AS(ParseFsUploadReceipt(receipt, request), SyncError);
 }

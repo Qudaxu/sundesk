@@ -27,6 +27,7 @@ struct FsDownloadRequest {
     std::uint64_t maxBytes = 4294967296ULL;
     TransferConflict conflict = TransferConflict::KeepBoth;
     bool requireAbsent = false;
+    std::string reviewedFilename;
 };
 
 struct FsTransferReceipt {

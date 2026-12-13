@@ -16,6 +16,8 @@ namespace sundeck::sync {
                                               std::int64_t changed, std::int64_t modified);
 #endif
 
+[[nodiscard]] std::string NumberedTransferFilename(std::string_view name, unsigned int attempt);
+
 class FsUploadFile {
 public:
     FsUploadFile(const std::filesystem::path& source, std::uint64_t expectedSize,
@@ -36,6 +38,7 @@ public:
                    std::uint64_t expectedSize, const DiskFreeSpaceProbe& diskProbe = {});
     ~FsDownloadFile();
     void Write(std::span<const std::byte> data);
+    void PrepareCommit();
     [[nodiscard]] std::filesystem::path Commit(bool requireAbsent = false);
 
 private:
