@@ -80,6 +80,7 @@ export interface RemoteHostState {
   prevent_sleep_enabled: boolean;
   session_power_assertion_active: boolean;
   clipboard_sync_enabled: boolean;
+  remote_data_paused?: boolean;
   display_scale_mode: DisplayScaleMode;
   virtual_display: VirtualDisplaySummary;
   license_tier: 'unknown' | 'trial' | 'expired' | 'pro';

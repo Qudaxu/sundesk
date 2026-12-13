@@ -283,6 +283,9 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(recovered["status"] as? String, "unknown")
         XCTAssertEqual(recovered["reason"] as? String, "unknown")
         XCTAssertEqual(recovered["session_id"] as? String, sessionId)
+        let dataState = try readObject(ws)
+        XCTAssertEqual(dataState["type"] as? String, "remote_state_sync")
+        XCTAssertEqual((dataState["state"] as? [String: Any])?["remote_data_paused"] as? Bool, true)
         XCTAssertTrue(server.currentSnapshot().remoteDataPaused)
         XCTAssertEqual(server.currentSnapshot().connectedClientCount, 1)
         XCTAssertTrue(server.currentSnapshot().videoStatusUnverified)
@@ -303,11 +306,11 @@ final class SyncServerIntegrationTests: XCTestCase {
 
         // Resuming data does not reactivate the old session.
         server.resumeRemoteData()
-        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
         let resumed = try readObject(ws)
-        // A local settings update may be sent before the intent response.
-        let replay = resumed["type"] as? String == "remote_state_sync" ? try readObject(ws) : resumed
-        let oldSession = replay["type"] as? String == "remote_state_sync" ? try readObject(ws) : replay
+        XCTAssertEqual(resumed["type"] as? String, "remote_state_sync")
+        XCTAssertNil((resumed["state"] as? [String: Any])?["remote_data_paused"])
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+        let oldSession = try readObject(ws)
         XCTAssertEqual(oldSession["status"] as? String, "unknown")
         XCTAssertFalse(server.currentSnapshot().remoteDataPaused)
         try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: newSessionId)

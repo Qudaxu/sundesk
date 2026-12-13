@@ -250,6 +250,7 @@ nlohmann::json BuildTransferState(const AppContext& ctx) {
 
 TransferAccess CurrentTransferAccess(const AppContext& ctx) {
     if (!ctx.paired || ctx.syncState != "connected" || !ctx.transferAuthorized) return TransferAccess::Revoked;
+    if (sundeck::sync::JsonBool(ctx.remoteState, "remote_data_paused", false)) return TransferAccess::Revoked;
     const auto tier = sundeck::sync::JsonString(ctx.license, "tier", "unknown");
     if (tier == "expired") return TransferAccess::Expired;
     return (tier == "trial" || tier == "pro") ? TransferAccess::Available : TransferAccess::Revoked;
@@ -1055,6 +1056,10 @@ void RunTailscaleInstallOrLaunch(AppContext& ctx) {
 
 void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     if (ctx.streamLaunching) return;
+    if (sundeck::sync::JsonBool(ctx.remoteState, "remote_data_paused", false)) {
+        ShowMoonlightCheck(ctx);
+        return;
+    }
     if (ctx.deviceChanging) {
         ctx.lastErrorCode = "DEVICE_BUSY";
         ctx.lastError = sundeck::win::i18n::U8Str("Updating device — please wait before starting a stream.", "正在更新设备，请稍后再连接远程画面。");
@@ -1551,6 +1556,10 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         SyncDockVisibility(ctx);
     } else if (type == "remote_state_sync") {
         ctx.remoteState = JsonValueOrNull(event, "state");
+        if (JsonBool(ctx.remoteState, "remote_data_paused", false)) {
+            ctx.reconnectPending = false;
+            if (ctx.transferQueue) ctx.transferQueue->SetAccess(TransferAccess::Revoked);
+        }
         if (!ctx.transferHostVerified && ctx.paired && ctx.syncState == "connected" &&
             JsonString(ctx.remoteState, "server_id") == ctx.activeDeviceId) {
             // This frame follows the pinned G2 probe and authenticated WebSocket upgrade.

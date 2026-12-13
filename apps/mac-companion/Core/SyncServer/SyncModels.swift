@@ -714,6 +714,7 @@ public struct VirtualDisplaySummary: Codable, Equatable, Sendable {
 
 public struct RemoteHostState: Codable, Equatable, Sendable {
     public internal(set) var serverId: String = ""
+    public internal(set) var remoteDataPaused: Bool?
     public let keymapMode: MacKeymapMode
     public let keymapPaused: Bool
     public let cursorGuardEnabled: Bool
@@ -733,6 +734,7 @@ public struct RemoteHostState: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case serverId = "server_id"
+        case remoteDataPaused = "remote_data_paused"
         case keymapMode = "keymap_mode"
         case keymapPaused = "keymap_paused"
         case cursorGuardEnabled = "cursor_guard_enabled"
@@ -786,6 +788,7 @@ public struct RemoteHostState: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(serverId, forKey: .serverId)
+        try container.encodeIfPresent(remoteDataPaused, forKey: .remoteDataPaused)
         try container.encode(keymapMode, forKey: .keymapMode)
         try container.encode(keymapPaused, forKey: .keymapPaused)
         try container.encode(cursorGuardEnabled, forKey: .cursorGuardEnabled)

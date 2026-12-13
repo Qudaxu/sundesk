@@ -19,7 +19,8 @@ export function Dashboard({ state, openSettings, openLicense }: {
   const confirmedPicture = Boolean(setup.active_stream_route) && state.moonlight_streaming &&
     (setup.companion_session_status === 'confirmed' ||
       (setup.companion_session_status === 'unknown' && setup.picture_previously_confirmed));
-  const reclaimed = setup.companion_session_status === 'host_reclaim';
+  const dataPaused = state.remote_state?.remote_data_paused === true;
+  const reclaimed = dataPaused || setup.companion_session_status === 'host_reclaim';
   const uncertainPicture = state.moonlight_streaming || ['pending', 'unknown', 'confirmed']
     .includes(setup.companion_session_status ?? '');
   const expired = connected && state.license.tier === 'expired';
@@ -29,24 +30,21 @@ export function Dashboard({ state, openSettings, openLicense }: {
   const mismatch = state.last_error_code === 'PROTO_UNSUPPORTED_VERSION';
   const name = formatMacDisplayName(state.server_name, lang) || t('Choose a Mac', '选择 Mac');
   const tasks = state.file_transfer_task_count ?? 0;
-  const route = confirmedPicture ? setup.active_stream_route : connected ? state.connection_route : 'unknown';
-  const tier = confirmedPicture ? setup.active_stream_route_tier : state.route_tier;
-  const targetHz = confirmedPicture ? setup.active_stream_target_hz : state.paired ? setup.stream_target_hz : 0;
   const sunshineUnavailable = setup.sunshine_reachable === false;
-  const routeLabel = route === 'lan' ? t('Local network', '局域网直连')
+  const routeLabel = (route?: string, tier?: string) => route === 'lan' ? t('Local network', '局域网直连')
     : route !== 'remote' ? t('Route unknown', '连接路径未知')
     : tier === 'derp_relay' ? t('Tailscale relay', 'Tailscale 中继')
     : tier === 'direct_p2p' ? t('Direct peer-to-peer', '跨网点对点直连')
     : t('Remote connection', '跨网连接');
   const safeManualAction = () => returnToRemote();
-  const task = confirmedPicture ? {
+  const task = reclaimed ? {
+    title: t('Access was reclaimed on the Mac', 'Mac 已收回远程访问'),
+    action: t('Check current connection', '检查当前连接'),
+    run: refreshStatus,
+  } : confirmedPicture ? {
     title: t('Continue working on your Mac', '继续在 Mac 上工作'),
     action: t('Return to Mac Stream', '返回远程桌面'),
     run: safeManualAction,
-  } : reclaimed ? {
-    title: t('Access was reclaimed on the Mac', 'Mac 已收回此次会话'),
-    action: t('Check current connection', '检查当前连接'),
-    run: refreshStatus,
   } : uncertainPicture ? {
     title: t('Check the current picture', '核对当前画面'),
     action: t('Check current connection', '检查当前连接'),
@@ -76,7 +74,7 @@ export function Dashboard({ state, openSettings, openLicense }: {
   };
   const dataStatus = !state.paired ? t('Companion pairing required', '等待伴侣配对')
     : !connected ? t('Companion reconnecting', '伴侣正在重连')
-    : !confirmedPicture ? t('Companion data connected', '伴侣数据已连接') : '';
+    : !confirmedPicture && !dataPaused ? t('Companion data connected', '伴侣数据已连接') : '';
   const button = 'inline-flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium';
   const secondary = button + ' bg-[var(--sd-bg-subtle)] hover:bg-[var(--sd-bg-hover)] disabled:opacity-55';
 
@@ -116,8 +114,15 @@ export function Dashboard({ state, openSettings, openLicense }: {
           <Monitor aria-hidden size={24} className="mb-3 text-[var(--sd-text-secondary)]" />
           <h2 id="dashboard-task" className="text-lg font-semibold">{task.title}</h2>
           <p className="mt-1 text-sm text-[var(--sd-text-secondary)]">
-            {routeLabel}{targetHz ? t(` · Target ${targetHz} Hz`, ` · 目标 ${targetHz} Hz`) : ''}
+            {confirmedPicture ? <>
+              {routeLabel(setup.active_stream_route, setup.active_stream_route_tier)}
+              {setup.active_stream_target_hz ? t(` · Target ${setup.active_stream_target_hz} Hz`, ` · 目标 ${setup.active_stream_target_hz} Hz`) : ''}
+            </> : <>{t('Companion route', '伴侣连接路径')} · {routeLabel(connected ? state.connection_route : 'unknown', state.route_tier)}</>}
           </p>
+          {!confirmedPicture && setup.active_stream_route && <p className="mt-1 text-sm text-[var(--sd-text-secondary)]">
+            {t('Picture route to verify', '待核对的画面路径')} · {routeLabel(setup.active_stream_route, setup.active_stream_route_tier)}
+            {setup.active_stream_target_hz ? t(` · Target ${setup.active_stream_target_hz} Hz`, ` · 目标 ${setup.active_stream_target_hz} Hz`) : ''}
+          </p>}
           {dataStatus && <p role="status" className="mt-1 text-sm text-[var(--sd-text-secondary)]">{dataStatus}</p>}
           {reclaimed && <p className="mt-1 text-sm text-[var(--sd-text-secondary)]">
             {t('Data access stopped. Check the picture in Moonlight.', '数据已停止。请在 Moonlight 中核对画面。')}
@@ -129,7 +134,7 @@ export function Dashboard({ state, openSettings, openLicense }: {
             disabled={setup.stream_launching || state.device_changing} onClick={task.run}>
             {setup.stream_launching ? t('Connecting…', '正在连接…') : task.action}
           </button>
-          {reclaimed && connected && !setup.stream_launching && !state.moonlight_streaming &&
+          {reclaimed && connected && !setup.stream_launching && !state.moonlight_streaming && (!dataPaused || expired) &&
             <button type="button" className={`${secondary} ml-2 mt-2`} onClick={expired ? openLicense : launchRemoteStream}>
               {expired ? t('Activate this Mac', '激活这台 Mac') : t('Connect again', '再次连接')}
             </button>}

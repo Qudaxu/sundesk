@@ -742,12 +742,14 @@ public final class SyncServer: @unchecked Sendable {
 
     public func currentHostState() -> RemoteHostState {
         lock.lock()
-        let clipEnabled = config.clipboardSyncEnabled && !remoteDataPaused
+        let dataPaused = remoteDataPaused
+        let clipEnabled = config.clipboardSyncEnabled && !dataPaused
         lock.unlock()
         let lic = currentLicenseInfo()
         if let remoteControlBridge {
             var state = remoteControlBridge.currentState(clipEnabled, lic)
             state.serverId = config.serverId
+            state.remoteDataPaused = dataPaused ? true : nil
             return state
         }
         let dispActive = displayStatusProvider.virtualDisplayActive()
@@ -764,6 +766,7 @@ public final class SyncServer: @unchecked Sendable {
             license: lic
         )
         state.serverId = config.serverId
+        state.remoteDataPaused = dataPaused ? true : nil
         return state
     }
 
