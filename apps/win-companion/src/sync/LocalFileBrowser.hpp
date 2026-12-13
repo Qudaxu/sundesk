@@ -15,6 +15,7 @@ struct LocalBrowseEntry {
     FsKind kind;
     std::uint64_t sizeBytes;
     std::uint64_t modifiedAt;
+    std::string revision;
 };
 
 class LocalDirectoryLease {

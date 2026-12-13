@@ -20,6 +20,7 @@
 #include <unistd.h>
 #endif
 
+#include "sync/Sha256.hpp"
 #include "sync/SyncError.hpp"
 
 namespace sundeck::sync {
@@ -169,6 +170,8 @@ Handle OpenSource(const Directory& directory, const fs::path& name) {
 
 struct Version {
     std::uint64_t size;
+    std::uint64_t fileIndex;
+    LONGLONG created;
     LONGLONG changed;
     LONGLONG modified;
     bool operator==(const Version&) const = default;
@@ -177,11 +180,13 @@ struct Version {
 Version Inspect(NativeHandle file) {
     FILE_BASIC_INFO basic{};
     FILE_STANDARD_INFO standard{};
-    if (!GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) ||
+    BY_HANDLE_FILE_INFORMATION identity{};
+    if (!GetFileInformationByHandle(file, &identity) || !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) ||
         !GetFileInformationByHandleEx(file, FileStandardInfo, &standard, sizeof(standard)) ||
         standard.EndOfFile.QuadPart < 0) SourceChanged();
-    return {static_cast<std::uint64_t>(standard.EndOfFile.QuadPart),
-            basic.ChangeTime.QuadPart, basic.LastWriteTime.QuadPart};
+    const auto fileIndex = (std::uint64_t{identity.nFileIndexHigh} << 32) | identity.nFileIndexLow;
+    return {static_cast<std::uint64_t>(standard.EndOfFile.QuadPart), fileIndex,
+            basic.CreationTime.QuadPart, basic.ChangeTime.QuadPart, basic.LastWriteTime.QuadPart};
 }
 
 Handle OpenTemp(const Directory& directory, const fs::path& name) {
@@ -314,9 +319,25 @@ struct FsUploadFile::State {
     Version version;
 };
 
-FsUploadFile::FsUploadFile(const fs::path& source, std::uint64_t expectedSize)
+#ifdef _WIN32
+std::string WindowsFileRevision(std::uint64_t fileIndex, std::int64_t created,
+                                std::int64_t changed, std::int64_t modified) {
+    return Sha256::Hex(std::to_string(fileIndex) + "/" + std::to_string(created) + "/" +
+                       std::to_string(changed) + "/" + std::to_string(modified));
+}
+#endif
+
+FsUploadFile::FsUploadFile(const fs::path& source, std::uint64_t expectedSize, std::string_view expectedRevision)
     : state_(std::make_unique<State>(source)) {
-    if (state_->version.size != expectedSize) SourceChanged();
+    const auto& version = state_->version;
+    if (version.size != expectedSize) SourceChanged();
+    if (expectedRevision.empty()) return;
+#ifdef _WIN32
+    if (expectedRevision != WindowsFileRevision(version.fileIndex, version.created, version.changed, version.modified))
+        SourceChanged();
+#else
+    SourceChanged();
+#endif
 }
 
 FsUploadFile::~FsUploadFile() = default;

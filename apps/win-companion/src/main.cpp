@@ -379,7 +379,8 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
         request.maxBytes = kFsMaxFileBytes;
         request.conflict = job.conflict;
         request.overwriteRevision = job.overwriteRevision;
-        const auto receipt = client.FsUpload(*credentials, request, lease.path() / PathFromUtf8(LeafName(job.localPath)), control);
+        const auto receipt = client.FsUpload(*credentials, request, lease.path() / PathFromUtf8(LeafName(job.localPath)),
+                                             control, job.localRevision);
         return {receipt.path, std::nullopt};
     }
     const auto cleaned = SanitizeWindowsFilename(LeafName(job.remotePath));
@@ -433,14 +434,14 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                         const auto roots = remote ? http.FsRoots(*credentials, current) : LocalFsRoots();
                         for (const auto& row : roots) result.push_back({{"id", row.id}, {"name", row.name}});
                     } else if (type == "transfer_list") {
-                        const auto add = [&](const auto& entry, const std::string& revision) {
+                        const auto add = [&](const auto& entry) {
                             result.push_back({{"path", entry.path}, {"kind", entry.kind == FsKind::File ? "file" : "directory"},
-                                              {"sizeBytes", entry.sizeBytes}, {"modifiedAt", entry.modifiedAt}, {"revision", revision}});
+                                              {"sizeBytes", entry.sizeBytes}, {"modifiedAt", entry.modifiedAt}, {"revision", entry.revision}});
                         };
                         if (remote) {
-                            for (const auto& entry : http.FsList(*credentials, root, path, hidden, current)) add(entry, entry.revision);
+                            for (const auto& entry : http.FsList(*credentials, root, path, hidden, current)) add(entry);
                         } else {
-                            for (const auto& entry : LocalFsList(root, path, hidden)) add(entry, {});
+                            for (const auto& entry : LocalFsList(root, path, hidden)) add(entry);
                         }
                     } else if (remote) {
                         (void)http.FsMkdir(*credentials, root, JoinPath(path, name), current);
@@ -495,7 +496,7 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                 const auto revision = JsonString(entry, "revision");
                 const auto remotePath = upload ? JoinPath(destinationPath, LeafName(path)) : path;
                 if (!IsFsPath(path) || ParentPath(path) != sourcePath || !IsFsPath(remotePath) ||
-                    JsonString(entry, "kind") != "file" || (!upload && (revision.empty() || revision.size() > 128)) ||
+                    JsonString(entry, "kind") != "file" || revision.empty() || revision.size() > 128 ||
                     size > kFsMaxFileBytes)
                     throw SyncError("FS_PATH_FORBIDDEN", "Review file selection.");
                 TransferJob job{};
@@ -506,6 +507,7 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
                 job.remoteRevision = upload ? std::string{} : revision;
                 job.localRoot = upload ? sourceRoot : destinationRoot;
                 job.localPath = upload ? path : destinationPath;
+                job.localRevision = upload ? revision : std::string{};
                 job.serverId = ctx.activeDeviceId;
                 job.deviceGeneration = ctx.sync->DeviceGeneration();
                 job.sizeBytes = size;

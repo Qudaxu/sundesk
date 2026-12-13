@@ -700,12 +700,13 @@ bool ValidBinaryTransfer(const http::response_parser<http::buffer_body>& parser,
 }  // namespace
 
 FsTransferReceipt SyncHttpClient::FsUpload(const SyncCredentials& credentials, const FsUploadRequest& request,
-                                           const std::filesystem::path& source, const TransferControl& control) {
+                                           const std::filesystem::path& source, const TransferControl& control,
+                                           std::string_view localRevision) {
     // Validate selection and negotiated length before opening or hashing the source.
     constexpr auto emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     (void)MakeFsUploadMetadata(request, emptySha256);
     control.Checkpoint();
-    FsUploadFile input(source, request.sizeBytes);
+    FsUploadFile input(source, request.sizeBytes, localRevision);
     std::array<std::byte, kTransferChunkBytes> buffer{};
     const auto read = [&](std::uint64_t remaining) {
         const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));

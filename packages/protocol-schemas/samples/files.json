@@ -26,5 +26,9 @@
   {"name": "queued at expiry", "schema": "g2/common-error.schema.json", "valid": true,
    "payload": {"ok": false, "error": {"message": "Request rejected", "code": "LICENSE_PRO_REQUIRED", "retryable": false}}},
   {"name": "scope narrowed", "schema": "g2/common-error.schema.json", "valid": true,
-   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "FS_PATH_FORBIDDEN", "retryable": false}}}
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "FS_PATH_FORBIDDEN", "retryable": false}}},
+  {"name": "paired host folder access changed", "schema": "g2/ws-envelope.schema.json", "valid": true,
+   "payload": {"type": "file_access_changed", "server_id": "d10bff28-9978-4da3-adeb-345456abcd03"}},
+  {"name": "folder invalidation without host identity", "schema": "g2/ws-envelope.schema.json", "valid": false,
+   "payload": {"type": "file_access_changed"}}
 ]

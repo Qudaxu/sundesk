@@ -27,6 +27,7 @@ struct TransferJob {
     std::string remoteRevision;
     std::string localRoot;
     std::string localPath;
+    std::string localRevision;
     std::string serverId;
     std::uint64_t deviceGeneration = 0;
     std::uint64_t sizeBytes = 0;

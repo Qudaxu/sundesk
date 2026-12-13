@@ -11,6 +11,7 @@
 #include <winternl.h>
 
 #include "sync/FileDownloadReceiver.hpp"
+#include "sync/FsTransferFile.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/SyncError.hpp"
 
@@ -261,7 +262,10 @@ std::vector<LocalBrowseEntry> LocalFsList(std::string_view root, std::string_vie
                 result.push_back({path.empty() ? name : std::string(path) + "/" + name,
                                   isDirectory ? FsKind::Directory : FsKind::File,
                                   isDirectory ? 0 : static_cast<std::uint64_t>(item->EndOfFile.QuadPart),
-                                  UnixSeconds(item->LastWriteTime)});
+                                  UnixSeconds(item->LastWriteTime),
+                                  isDirectory ? std::string{} : WindowsFileRevision(
+                                      static_cast<std::uint64_t>(item->FileId.QuadPart), item->CreationTime.QuadPart,
+                                      item->ChangeTime.QuadPart, item->LastWriteTime.QuadPart)});
             }
             if (item->NextEntryOffset == 0) break;
             item = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(
