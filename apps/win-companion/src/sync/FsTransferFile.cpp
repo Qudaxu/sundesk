@@ -233,14 +233,20 @@ DWORD RenameWindowsFileExclusively(NativeHandle file, HANDLE root, const fs::pat
     return GetLastError();
 }
 
+fs::path VolumePath(HANDLE file);
+
 bool RenameExclusively(NativeHandle file, const Directory& directory,
                        const fs::path&, const fs::path& target) {
-    const auto error = RenameWindowsFileExclusively(file, directory.get(), target);
+    // Use the absolute-path form, as in the transactional rename. Resolve the pinned
+    // directory to a volume GUID path so a drive-letter change cannot redirect it.
+    const auto pinnedPath = VolumePath(directory.get());
+    if (pinnedPath.empty()) IoError();
+    const auto error = RenameWindowsFileExclusively(file, nullptr, pinnedPath / target);
     if (error == ERROR_SUCCESS) return true;
     if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return false;
     // Some filesystems report access denied for an existing directory or reparse point.
     if (error == ERROR_ACCESS_DENIED &&
-        GetFileAttributesW((directory.nativePath / target).c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+        GetFileAttributesW((pinnedPath / target).c_str()) != INVALID_FILE_ATTRIBUTES) return false;
     if (error == ERROR_DISK_FULL) InsufficientSpace();
     IoError();
 }
