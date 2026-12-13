@@ -233,6 +233,32 @@ test('dashboard keeps the picture first through data loss and hides stale entitl
   }
 });
 
+test('dashboard reports reclaimed data while keeping picture and companion routes distinct', () => {
+  const originalWindow = globalThis.window;
+  const oldState = { ...browserPreviewState };
+  try {
+    globalThis.window = {};
+    setLanguageOverrideForTests('en');
+    Object.assign(browserPreviewState, {
+      sync_state: 'connected',
+      connection_route: 'lan',
+      remote_state: { ...oldState.remote_state, remote_data_paused: true },
+      setup_status: { ...oldState.setup_status, companion_session_status: 'unknown',
+        active_stream_route: 'remote', active_stream_route_tier: 'derp_relay' },
+    });
+    const dashboard = renderToStaticMarkup(createElement(App));
+    assert.match(dashboard, /Data access stopped\. Check the picture in Moonlight/);
+    assert.match(dashboard, /Companion route · Local network/);
+    assert.match(dashboard, /Picture route to verify · Tailscale relay/);
+    assert.doesNotMatch(dashboard, /Connect again|Return to Mac Stream/);
+  } finally {
+    Object.assign(browserPreviewState, oldState);
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    setLanguageOverrideForTests(null);
+  }
+});
+
 test('the dock exposes the seven approved actions in order', async () => {
   const { default: Dock } = await vite.ssrLoadModule('/src/dock/FloatingDockApp.tsx');
   const originalWindow = globalThis.window;

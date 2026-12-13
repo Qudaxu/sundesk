@@ -189,6 +189,7 @@ struct RemoteHostState : HostEntitlement {
     bool prevent_sleep_enabled = false;
     bool session_power_assertion_active = false;
     bool clipboard_sync_enabled = true;
+    bool remote_data_paused = false;
     std::string display_scale_mode;
     VirtualDisplaySummary virtual_display;
     bool strict_gate_enforced = false;

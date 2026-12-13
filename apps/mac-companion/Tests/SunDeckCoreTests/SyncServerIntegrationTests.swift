@@ -104,6 +104,59 @@ final class SyncServerIntegrationTests: XCTestCase {
 
     }
 
+    func testReclaimCancelsAnAdmittedUploadAndPreservesPairing() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let folder = root.resolvingSymlinksInPath().appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased()
+        let token = try pairSessionClient(server, id: id)
+        try server.setSharedFolder(folder, allowedClientIds: [id])
+        let port = server.currentListeningPort(), fingerprint = server.identityBundle.certSHA256
+        let rootsResponse = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fingerprint,
+            rawRequest: buildHTTPRequest(method: "GET", path: "/api/v1/fs/roots",
+                headers: ["Authorization": "Bearer \(token)"], body: Data()))
+        let roots = try JSONSerialization.jsonObject(with: rootsResponse.body) as? [String: [[String: String]]]
+        let rootId = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let payload = Data(repeating: 0xAB, count: 256 * 1024)
+        let fields: [String: Any] = ["root_id": rootId, "path": "incomplete.bin",
+            "transfer_id": UUID().uuidString, "size_bytes": payload.count,
+            "sha256": ClipboardMonitor.sha256Hex(payload), "conflict": "keep_both"]
+        let metadata = Base64URLCodec.encodeUnpadded(try JSONSerialization.data(withJSONObject: fields))
+        let connection = NWConnection(host: "127.0.0.1", port: try XCTUnwrap(NWEndpoint.Port(rawValue: port)),
+            using: makePinnedTLSParameters(expectedCertSHA256: fingerprint))
+        let admitted = expectation(description: "Mac sees the authenticated upload")
+        let reclaimed = expectation(description: "Reclaim removes upload activity")
+        admitted.assertForOverFulfill = false
+        reclaimed.assertForOverFulfill = false
+        server.onSnapshotChange = { snapshot in
+            if snapshot.fileTransferClientIds.contains(id) { admitted.fulfill() }
+            if snapshot.remoteDataPaused && snapshot.fileTransferClientIds.isEmpty { reclaimed.fulfill() }
+        }
+        connection.start(queue: DispatchQueue(label: "com.sundeck.test.partial-upload"))
+        defer { connection.cancel() }
+        let head = "POST /api/v1/fs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SunDeck-Generation: 2\r\n" +
+            "Authorization: Bearer \(token)\r\nContent-Type: application/octet-stream\r\n" +
+            "Content-Length: \(payload.count)\r\nX-SunDeck-Metadata: \(metadata)\r\n\r\n"
+        connection.send(content: Data(head.utf8) + payload.prefix(4096), completion: .contentProcessed { _ in })
+        wait(for: [admitted], timeout: 5)
+        server.reclaimRemoteData()
+        wait(for: [reclaimed], timeout: 5)
+        let afterReclaim = try connectWebSocket(port: port, expectedCertSHA256: fingerprint, token: token, clientId: id)
+        defer { afterReclaim.close() }
+        let reconnected = try readObject(afterReclaim)
+        XCTAssertEqual((reconnected["state"] as? [String: Any])?["remote_data_paused"] as? Bool, true)
+        XCTAssertEqual(server.currentSnapshot().pairedClients.count, 1)
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, try !FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+    }
+
     func testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks() throws {
         let tempPath = FileManager.default.temporaryDirectory.path
         let physicalTemp = tempPath.hasPrefix("/var/") ? "/private" + tempPath : tempPath
@@ -283,6 +336,9 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(recovered["status"] as? String, "unknown")
         XCTAssertEqual(recovered["reason"] as? String, "unknown")
         XCTAssertEqual(recovered["session_id"] as? String, sessionId)
+        let dataState = try readObject(ws)
+        XCTAssertEqual(dataState["type"] as? String, "remote_state_sync")
+        XCTAssertEqual((dataState["state"] as? [String: Any])?["remote_data_paused"] as? Bool, true)
         XCTAssertTrue(server.currentSnapshot().remoteDataPaused)
         XCTAssertEqual(server.currentSnapshot().connectedClientCount, 1)
         XCTAssertTrue(server.currentSnapshot().videoStatusUnverified)
@@ -303,11 +359,11 @@ final class SyncServerIntegrationTests: XCTestCase {
 
         // Resuming data does not reactivate the old session.
         server.resumeRemoteData()
-        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
         let resumed = try readObject(ws)
-        // A local settings update may be sent before the intent response.
-        let replay = resumed["type"] as? String == "remote_state_sync" ? try readObject(ws) : resumed
-        let oldSession = replay["type"] as? String == "remote_state_sync" ? try readObject(ws) : replay
+        XCTAssertEqual(resumed["type"] as? String, "remote_state_sync")
+        XCTAssertNil((resumed["state"] as? [String: Any])?["remote_data_paused"])
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+        let oldSession = try readObject(ws)
         XCTAssertEqual(oldSession["status"] as? String, "unknown")
         XCTAssertFalse(server.currentSnapshot().remoteDataPaused)
         try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: newSessionId)
@@ -1771,4 +1827,46 @@ private final class IntegrationMockDisplayDriver: VirtualDisplayDriver, @uncheck
         excludingVirtualDisplayID: CGDirectDisplayID?,
         waitForVirtualDisplayOffline: Bool
     ) -> Bool { true }
+}
+
+extension SyncServerIntegrationTests {
+    func testLoopbackTransfersExactlyFourGiB() throws {
+        guard let script = ProcessInfo.processInfo.environment["SUNDECK_G2_SOAK_CLIENT"], !script.isEmpty else {
+            throw XCTSkip("Set SUNDECK_G2_SOAK_CLIENT to the absolute path of scripts/test-g2-4gib-client.py.")
+        }
+        let temp = FileManager.default.temporaryDirectory.path
+        let base = URL(fileURLWithPath: temp.hasPrefix("/var/") ? "/private" + temp : temp)
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let shared = base.appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Loopback")
+        try server.setSharedFolder(shared, allowedClientIds: [id])
+        let request = buildHTTPRequest(method: "GET", path: "/api/v1/fs/roots",
+                                       headers: ["Authorization": "Bearer " + pair.token], body: Data())
+        let response = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: request)
+        XCTAssertEqual(response.statusCode, 200)
+        let roots = try JSONSerialization.jsonObject(with: response.body) as? [String: [[String: String]]]
+        let root = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let input = Pipe()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        child.arguments = ["python3", "-E", script]
+        child.standardInput = input
+        try child.run()
+        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: [
+            "root": root, "token": pair.token, "fingerprint": fp, "port": port
+        ]))
+        try input.fileHandleForWriting.close()
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationStatus, 0)
+    }
 }

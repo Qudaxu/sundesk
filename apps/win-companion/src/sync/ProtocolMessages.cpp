@@ -273,7 +273,8 @@ RemoteHostState RemoteHostStateFromJson(const Json& value) {
                  "terminal_bypass_enabled", "input_engine_ready", "accessibility_granted",
                  "prevent_sleep_enabled", "session_power_assertion_active",
                  "clipboard_sync_enabled", "display_scale_mode", "virtual_display",
-                 "server_id", "trial_days_remaining", "trial_expires_at", "license_tier", "strict_gate_enforced", "capabilities"});
+                 "server_id", "trial_days_remaining", "trial_expires_at", "license_tier", "strict_gate_enforced", "capabilities"},
+                {"remote_data_paused"});
     RemoteHostState state;
     state.keymap_mode = String(value, "keymap_mode", 1, 32);
     ValidateKeymapMode(state.keymap_mode);
@@ -285,6 +286,7 @@ RemoteHostState RemoteHostStateFromJson(const Json& value) {
     state.prevent_sleep_enabled = Boolean(value, "prevent_sleep_enabled");
     state.session_power_assertion_active = Boolean(value, "session_power_assertion_active");
     state.clipboard_sync_enabled = Boolean(value, "clipboard_sync_enabled");
+    if (value.contains("remote_data_paused")) state.remote_data_paused = Boolean(value, "remote_data_paused");
     state.display_scale_mode = String(value, "display_scale_mode", 1, 32);
     ValidateScaleMode(state.display_scale_mode);
     state.virtual_display = VirtualDisplaySummaryFromJson(value.at("virtual_display"));
@@ -294,7 +296,7 @@ RemoteHostState RemoteHostStateFromJson(const Json& value) {
 }
 
 Json RemoteHostStateToJson(const RemoteHostState& value) {
-    return {
+    Json state = {
         {"keymap_mode", value.keymap_mode},
         {"keymap_paused", value.keymap_paused},
         {"cursor_guard_enabled", value.cursor_guard_enabled},
@@ -313,6 +315,8 @@ Json RemoteHostStateToJson(const RemoteHostState& value) {
         {"strict_gate_enforced", value.strict_gate_enforced},
         {"capabilities", CapabilitiesToJson(value.capabilities)}
     };
+    if (value.remote_data_paused) state["remote_data_paused"] = true;
+    return state;
 }
 
 void ValidateBlobUrl(std::string_view url, std::string_view digest) {

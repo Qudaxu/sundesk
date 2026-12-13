@@ -229,6 +229,12 @@ TEST_CASE("remote_control_request and remote_state_sync enforce G2 shapes") {
     stateSync.state.capabilities = Caps();
     const auto stateSyncJson = ToJson(stateSync);
     REQUIRE(RemoteStateSyncFromJson(stateSyncJson).state.virtual_display.refresh_rate == 120);
+    CHECK_FALSE(RemoteStateSyncFromJson(stateSyncJson).state.remote_data_paused);
+    auto reclaimed = stateSyncJson;
+    reclaimed["state"]["remote_data_paused"] = true;
+    CHECK(RemoteStateSyncFromJson(reclaimed).state.remote_data_paused);
+    reclaimed["state"]["remote_data_paused"] = "true";
+    CHECK_THROWS(RemoteStateSyncFromJson(reclaimed));
 
     json rejected = stateSyncJson;
     rejected["status"] = "rejected";

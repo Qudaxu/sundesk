@@ -36,7 +36,7 @@
 
 控制伴侣发送 WS session_intent，包含 server_id、client_id、单次 session_id。基座比对凭据并独立核实 Sunshine UUID 和真实串流，发送 session_state。意图、同名、在线均不能证明归属。仅 confirmed 的唯一所有者可双向收发剪贴板及携带 session_id 写入 keymap_mode、keymap_paused、display_scale_mode。重连待确认期间停用，暂停不跨会话。
 
-收回先停数据，保留配对。无法证明结束时返回 unknown，提示手动核对。确证后才发送 session_terminated_by_host。重连通过 `GET /api/v1/session/<session_id>` 读取相同身份的 session_state，ended + host_reclaim 才按收回处理，丢弃旧会话事件。详见[实测范围](baseline/stream-matrix.md)，未验证时不自动接管、关窗或锁屏。
+收回先停数据，保留配对。无法证明结束时返回 unknown，提示手动核对。确证后才发送 session_terminated_by_host。重连通过 `GET /api/v1/session/<session_id>` 读取相同身份的 session_state，ended + host_reclaim 才报告已确认结束，丢弃旧会话事件。已认证的主机状态在资料访问被收回期间包含 remote_data_paused，供伴侣显示数据已停止和手动核对画面的说明。详见[实测范围](baseline/stream-matrix.md)，未验证时不自动接管、关窗或锁屏。
 
 ## 指定目录与普通文件
 
