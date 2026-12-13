@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <memory>
 #include <regex>
@@ -17,6 +18,7 @@
 #include "sync/CredentialStore.hpp"
 #include "sync/ConnectionRoutes.hpp"
 #include "sync/MultipartBuilder.hpp"
+#include "sync/FsTransferFile.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/ProtocolProbe.hpp"
 
@@ -565,6 +567,235 @@ FileDownloadCommitResult SyncHttpClient::DownloadFile(
                             "Server certificate fingerprint changed during download.");
         }
         ThrowTransport(error.what());
+    }
+}
+
+
+namespace {
+
+constexpr std::size_t kTransferChunkBytes = 64 * 1024;
+constexpr std::size_t kMaxTransferReply = 64 * 1024;
+
+template<class Start>
+boost::system::error_code TransferStep(asio::io_context& io, sslStream& stream,
+                                       const TransferControl& control, Start start) {
+    control.Checkpoint();
+    bool finished = false;
+    boost::system::error_code result;
+    std::exception_ptr cancelled;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    io.restart();
+    start([&](boost::system::error_code error, std::size_t) {
+        result = error;
+        finished = true;
+    });
+    bool timedOut = false;
+    while (!finished) {
+        io.run_for(std::chrono::milliseconds(80));
+        if (finished) break;
+        try {
+            control.Checkpoint();
+        } catch (...) {
+            cancelled = std::current_exception();
+        }
+        timedOut = std::chrono::steady_clock::now() >= deadline;
+        if (cancelled || timedOut) {
+            boost::system::error_code ignored;
+            stream.next_layer().close(ignored);
+            io.run();
+            break;
+        }
+    }
+    if (cancelled) std::rethrow_exception(cancelled);
+    control.Checkpoint();
+    return timedOut ? boost::system::error_code(asio::error::timed_out) : result;
+}
+
+void RequireTransferStep(boost::system::error_code error) {
+    if (error) throw boost::system::system_error(error);
+}
+
+template<class Body>
+http::request<Body> TransferRequest(const SyncCredentials& credentials,
+                                    std::string_view path, std::string_view contentType) {
+    http::request<Body> request{http::verb::post, path, 11};
+    request.set(http::field::host, credentials.Target().HostHeader());
+    request.set("X-SunDeck-Generation", "2");
+    request.set(http::field::user_agent, "SunDeck-Windows/0.1.0");
+    request.set(http::field::authorization, "Bearer " + credentials.token);
+    request.set(http::field::content_type, contentType);
+    request.keep_alive(false);
+    return request;
+}
+
+[[noreturn]] void TransferTransportFailure(const TlsContext& tls) {
+    if (tls.fingerprintMismatch())
+        throw SyncError(std::string(kFingerprintMismatchError),
+                        "The Mac certificate does not match the pinned identity.");
+    ThrowTransport("The file transfer connection ended or timed out.");
+}
+
+bool ValidBinaryTransfer(const http::response_parser<http::buffer_body>& parser, std::uint64_t expected) {
+    const auto& response = parser.get();
+    return response.result() == http::status::ok && response.count(http::field::content_type) == 1 &&
+        response[http::field::content_type] == "application/octet-stream" &&
+        response.count(http::field::content_length) == 1 && parser.content_length() == expected &&
+        !response.count(http::field::transfer_encoding) && !response.count(http::field::content_encoding);
+}
+
+}  // namespace
+
+FsTransferReceipt SyncHttpClient::FsUpload(const SyncCredentials& credentials, const FsUploadRequest& request,
+                                           const std::filesystem::path& source, const TransferControl& control) {
+    // Validate selection and negotiated length before opening or hashing the source.
+    constexpr auto emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    (void)MakeFsUploadMetadata(request, emptySha256);
+    control.Checkpoint();
+    FsUploadFile input(source, request.sizeBytes);
+    std::array<std::byte, kTransferChunkBytes> buffer{};
+    const auto read = [&](std::uint64_t remaining) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
+        auto chunk = std::span(buffer).first(count);
+        control.Checkpoint();
+        input.Read(chunk);
+        return chunk;
+    };
+
+    Sha256 preparing;
+    for (std::uint64_t remaining = request.sizeBytes; remaining > 0;) {
+        const auto chunk = read(remaining);
+        preparing.Update(chunk);
+        remaining -= chunk.size();
+    }
+    input.CheckUnchanged();
+    input.Rewind();
+    const auto digest = preparing.FinalHex();
+    auto metadata = MakeFsUploadMetadata(request, digest);
+    control.Checkpoint();
+
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    try {
+        auto connection = ConnectNegotiated(io_, tls, credentials.Target());
+        auto& stream = *connection;
+        auto message = TransferRequest<http::empty_body>(credentials, "/api/v1/fs/upload", "application/octet-stream");
+        message.set("X-SunDeck-Metadata", metadata);
+        message.content_length(request.sizeBytes);
+        http::request_serializer<http::empty_body> header{message};
+
+        input.CheckUnchanged();
+        // A zero-byte upload starts at its request head. Nonempty files start at the first body chunk.
+        if (request.sizeBytes == 0) control.BeginStream();
+        RequireTransferStep(TransferStep(io_, stream, control, [&](auto done) {
+            http::async_write_header(stream, header, done);
+        }));
+
+        Sha256 sending;
+        std::uint64_t sent = 0;
+        boost::system::error_code writeError;
+        while (sent < request.sizeBytes) {
+            const auto chunk = read(request.sizeBytes - sent);
+            input.CheckUnchanged();
+            sending.Update(chunk);
+            if (chunk.size() == request.sizeBytes - sent && sending.FinalHex() != digest)
+                throw SyncError("FS_SOURCE_CHANGED", "The upload source changed while it was being sent.", 409);
+            if (sent == 0) control.BeginStream();
+            writeError = TransferStep(io_, stream, control, [&](auto done) {
+                asio::async_write(stream, asio::buffer(chunk.data(), chunk.size()), done);
+            });
+            if (writeError) break;
+            sent += chunk.size();
+            control.Progress(sent);
+        }
+
+        // If the host rejected the request head, its bounded error may already be waiting for us.
+        beast::flat_buffer replyBuffer(kMaxTransferReply);
+        http::response_parser<http::string_body> parser;
+        parser.header_limit(32768);
+        parser.body_limit(kMaxTransferReply);
+        RequireTransferStep(TransferStep(io_, stream, control, [&](auto done) {
+            http::async_read(stream, replyBuffer, parser, done);
+        }));
+        const auto& reply = parser.get();
+        CheckStatus({reply.result_int(), {}, Bytes(reply.body())});
+        RequireTransferStep(writeError);
+        if (sent != request.sizeBytes)
+            throw SyncError("PROTO_BAD_REQUEST", "The host acknowledged an incomplete upload.");
+        auto receipt = ParseFsUploadReceipt(reply.body(), request);
+        control.Commit([] {});
+        return receipt;
+    } catch (const boost::system::system_error&) {
+        TransferTransportFailure(tls);
+    }
+}
+
+std::filesystem::path SyncHttpClient::FsDownload(
+    const SyncCredentials& credentials, const FsDownloadRequest& request,
+    const std::filesystem::path& destinationDir, const TransferControl& control,
+    const DiskFreeSpaceProbe& diskProbe) {
+    auto payload = MakeFsDownloadRequest(request);
+    if (request.conflict == TransferConflict::Overwrite)
+        throw SyncError("FS_CONFLICT", "This local filesystem has no verified conditional replacement operation.", 409);
+    control.Checkpoint();
+    const auto slash = request.path.rfind('/');
+    const auto filename = slash == std::string::npos ? std::string_view(request.path)
+                                                     : std::string_view(request.path).substr(slash + 1);
+    FsDownloadFile writer(destinationDir, filename, request.sizeBytes, diskProbe);
+
+    TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
+    try {
+        auto connection = ConnectNegotiated(io_, tls, credentials.Target());
+        auto& stream = *connection;
+        auto message = TransferRequest<http::string_body>(credentials, "/api/v1/fs/download", "application/json");
+        message.body() = std::move(payload);
+        message.prepare_payload();
+        RequireTransferStep(TransferStep(io_, stream, control, [&](auto done) {
+            http::async_write(stream, message, done);
+        }));
+
+        beast::flat_buffer replyBuffer(kTransferChunkBytes);
+        http::response_parser<http::buffer_body> parser;
+        parser.body_limit(std::max<std::uint64_t>(request.sizeBytes, kMaxTransferReply));
+        RequireTransferStep(TransferStep(io_, stream, control, [&](auto done) {
+            http::async_read_header(stream, replyBuffer, parser, done);
+        }));
+
+        std::array<std::byte, kTransferChunkBytes> buffer{};
+        const auto readChunk = [&]() -> std::span<const std::byte> {
+            parser.get().body().data = buffer.data();
+            parser.get().body().size = buffer.size();
+            const auto error = TransferStep(io_, stream, control, [&](auto done) {
+                http::async_read_some(stream, replyBuffer, parser, done);
+            });
+            if (error != http::error::need_buffer) RequireTransferStep(error);
+            return std::span(buffer).first(buffer.size() - parser.get().body().size);
+        };
+        const auto status = parser.get().result_int();
+        if (status < 200 || status >= 300) {
+            std::string errorBody;
+            while (!parser.is_done() && errorBody.size() < kMaxTransferReply) {
+                const auto chunk = readChunk();
+                errorBody.append(reinterpret_cast<const char*>(chunk.data()),
+                                 std::min(chunk.size(), kMaxTransferReply - errorBody.size()));
+            }
+            CheckStatus({status, {}, Bytes(errorBody)});
+        }
+        if (!ValidBinaryTransfer(parser, request.sizeBytes))
+            throw SyncError("PROTO_BAD_REQUEST", "The download response does not match the selected file.");
+        control.BeginStream();
+        std::uint64_t received = 0;
+        while (!parser.is_done()) {
+            const auto chunk = readChunk();
+            writer.Write(chunk);
+            received += chunk.size();
+            control.Progress(received);
+        }
+        if (replyBuffer.size() != 0)
+            throw SyncError("PROTO_BAD_REQUEST", "The download exceeded its declared Content-Length.");
+        std::filesystem::path result;
+        control.Commit([&] { result = writer.Commit(); });
+        return result;
+    } catch (const boost::system::system_error&) {
+        TransferTransportFailure(tls);
     }
 }
 

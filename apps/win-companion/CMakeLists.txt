@@ -25,6 +25,9 @@ add_library(sundeck_sync_core STATIC
     src/setup/TailscaleStatusParser.cpp
     src/sync/CertPinning.cpp
     src/sync/FileDownloadReceiver.cpp
+    src/sync/FileTransferQueue.cpp
+    src/sync/FsTransferFile.cpp
+    src/sync/FsTransferProtocol.cpp
     src/sync/MultipartBuilder.cpp
     src/sync/PairingUri.cpp
     src/sync/ProtocolMessages.cpp
@@ -53,6 +56,8 @@ add_executable(sundeck_win_tests
     tests/ClipboardAntiLoopTests.cpp
     tests/EndpointSelectorTests.cpp
     tests/FileDownloadReceiverTests.cpp
+    tests/FileTransferQueueTests.cpp
+    tests/FsTransferFileTests.cpp
     tests/FloatingDockLayoutTests.cpp
     tests/MoonlightPresetLogicTests.cpp
     tests/MultipartBuilderTests.cpp

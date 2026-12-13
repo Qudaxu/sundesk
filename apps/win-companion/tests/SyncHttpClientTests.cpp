@@ -128,6 +128,10 @@ public:
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
     [[nodiscard]] const std::string& body() const noexcept { return body_; }
     [[nodiscard]] const std::string& digestHeader() const noexcept { return digestHeader_; }
+    [[nodiscard]] const std::string& metadataHeader() const noexcept { return metadataHeader_; }
+    [[nodiscard]] const std::string& requestTarget() const noexcept { return requestTarget_; }
+    [[nodiscard]] const std::string& requestLength() const noexcept { return requestLength_; }
+    [[nodiscard]] const std::string& requestMime() const noexcept { return requestMime_; }
 
 private:
     void Run() {
@@ -147,6 +151,10 @@ private:
                 throw std::runtime_error("missing activation authentication");
             body_ = beast::buffers_to_string(request.body().data());
             digestHeader_ = std::string(request["X-File-SHA256"]);
+            metadataHeader_ = std::string(request["X-SunDeck-Metadata"]);
+            requestTarget_ = std::string(request.target());
+            requestLength_ = std::string(request[http::field::content_length]);
+            requestMime_ = std::string(request[http::field::content_type]);
             http::response<http::string_body> response{http::status::created, 11};
             response.set(http::field::content_type, "application/json");
             response.body() = responseBody_;
@@ -166,6 +174,10 @@ private:
     std::string error_;
     std::string body_;
     std::string digestHeader_;
+    std::string metadataHeader_;
+    std::string requestTarget_;
+    std::string requestLength_;
+    std::string requestMime_;
 };
 
 struct TemporaryFile {
@@ -219,6 +231,7 @@ public:
     [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
     [[nodiscard]] const std::string& requestTarget() const noexcept { return requestTarget_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
+    [[nodiscard]] const std::string& requestBody() const noexcept { return requestBody_; }
 
 private:
     void Run() {
@@ -228,11 +241,12 @@ private:
             Accept(acceptor_, stream.next_layer());
             stream.handshake(asio::ssl::stream_base::server);
             beast::flat_buffer buffer;
-            http::request<http::empty_body> request;
+            http::request<http::string_body> request;
             http::read(stream, buffer, request);
             if (request["X-SunDeck-Generation"] != "2" || request.count("X-SunDeck-Generation") != 1)
                 throw std::runtime_error("missing generation");
             requestTarget_ = std::string(request.target());
+            requestBody_ = request.body();
 
             if (!slowChunks_) {
                 http::response<http::string_body> response{status_, 11};
@@ -274,6 +288,7 @@ private:
     std::uint16_t port_;
     std::thread thread_;
     std::string requestTarget_;
+    std::string requestBody_;
     std::string error_;
 };
 
@@ -757,4 +772,96 @@ TEST_CASE("Legacy activation checks the reviewed Mac and only removes acknowledg
     }
     const std::lock_guard lock(mutex);
     for (const auto& event : events) CHECK(event.dump().find(key) == std::string::npos);
+}
+
+TEST_CASE("G2 upload sends fixed-length raw bytes, base64url metadata and a zero-byte receipt", "[fs][tls]") {
+    using namespace sundeck::sync;
+    const auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get());
+    const std::string transferId = "550e8400-e29b-41d4-a716-446655440010";
+    const std::string root = "550e8400-e29b-41d4-a716-446655440011";
+    const std::string remote = "folder/发送.txt";
+    const auto receipt = nlohmann::json{{"transfer_id", transferId}, {"path", remote}, {"status", "completed"}}.dump();
+
+    for (const auto& payload : {std::string(), std::string(170 * 1024, 's')}) {
+        LoopbackUploadServer server(context, receipt);
+        TemporaryInboxDir temp("g2-upload");
+        const auto source = std::filesystem::canonical(temp.path) / "source.bin";
+        { std::ofstream stream(source, std::ios::binary); stream << payload; }
+        const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
+                                           .port = server.port(), .cert_sha256 = certificate.fingerprint};
+        SyncHttpClient client;
+        const auto uploaded = client.FsUpload(credentials, {root, remote, transferId, payload.size()}, source);
+        server.Wait();
+        REQUIRE(server.error().empty());
+        CHECK(uploaded.transferId == transferId);
+        CHECK(uploaded.path == remote);
+        CHECK(server.requestTarget() == "/api/v1/fs/upload");
+        CHECK(server.requestLength() == std::to_string(payload.size()));
+        CHECK(server.requestMime() == "application/octet-stream");
+        CHECK(server.body() == payload);
+        REQUIRE_FALSE(server.metadataHeader().empty());
+        CHECK(server.metadataHeader().find_first_of("+/=") == std::string::npos);
+        auto base64 = server.metadataHeader();
+        std::ranges::replace(base64, '-', '+');
+        std::ranges::replace(base64, '_', '/');
+        const auto padding = (4 - base64.size() % 4) % 4;
+        base64.append(padding, '=');
+        std::string bytes(base64.size(), '\0');
+        const auto decodedLength = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(bytes.data()),
+            reinterpret_cast<const unsigned char*>(base64.data()), static_cast<int>(base64.size()));
+        REQUIRE(decodedLength > 0);
+        bytes.resize(static_cast<std::size_t>(decodedLength) - padding);
+        const auto metadata = nlohmann::json::parse(bytes);
+        CHECK(metadata == nlohmann::json{{"root_id", root}, {"path", remote}, {"transfer_id", transferId},
+            {"size_bytes", payload.size()}, {"sha256", Sha256::Hex(payload)}, {"conflict", "keep_both"}});
+    }
+}
+
+TEST_CASE("G2 download sends a revision and hides incomplete or cancelled files", "[fs][tls]") {
+    using namespace sundeck::sync;
+    const auto certificate = MakeCertificate();
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    SSL_CTX_use_certificate(context.native_handle(), certificate.certificate.get());
+    SSL_CTX_use_PrivateKey(context.native_handle(), certificate.key.get());
+    const std::string root = "550e8400-e29b-41d4-a716-446655440011";
+    const std::string payload(156 * 1024, 'g');
+    const FsDownloadRequest request{root, "folder/CON.txt", "picked-revision", payload.size()};
+    TemporaryInboxDir temp("g2-download");
+    const auto destination = std::filesystem::canonical(temp.path);
+    SyncHttpClient client;
+
+    {
+        LoopbackDownloadServer server(context, http::status::ok, payload);
+        const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
+                                           .port = server.port(), .cert_sha256 = certificate.fingerprint};
+        TransferControl control;
+        control.progress = [](std::uint64_t) { throw SyncError("FILE_OFFER_CANCELLED", "fixture"); };
+        CHECK_THROWS_AS(client.FsDownload(credentials, request, destination, control), SyncError);
+        server.Wait();
+        CHECK(std::filesystem::is_empty(destination));
+    }
+    {
+        LoopbackDownloadServer server(context, http::status::ok, payload, "text/plain");
+        const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
+                                           .port = server.port(), .cert_sha256 = certificate.fingerprint};
+        CHECK_THROWS_AS(client.FsDownload(credentials, request, destination), SyncError);
+        server.Wait();
+        CHECK(std::filesystem::is_empty(destination));
+    }
+    {
+        LoopbackDownloadServer server(context, http::status::ok, payload);
+        const SyncCredentials credentials{.token = "fixture", .host = "127.0.0.1",
+                                           .port = server.port(), .cert_sha256 = certificate.fingerprint};
+        const auto path = client.FsDownload(credentials, request, destination);
+        server.Wait();
+        REQUIRE(server.error().empty());
+        CHECK(server.requestTarget() == "/api/v1/fs/download");
+        CHECK(nlohmann::json::parse(server.requestBody()) == nlohmann::json{
+            {"root_id", root}, {"path", "folder/CON.txt"}, {"revision", "picked-revision"}});
+        CHECK(path.filename() == "_CON.txt");
+        CHECK(std::filesystem::file_size(path) == payload.size());
+    }
 }
