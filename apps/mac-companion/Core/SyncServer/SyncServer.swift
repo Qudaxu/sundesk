@@ -419,6 +419,7 @@ public final class SyncServer: @unchecked Sendable {
             let selected = Set(allowedClientIds.map { $0.lowercased() })
             let grants = self.pairingManager.fileSharingRevisions().filter { selected.contains($0.key) }
             try self.sharedFolder.configure(folder, grants: grants)
+            self.cancelSharedFolderRequests()
             self.invalidateFolderViews()
         }
         if DispatchQueue.getSpecific(key: queueKey) != nil {
@@ -431,9 +432,11 @@ public final class SyncServer: @unchecked Sendable {
     public func setSharedFolderGrants(_ allowedClientIds: Set<String>) throws {
         let change = {
             let selected = Set(allowedClientIds.map { $0.lowercased() })
-            let grants = self.pairingManager.fileSharingRevisions().filter { selected.contains($0.key) }
-            try self.sharedFolder.updateGrants(grants)
-            self.invalidateFolderViews()
+            let current = self.pairingManager.fileSharingRevisions()
+            let previous = self.sharedFolder.status(currentRevisions: current).allowedClientIds
+            try self.sharedFolder.updateGrants(current.filter { selected.contains($0.key) })
+            self.cancelSharedFolderRequests(clientIds: previous.subtracting(selected))
+            self.invalidateFolderViews(clientIds: previous.symmetricDifference(selected))
         }
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             try change()
@@ -442,8 +445,36 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
-    private func invalidateFolderViews() {
-        broadcastHostState(reason: .sessionChanged)
+    private func cancelSharedFolderRequests(clientIds: Set<String>? = nil) {
+        lock.lock()
+        let matches = connections.values.filter { connection in
+            guard connection.isSharedFolderRequest else { return false }
+            guard let clientIds else { return true }
+            guard let id = connection.authenticatedClientId else { return false }
+            return clientIds.contains(id.lowercased())
+        }
+        lock.unlock()
+        for connection in matches {
+            connection.close(sendWSClose: false, reason: "Sharing changed on the Mac")
+        }
+    }
+
+    private func invalidateFolderViews(clientIds: Set<String>? = nil) {
+        struct FileAccessChanged: Encodable {
+            let type = "file_access_changed"
+            let server_id: String
+        }
+        lock.lock()
+        let targets = connections.values.filter { connection in
+            guard connection.isWebSocketActive, let id = connection.authenticatedClientId else { return false }
+            return clientIds?.contains(id.lowercased()) ?? true
+        }
+        let serverId = config.serverId
+        lock.unlock()
+        if !targets.isEmpty, let data = try? JSONEncoder().encode(FileAccessChanged(server_id: serverId)) {
+            let frame = WebSocketCodec.encodeServerFrame(opcode: .text, payload: data)
+            for target in targets { target.sendRaw(frame) }
+        }
         emitSnapshot()
     }
 
@@ -480,7 +511,7 @@ public final class SyncServer: @unchecked Sendable {
                 excludingClientId: nil)
         }
         broadcastHostState(reason: .sessionChanged)
-        emitSnapshot()
+        invalidateFolderViews(clientIds: sharedFolderStatus().allowedClientIds)
     }
 
     public func resumeRemoteData() {
@@ -495,7 +526,7 @@ public final class SyncServer: @unchecked Sendable {
             self.lock.unlock()
             self.refreshClipboardDelivery()
             self.broadcastHostState(reason: .hostChanged)
-            self.emitSnapshot()
+            self.invalidateFolderViews(clientIds: self.sharedFolderStatus().allowedClientIds)
         }
     }
 
@@ -1366,6 +1397,8 @@ private final class SyncConnectionSession: @unchecked Sendable {
         case readingChunkedBody(head: HTTPRequestHead, decoder: ChunkedBodyDecoder, buffer: Data)
         case streamingUpload(head: HTTPRequestHead, expectedRemaining: Int?, chunked: ChunkedBodyDecoder?, session: StreamingMultipartUploadSession)
         case streamingDownload(transferId: String, handle: FileHandle, bytesRemaining: UInt64, completed: Bool)
+        case sharedUpload(SharedUpload)
+        case sharedDownload(SharedDownload)
         case webSocket
         case closing
         case closed
@@ -1376,6 +1409,8 @@ private final class SyncConnectionSession: @unchecked Sendable {
     private weak var server: SyncServer?
     private let queue: DispatchQueue
     private let logger: StructuredLogger?
+    private let sharedTransferCancellation = SharedTransferCancellation()
+    private let sharedFileIO = DispatchQueue(label: "com.sundeck.shared-file")
     private let remoteDataGeneration: UInt64?
 
     private var mode: Mode = .readingHead
@@ -1384,6 +1419,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
     private(set) var isWebSocketActive = false
     private(set) var isRemoteDataRequest = false
+    private(set) var isSharedFolderRequest = false
     private var clipboardBlobEpoch: UUID?
     private(set) var authenticatedClientId: String?
     private(set) var lastPongAt = Date()
@@ -1455,7 +1491,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
     }
 
     private func cleanup(previousWebSocketActive: Bool = false) {
+        sharedTransferCancellation.cancel()
         let wasWS = isWebSocketActive || previousWebSocketActive
+        if case .sharedUpload(let operation) = mode {
+            sharedFileIO.async { operation.discardTemporaryFile() }
+        }
         if case .streamingUpload(_, _, _, let uploadSession) = mode {
             uploadSession.cancel()
         }
@@ -1487,7 +1527,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
             }
             if isComplete {
                 switch self.mode {
-                case .streamingDownload, .closing, .closed:
+                case .streamingDownload, .sharedDownload, .closing, .closed:
                     return
                 default:
                     self.cleanup()
@@ -1500,10 +1540,10 @@ private final class SyncConnectionSession: @unchecked Sendable {
             if case .closing = self.mode {
                 return
             }
-            if case .streamingDownload = self.mode {
-                return
+            switch self.mode {
+            case .streamingDownload, .sharedUpload, .sharedDownload: return
+            default: self.receiveNext()
             }
-            self.receiveNext()
         }
     }
 
@@ -1547,6 +1587,12 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
         case .streamingUpload(let head, let expectedRemaining, let chunked, let uploadSession):
             feedStreamingUpload(head: head, expectedRemaining: expectedRemaining, chunked: chunked, session: uploadSession, data: data)
+
+        case .sharedUpload(let operation):
+            acceptSharedUploadChunk(data, operation: operation)
+
+        case .sharedDownload:
+            break
 
         case .streamingDownload:
             break
@@ -1601,6 +1647,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
             return
         }
 
+        isSharedFolderRequest = head.path.hasPrefix("/api/v1/fs/")
         isRemoteDataRequest = head.path == "/api/v1/blobs" || head.path.hasPrefix("/api/v1/blobs/") ||
             head.path.hasPrefix("/api/v1/files/") || head.path.hasPrefix("/api/v1/fs/")
         if isRemoteDataRequest, remoteDataGeneration == nil || server.remoteDataTicket() != remoteDataGeneration {
@@ -1629,6 +1676,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
                     clipboardBlobEpoch = epoch
                 }
             }
+        }
+
+        if head.method == "POST", head.path == "/api/v1/fs/upload" {
+            startSharedUpload(head: head, initialBody: initialBody, server: server)
+            return
         }
 
         if head.method == "GET" && head.path.hasPrefix("/api/v1/files/download/") {
@@ -1985,6 +2037,18 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 throw SharedFolderAccessError.invalid
             }
             switch head.path {
+            case "/api/v1/fs/download":
+                guard caps.fileDownload else {
+                    throw SharedFolderAccessError(.licenseProRequired, "File downloads require an active trial or Host Pro.")
+                }
+                guard fields.count == 3, let path = fields["path"] as? String,
+                      let revision = fields["revision"] as? String, (1...128).contains(revision.utf8.count) else {
+                    throw SharedFolderAccessError.invalid
+                }
+                let scope = sharedScope(server: server, root: root, grant: grant, path: path, generation: generation)
+                let operation = try SharedDownload(scope: scope, revision: revision,
+                    capacity: min(caps.maxDownloadFileBytes, SyncProtocolConstants.maxDownloadFileBytes))
+                startSharedDownload(operation)
             case "/api/v1/fs/list":
                 guard fields.count == 3, let path = fields["path"] as? String,
                       let hidden = fields["show_hidden"] as? NSNumber,
@@ -2017,6 +2081,128 @@ private final class SyncConnectionSession: @unchecked Sendable {
             sendHTTPAndClose(HTTPResponseBuilder.error(
                 .init(code: .fileIOError, message: "Could not access the shared folder.")))
         }
+    }
+
+    private func sharedScope(server: SyncServer, root: String, grant: SharedFolderAccess.Grant,
+                             path: String, generation: UInt64) -> SharedTransferScope {
+        SharedTransferScope(folder: server.sharedFolder, rootId: root, grant: grant, path: path,
+            stillAuthorized: { [weak server, cancellation = sharedTransferCancellation] in
+                guard let server, cancellation.isActive() else { return false }
+                return server.remoteDataTicket() == generation &&
+                    server.pairingManager.fileSharingRevisions()[grant.clientId.lowercased()] == grant.pairingRevision
+            })
+    }
+
+    private func startSharedUpload(head: HTTPRequestHead, initialBody: Data, server: SyncServer) {
+        let authorization = head.headers["authorization"]
+        let paired: PairedClientSummary
+        switch server.pairingManager.authenticate(authorizationHeader: authorization) {
+        case .error(let error):
+            sendHTTPAndClose(HTTPResponseBuilder.error(error))
+            return
+        case .authorized(let client):
+            paired = client
+            authenticatedClientId = client.id
+        }
+
+        do {
+            let capabilities = server.currentLicenseInfo().capabilities
+            guard capabilities.fileUpload else {
+                throw SharedFolderAccessError(.licenseProRequired, "File uploads require an active trial or Host Pro.")
+            }
+            let metadata = try SharedUploadMetadata.parse(head.headers["x-sundeck-metadata"])
+            guard head.headers["transfer-encoding"] == nil, let length = head.contentLength, length >= 0,
+                  UInt64(length) == metadata.size_bytes, initialBody.count <= length else {
+                throw SharedFolderAccessError.invalid
+            }
+            guard let generation = remoteDataGeneration, server.remoteDataTicket() == generation,
+                  let revision = PairingManager.fileSharingRevision(authorizationHeader: authorization) else {
+                throw SharedFolderAccessError.forbidden
+            }
+            let grant = SharedFolderAccess.Grant(clientId: paired.id, pairingRevision: revision)
+            let scope = sharedScope(server: server, root: metadata.root_id, grant: grant,
+                                    path: metadata.path, generation: generation)
+            let operation = try SharedUpload(scope: scope, metadata: metadata,
+                capacity: min(capabilities.maxUploadFileBytes, SyncProtocolConstants.maxUploadFileBytes))
+            mode = .sharedUpload(operation)
+            acceptSharedUploadChunk(initialBody, operation: operation)
+        } catch {
+            sendHTTPAndClose(HTTPResponseBuilder.error(sharedFileError(error)))
+        }
+    }
+
+    private func acceptSharedUploadChunk(_ bytes: Data, operation: SharedUpload) {
+        sharedFileIO.async { [weak self] in
+            guard let self else { return }
+            let result: Result<SharedTransferReceipt?, Error>
+            do {
+                result = .success(try operation.append(bytes) {
+                    self.server?.currentLicenseInfo().capabilities.fileUpload ?? false
+                })
+            } catch {
+                operation.discardTemporaryFile()
+                result = .failure(error)
+            }
+            self.queue.async { [weak self] in
+                guard let self, case .sharedUpload = self.mode else { return }
+                switch result {
+                case .success(nil): self.receiveNext()
+                case .success(let receipt?): self.sendHTTPAndClose(HTTPResponseBuilder.json(receipt, statusCode: 201))
+                case .failure(let error): self.sendHTTPAndClose(HTTPResponseBuilder.error(self.sharedFileError(error)))
+                }
+            }
+        }
+    }
+
+    private func startSharedDownload(_ operation: SharedDownload) {
+        let headers = HTTPResponseBuilder.streamHeaders(statusCode: 200,
+            contentType: "application/octet-stream", contentLength: operation.size,
+            extraHeaders: ["Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"])
+        mode = .sharedDownload(operation)
+        if operation.size == 0 {
+            sendHTTPAndClose(headers)
+            return
+        }
+        connection.send(content: headers, completion: .contentProcessed({ [weak self] error in
+            guard let self else { return }
+            if error != nil { self.cleanup() }
+            else { self.sendSharedDownloadChunk(operation) }
+        }))
+    }
+
+    private func sendSharedDownloadChunk(_ operation: SharedDownload) {
+        guard case .sharedDownload = mode else { return }
+        sharedFileIO.async { [weak self] in
+            let result = Result { try operation.nextChunk() }
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, case .sharedDownload = self.mode else { return }
+                guard case .success(let part) = result else {
+                    self.cleanup()
+                    return
+                }
+                if part.complete {
+                    self.sendHTTPAndClose(part.0)
+                    return
+                }
+                self.connection.send(content: part.0, completion: .contentProcessed({ [weak self] error in
+                    if error != nil { self?.cleanup() }
+                    else { self?.sendSharedDownloadChunk(operation) }
+                }))
+            }
+        }
+    }
+
+    private func sharedFileError(_ error: Error) -> IPCErrorResponse {
+        if let failure = error as? SharedFolderAccessError { return failure.response }
+        let cocoa = error as NSError
+        if cocoa.domain == NSCocoaErrorDomain, cocoa.code == NSFileWriteOutOfSpaceError {
+            return SharedFolderAccessError.operationFailed(ENOSPC).response
+        }
+        if cocoa.domain == NSCocoaErrorDomain, [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(cocoa.code) {
+            return SharedFolderAccessError.operationFailed(EACCES).response
+        }
+        return IPCErrorResponse(code: .fileIOError, message: "Could not complete the shared file operation.")
     }
 
     private func validateClipboardBlobEpoch(server: SyncServer) -> Bool {

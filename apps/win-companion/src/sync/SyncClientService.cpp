@@ -21,6 +21,7 @@
 #include "sync/FileDownloadReceiver.hpp"
 #include "sync/ReconnectBackoff.hpp"
 #include "sync/Sha256.hpp"
+#include "sync/SafeJson.hpp"
 #include "sync/SyncHttpClient.hpp"
 #include "sync/ProtocolProbe.hpp"
 
@@ -1259,6 +1260,11 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     }
     if (type == "session_state" || type == "session_terminated_by_host") {
         ApplySessionState(SessionStateFromJson(message));
+        return;
+    }
+    if (type == "file_access_changed") {
+        if (message.size() == 2 && JsonString(message, "server_id") == savedDevices_.activeId)
+            Emit("file_access_changed");
         return;
     }
     if (type == "remote_state_sync") {

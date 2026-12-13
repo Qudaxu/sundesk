@@ -32,7 +32,8 @@ std::string ToUpperAscii(std::string_view value) {
 bool IsWindowsReservedDeviceName(std::string_view name) {
     // Windows checks the stem before the first dot (e.g. "CON.txt", "nul.tar.gz", "COM1").
     const auto dotPos = name.find('.');
-    const auto base = (dotPos == std::string_view::npos) ? name : name.substr(0, dotPos);
+    auto base = (dotPos == std::string_view::npos) ? name : name.substr(0, dotPos);
+    while (!base.empty() && IsAsciiSpace(base.back())) base.remove_suffix(1);
     if (base.empty()) return false;
     const auto upper = ToUpperAscii(base);
     static const std::set<std::string> reserved = {
@@ -40,7 +41,9 @@ bool IsWindowsReservedDeviceName(std::string_view name) {
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
-    return reserved.contains(upper);
+    return reserved.contains(upper) || upper == "CONIN$" || upper == "CONOUT$" ||
+        ((upper.starts_with("COM") || upper.starts_with("LPT")) &&
+         (upper.substr(3) == "¹" || upper.substr(3) == "²" || upper.substr(3) == "³"));
 }
 
 std::pair<std::string, std::string> SplitStemAndExtension(std::string_view filename) {

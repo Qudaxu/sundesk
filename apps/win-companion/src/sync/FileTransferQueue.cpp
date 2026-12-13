@@ -1,0 +1,228 @@
+#include "sync/FileTransferQueue.hpp"
+
+#include <algorithm>
+#include <utility>
+
+#include "sync/SyncError.hpp"
+
+namespace sundeck::sync {
+namespace {
+
+constexpr auto kCancelled = "FILE_OFFER_CANCELLED";
+constexpr auto kExpired = "LICENSE_PRO_REQUIRED";
+constexpr auto kRevoked = "FS_PATH_FORBIDDEN";
+
+bool IsWaiting(TransferState state) {
+    return state == TransferState::Queued || state == TransferState::Conflict;
+}
+
+}  // namespace
+
+FileTransferQueue::FileTransferQueue(Runner runner)
+    : runner_(std::move(runner)), worker_([this] { Run(); }) {}
+
+FileTransferQueue::~FileTransferQueue() {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    wake_.notify_one();
+    worker_.join();
+}
+
+FileTransferQueue::Item* FileTransferQueue::Find(std::string_view id) {
+    const auto it = std::ranges::find_if(items_, [&](const Item& item) { return item.view.job.id == id; });
+    return it == items_.end() ? nullptr : &*it;
+}
+
+bool FileTransferQueue::Enqueue(TransferJob job) {
+    std::lock_guard lock(mutex_);
+    if (job.id.empty() || Find(job.id) || access_ != TransferAccess::Available) return false;
+    // Every new task defaults to keep-both. Overwrite can only follow an explicit conflict action.
+    job.conflict = TransferConflict::KeepBoth;
+    job.overwriteRevision.clear();
+    job.conflictReviewed = false;
+    TransferSnapshot view;
+    view.job = std::move(job);
+    items_.push_back({std::move(view), {}, false});
+    wake_.notify_one();
+    return true;
+}
+
+bool FileTransferQueue::Cancel(std::string_view id) {
+    std::lock_guard lock(mutex_);
+    auto* item = Find(id);
+    if (!item || item->committed) return false;
+    if (IsWaiting(item->view.state)) {
+        item->view.state = TransferState::Cancelled;
+        wake_.notify_one();
+        return true;
+    }
+    if (item->view.state != TransferState::Preparing && item->view.state != TransferState::Streaming) return false;
+    if (item->stopCode.empty()) item->stopCode = kCancelled;
+    return true;
+}
+
+bool FileTransferQueue::Skip(std::string_view id) {
+    std::lock_guard lock(mutex_);
+    auto* item = Find(id);
+    if (!item || !IsWaiting(item->view.state)) return false;
+    item->view.state = TransferState::Skipped;
+    item->view.errorCode.clear();
+    item->view.result = TransferResult{item->view.job.remotePath, std::nullopt};
+    wake_.notify_one();
+    return true;
+}
+
+void FileTransferQueue::Requeue(Item& item) {
+    item.stopCode.clear();
+    item.view.state = TransferState::Queued;
+    item.view.transferredBytes = 0;
+    item.view.errorCode.clear();
+    item.view.result.reset();
+    wake_.notify_one();
+}
+
+bool FileTransferQueue::Retry(std::string_view id) {
+    std::lock_guard lock(mutex_);
+    auto* item = Find(id);
+    if (!item || access_ != TransferAccess::Available ||
+        (item->view.state != TransferState::Failed && item->view.state != TransferState::Cancelled)) return false;
+    item->view.job.conflict = TransferConflict::KeepBoth;
+    item->view.job.overwriteRevision.clear();
+    item->view.job.conflictReviewed = false;
+    Requeue(*item);
+    return true;
+}
+
+bool FileTransferQueue::Resolve(std::string_view id, TransferConflict choice, std::string revision) {
+    std::lock_guard lock(mutex_);
+    auto* item = Find(id);
+    if (!item || item->view.state != TransferState::Conflict || access_ != TransferAccess::Available) return false;
+    if (choice == TransferConflict::Overwrite ? revision.empty() : !revision.empty()) return false;
+    item->view.job.conflict = choice;
+    item->view.job.overwriteRevision = std::move(revision);
+    item->view.job.conflictReviewed = true;
+    Requeue(*item);
+    return true;
+}
+
+void FileTransferQueue::SetAccess(TransferAccess access) {
+    std::lock_guard lock(mutex_);
+    access_ = access;
+    if (access == TransferAccess::Available) return;
+    const auto code = access == TransferAccess::Expired ? kExpired : kRevoked;
+    for (auto& item : items_) {
+        if (IsWaiting(item.view.state)) {
+            item.view.errorCode = code;
+            item.view.state = TransferState::Failed;
+        } else if (!item.committed && (item.view.state == TransferState::Preparing ||
+                   (access == TransferAccess::Revoked && item.view.state == TransferState::Streaming))) {
+            if (access == TransferAccess::Revoked || item.stopCode.empty()) item.stopCode = code;
+        }
+    }
+}
+
+std::vector<TransferSnapshot> FileTransferQueue::Snapshot() const {
+    std::lock_guard lock(mutex_);
+    std::vector<TransferSnapshot> result;
+    result.reserve(items_.size());
+    for (const auto& item : items_) result.push_back(item.view);
+    return result;
+}
+
+void FileTransferQueue::CancelAll() {
+    std::lock_guard lock(mutex_);
+    for (auto& item : items_) {
+        if (IsWaiting(item.view.state)) {
+            item.view.state = TransferState::Cancelled;
+            item.view.errorCode.clear();
+        } else if (!item.committed && item.stopCode.empty() &&
+                   (item.view.state == TransferState::Preparing || item.view.state == TransferState::Streaming)) {
+            item.stopCode = kCancelled;
+        }
+    }
+}
+
+void FileTransferQueue::ClearFinished() {
+    std::lock_guard lock(mutex_);
+    items_.remove_if([](const Item& item) {
+        return item.view.state == TransferState::Completed || item.view.state == TransferState::Skipped ||
+            item.view.state == TransferState::Cancelled || item.view.state == TransferState::Failed;
+    });
+}
+
+FileTransferQueue::Item* FileTransferQueue::Next() {
+    for (auto& item : items_) {
+        if (!IsWaiting(item.view.state)) continue;
+        return item.view.state == TransferState::Conflict ? nullptr : &item;
+    }
+    return nullptr;
+}
+
+void FileTransferQueue::Check(const Item& item) const {
+    if (stopping_) throw SyncError(kCancelled, "File transfer cancelled.");
+    if (!item.stopCode.empty()) throw SyncError(item.stopCode, "File transfer is no longer allowed.");
+}
+
+void FileTransferQueue::Run() {
+    while (true) {
+        Item* item = nullptr;
+        TransferJob job;
+        {
+            std::unique_lock lock(mutex_);
+            wake_.wait(lock, [&] { return stopping_ || (item = Next()) != nullptr; });
+            if (stopping_) return;
+            item->view.state = TransferState::Preparing;
+            job = item->view.job;
+        }
+        const TransferControl control{
+            .checkpoint = [this, item] {
+                std::lock_guard lock(mutex_);
+                Check(*item);
+            },
+            .beginStream = [this, item] {
+                std::lock_guard lock(mutex_);
+                Check(*item);
+                item->view.state = TransferState::Streaming;
+            },
+            .progress = [this, item](std::uint64_t bytes) {
+                std::lock_guard lock(mutex_);
+                Check(*item);
+                item->view.transferredBytes = bytes;
+            },
+            .commit = [this, item](const std::function<void()>& write) {
+                std::lock_guard lock(mutex_);
+                Check(*item);
+                write();
+                item->committed = true;
+            }
+        };
+        std::optional<TransferResult> result;
+        std::string error;
+        try {
+            result = runner_(job, control);
+        } catch (const SyncError& failure) {
+            error = failure.code;
+        } catch (...) {
+            error = "FILE_IO_ERROR";
+        }
+        std::lock_guard lock(mutex_);
+        if (!item->committed && !item->stopCode.empty()) {
+            error = item->stopCode;
+            result.reset();
+        }
+        item->view.result = std::move(result);
+        item->view.errorCode = std::move(error);
+        if (item->view.result)
+            item->view.state = TransferState::Completed;
+        else if (item->view.errorCode == "FS_CONFLICT" && access_ == TransferAccess::Available)
+            item->view.state = TransferState::Conflict;
+        else if (item->view.errorCode == kCancelled)
+            item->view.state = TransferState::Cancelled;
+        else
+            item->view.state = TransferState::Failed;
+    }
+}
+
+}  // namespace sundeck::sync

@@ -14,6 +14,7 @@
 #include "sync/CredentialStore.hpp"
 #include "sync/FileBrowseProtocol.hpp"
 #include "sync/FileDownloadReceiver.hpp"
+#include "sync/FsTransferProtocol.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
 #include "sync/SyncError.hpp"
@@ -73,6 +74,14 @@ public:
         const std::filesystem::path& destinationDir,
         const Progress& progress = {},
         const std::atomic<bool>* cancelFlag = nullptr,
+        const DiskFreeSpaceProbe& diskProbe = {});
+
+    [[nodiscard]] FsTransferReceipt FsUpload(
+        const SyncCredentials& credentials, const FsUploadRequest& request,
+        const std::filesystem::path& source, const TransferControl& control = {});
+    [[nodiscard]] std::filesystem::path FsDownload(
+        const SyncCredentials& credentials, const FsDownloadRequest& request,
+        const std::filesystem::path& destinationDir, const TransferControl& control = {},
         const DiskFreeSpaceProbe& diskProbe = {});
 
 private:

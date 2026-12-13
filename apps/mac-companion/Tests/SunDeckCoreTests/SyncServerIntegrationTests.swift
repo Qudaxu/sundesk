@@ -28,6 +28,65 @@ private final class TestPasteboard: PasteboardAccessing {
 }
 
 final class SyncServerIntegrationTests: XCTestCase {
+    func testGrantedBinaryTransfersKeepBothAndDoNotCommitFailedUploads() throws {
+        let temp = FileManager.default.temporaryDirectory.path
+        let base = URL(fileURLWithPath: temp.hasPrefix("/var/") ? "/private" + temp : temp)
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let folder = base.appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent("报告.txt")
+        let original = Data("Local original".utf8)
+        try original.write(to: target)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Controller")
+        try server.setSharedFolder(folder, allowedClientIds: [id])
+        func request(_ endpoint: String, body: Data = Data(), headers: [String: String] = [:]) throws -> (Int, Data) {
+            var auth = headers
+            auth["Authorization"] = "Bearer " + pair.token
+            return try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+                method: endpoint == "roots" ? "GET" : "POST", path: "/api/v1/fs/" + endpoint,
+                headers: auth, body: body))
+        }
+        let roots = try JSONSerialization.jsonObject(with: request("roots").1) as? [String: [[String: String]]]
+        let root = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let statBody = try JSONSerialization.data(withJSONObject: ["root_id": root, "paths": ["报告.txt"]])
+        let statReply = try request("stat-batch", body: statBody)
+        let stat = try JSONSerialization.jsonObject(with: statReply.1) as? [String: [[String: Any]]]
+        let revision = try XCTUnwrap(stat?["entries"]?.first?["revision"] as? String)
+        let download = try JSONSerialization.data(withJSONObject: ["root_id": root, "path": "报告.txt", "revision": revision])
+        let fetched = try request("download", body: download)
+        XCTAssertEqual(fetched.0, 200)
+        XCTAssertEqual(fetched.1, original)
+        try Data("Changed".utf8).write(to: target, options: .atomic)
+        XCTAssertEqual(try request("download", body: download).0, 409)
+
+        let incoming = Data(repeating: 0xAB, count: 130_000)
+        func upload(_ data: Data, path: String = "报告.txt", match: Bool = true) throws -> (Int, Data) {
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let fields: [String: Any] = ["root_id": root, "path": path, "transfer_id": UUID().uuidString,
+                "size_bytes": data.count, "sha256": match ? digest : String(repeating: "a", count: 64),
+                "conflict": "keep_both"]
+            let metadata = Base64URLCodec.encodeUnpadded(try JSONSerialization.data(withJSONObject: fields))
+            return try request("upload", body: data, headers: ["X-SunDeck-Metadata": metadata])
+        }
+        let uploaded = try upload(incoming)
+        XCTAssertEqual(uploaded.0, 201)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("报告 (1).txt")), incoming)
+        XCTAssertEqual(try Data(contentsOf: target), Data("Changed".utf8))
+        XCTAssertEqual(try upload(Data(), path: "empty").0, 201)
+        XCTAssertEqual(try upload(incoming, path: "failed", match: false).0, 422)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
+                       ["报告.txt", "报告 (1).txt", "empty"])
+    }
+
     func testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks() throws {
         let tempPath = FileManager.default.temporaryDirectory.path
         let physicalTemp = tempPath.hasPrefix("/var/") ? "/private" + tempPath : tempPath
@@ -67,7 +126,17 @@ final class SyncServerIntegrationTests: XCTestCase {
             return try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["roots"] as? [[String: String]])
         }
         XCTAssertTrue(try roots(first.token).isEmpty)
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: first.token, clientId: a)
+        defer { ws.close() }
+        let initial = try readObject(ws)
+        XCTAssertEqual(initial["type"] as? String, "remote_state_sync")
         try server.setSharedFolder(shared, allowedClientIds: [a])
+        let changed = try readObject(ws)
+        XCTAssertEqual(changed["type"] as? String, "file_access_changed")
+        XCTAssertEqual(changed["server_id"] as? String, server.config.serverId)
+        server.broadcastHostState(reason: .sessionChanged)
+        let videoActivity = try readObject(ws)
+        XCTAssertEqual(videoActivity["type"] as? String, "remote_state_sync")
         XCTAssertTrue(try roots(second.token).isEmpty)
         let id = try XCTUnwrap(roots(first.token).first?["root_id"])
         let requestFields: [String: Any] = ["root_id": id, "path": "", "show_hidden": true]
