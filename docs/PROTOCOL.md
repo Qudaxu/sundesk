@@ -36,7 +36,7 @@
 
 控制伴侣发送 WS session_intent，包含 server_id、client_id、单次 session_id。基座比对凭据并独立核实 Sunshine UUID 和真实串流，发送 session_state。意图、同名、在线均不能证明归属。仅 confirmed 的唯一所有者可双向收发剪贴板及携带 session_id 写入 keymap_mode、keymap_paused、display_scale_mode。重连待确认期间停用，暂停不跨会话。
 
-收回先停数据，保留配对。无法证明结束时返回 unknown，提示手动核对。确证后才发送 session_terminated_by_host。重连通过 `GET /api/v1/session/<session_id>` 读取相同身份的 session_state，ended + host_reclaim 才报告已确认结束，丢弃旧会话事件。已认证的主机状态在资料访问被收回期间包含 remote_data_paused，供伴侣显示数据已停止和手动核对画面的说明。详见[实测范围](baseline/stream-matrix.md)，未验证时不自动接管、关窗或锁屏。
+收回先停数据，保留配对。无法证明结束时返回 unknown，提示手动核对。确证后才发送 session_terminated_by_host。重连通过 `GET /api/v1/session/<session_id>` 读取相同身份的 session_state，ended + host_reclaim 才报告已确认结束，丢弃旧会话事件。已认证的主机状态在数据访问被收回期间包含 remote_data_paused，供伴侣显示数据已停止和手动核对画面的说明。详见[实测范围](baseline/stream-matrix.md)，未验证时不自动接管、关窗或锁屏。
 
 ## 指定目录与普通文件
 
@@ -57,7 +57,7 @@
 
 沿用 ok=false 和 error 对象。400 PROTO_BAD_REQUEST 表示格式错误。422 LICENSE_KEY_INVALID、409 LICENSE_TARGET_MISMATCH、500 LICENSE_STORAGE_FAILED 分别提示换码、核对 Mac、检查存储。403 FS_PATH_FORBIDDEN、FS_TCC_PERMISSION_REQUIRED、LICENSE_PRO_REQUIRED、SESSION_NOT_OWNER 分别提示返回共享根、修复权限、激活、核对会话。409 FS_SOURCE_CHANGED 或 FS_CONFLICT 须刷新重选。其余通用错误见旧注册表。
 
-在仓库根运行 `uv run --with jsonschema==4.26.0 scripts/verify-protocol.py`。macOS 27.2.1 arm64 离线复核 19 个 Schema、全部引用与 [55 个正反样例](../packages/protocol-schemas/samples/)。模拟密钥仅测格式。样例验证消息形状，时序、加密、授权执行、磁盘和真实传输另需双端回归。冻结版本以首次引入 g2/protocol.schema.json 的提交为准。
+在仓库根运行 `uv run --with jsonschema==4.26.0 scripts/verify-protocol.py`。macOS 27.2.1 arm64 离线复核 19 个 Schema、全部引用与 [59 个正反样例](../packages/protocol-schemas/samples/)。模拟密钥仅测格式。样例验证消息形状，时序、加密、授权执行、磁盘和真实传输另需双端回归。冻结版本以首次引入 g2/protocol.schema.json 的提交为准。
 
 ---
 
