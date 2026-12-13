@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <optional>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core.hpp>
@@ -569,18 +570,23 @@ std::filesystem::path SyncHttpClient::FsDownload(
     const std::filesystem::path& destinationDir, const TransferControl& control,
     const DiskFreeSpaceProbe& diskProbe) {
     auto payload = MakeFsDownloadRequest(request);
-    if (request.conflict == TransferConflict::Overwrite)
-        throw SyncError("FS_CONFLICT", "This local filesystem has no verified conditional replacement operation.", 409);
+    const bool overwrite = request.conflict == TransferConflict::Overwrite;
     control.Checkpoint();
     const auto slash = request.path.rfind('/');
     const auto filename = slash == std::string::npos ? std::string_view(request.path)
                                                      : std::string_view(request.path).substr(slash + 1);
-    if (!request.reviewedFilename.empty() && (!request.requireAbsent ||
+    if (overwrite && (request.requireAbsent || request.reviewedFilename.empty() ||
+                      request.overwriteRevision.empty() || request.overwriteRevision.size() > 128))
+        throw SyncError("FS_CONFLICT", "An exact reviewed destination is required to replace a file.", 409);
+    if (!overwrite && !request.overwriteRevision.empty())
+        throw SyncError("FS_CONFLICT", "An overwrite revision requires confirmed replacement.", 409);
+    if (!request.reviewedFilename.empty() && ((!overwrite && !request.requireAbsent) ||
         SanitizeWindowsFilename(request.reviewedFilename) != request.reviewedFilename)) {
         throw SyncError("FILE_INVALID_FILENAME", "The reviewed filename cannot be used unchanged.");
     }
     const auto targetName = request.reviewedFilename.empty() ? filename : std::string_view(request.reviewedFilename);
-    FsDownloadFile writer(destinationDir, targetName, request.sizeBytes, diskProbe);
+    const auto revision = overwrite ? std::optional<std::string_view>{request.overwriteRevision} : std::nullopt;
+    FsDownloadFile writer(destinationDir, targetName, request.sizeBytes, diskProbe, revision);
 
     TlsContext tls(CertPinning::Pinned(credentials.cert_sha256));
     try {

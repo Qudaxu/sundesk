@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@ namespace sundeck::sync {
 #endif
 
 [[nodiscard]] std::string NumberedTransferFilename(std::string_view name, unsigned int attempt);
+[[nodiscard]] bool CanSafelyOverwrite(const std::filesystem::path& directory);
 
 class FsUploadFile {
 public:
@@ -35,7 +37,8 @@ private:
 class FsDownloadFile {
 public:
     FsDownloadFile(const std::filesystem::path& directory, std::string_view requestedName,
-                   std::uint64_t expectedSize, const DiskFreeSpaceProbe& diskProbe = {});
+                   std::uint64_t expectedSize, const DiskFreeSpaceProbe& diskProbe = {},
+                   std::optional<std::string_view> overwriteRevision = std::nullopt);
     ~FsDownloadFile();
     void Write(std::span<const std::byte> data);
     void PrepareCommit();
