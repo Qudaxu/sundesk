@@ -54,7 +54,7 @@ extension SunDeckCompanionModel {
     }
 
     var hasFileActivity: Bool {
-        syncState.outgoingFiles.contains { $0.phase == .streaming }
+        !syncState.fileTransferClientIds.isEmpty
     }
 
     var activityHeadline: String {
@@ -97,12 +97,7 @@ struct HostActivityView: View {
                 .help(model.activityHeadline)
             VStack(alignment: .leading, spacing: 5) {
                 Label(videoStatus, systemImage: "display").help(videoStatus)
-                Label(
-                    model.hasFileActivity
-                        ? t("Files · transfer active", zh: "文件 · 正在传输")
-                        : t("Files · idle", zh: "文件 · 待命"),
-                    systemImage: "folder"
-                )
+                Label(fileStatus, systemImage: "folder").help(fileStatus)
                 Label(clipboardStatus, systemImage: "list.clipboard").help(clipboardStatus)
             }
             .foregroundStyle(.secondary)
@@ -137,6 +132,13 @@ struct HostActivityView: View {
         }
         if model.shouldCheckVideo { return t("Video · viewer unverified", zh: "画面 · 观看者待确认") }
         return t("Video · no confirmed viewer", zh: "画面 · 无已确认观看者")
+    }
+
+    private var fileStatus: String {
+        let clients = model.syncState.fileTransferClientIds.sorted().map(model.activityDeviceName)
+        guard !clients.isEmpty else { return t("Files · idle", zh: "文件 · 待命") }
+        let names = clients.joined(separator: ", ")
+        return t("Files · \(names)", zh: "文件 · \(names)")
     }
 
     private var clipboardStatus: String {

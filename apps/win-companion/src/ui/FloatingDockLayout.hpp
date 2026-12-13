@@ -5,7 +5,6 @@ namespace sundeck::win {
 enum class DockMode {
     Hidden,
     Collapsed,
-    ToastNotify,
     ExpandedBar,
     PanelOpen
 };

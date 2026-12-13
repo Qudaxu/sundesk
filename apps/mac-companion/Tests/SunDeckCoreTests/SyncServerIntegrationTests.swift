@@ -48,6 +48,14 @@ final class SyncServerIntegrationTests: XCTestCase {
         let id = UUID().uuidString
         let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Controller")
         try server.setSharedFolder(folder, allowedClientIds: [id])
+        let observedTransfer = expectation(description: "Host publishes the controller identity during a G2 file transfer")
+        observedTransfer.assertForOverFulfill = false
+        server.onSnapshotChange = { snapshot in
+            if snapshot.fileTransferClientIds.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+                observedTransfer.fulfill()
+            }
+        }
+
         func request(_ endpoint: String, body: Data = Data(), headers: [String: String] = [:]) throws -> (Int, Data) {
             var auth = headers
             auth["Authorization"] = "Bearer " + pair.token
@@ -92,6 +100,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(try upload(incoming, path: "failed", match: false).0, 422)
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
                        ["报告.txt", "报告 (1).txt", "empty"])
+        wait(for: [observedTransfer], timeout: 1.0)
+
     }
 
     func testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks() throws {
@@ -526,12 +536,16 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(try request("status", "X-SunDeck-Generation: 2\r\n").0, 401)
     }
 
-    func testEndToEndTLSPairingWSClipboardAnd5MBStreamingUpload() throws {
+    func testPairedClipboardSurvivesFileCutoverAndLegacyInboxIsUntouched() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sync-it-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
 
         let inboxDir = tmpRoot.appendingPathComponent("SunDeckInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let existing = inboxDir.appendingPathComponent("old-receipt.txt")
+        let existingContents = Data("Preserve legacy inbox".utf8)
+        try existingContents.write(to: existing)
         let config = SyncServerConfig(
             listenPort: 0, // Ephemeral loopback port
             clipboardSyncEnabled: true,
@@ -698,14 +712,14 @@ final class SyncServerIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(macPushed.payloadUTF8, "Mac回传中文")
 
-        // 4) 5 MiB streaming multipart upload over TLS.
-        let fiveMB = Data((0..<(5 * 1024 * 1024)).map { UInt8(($0 * 31) & 0xFF) })
-        let fileSha = ClipboardMonitor.sha256Hex(fiveMB)
+        // A formerly valid multipart upload must never write into the old inbox.
+        let legacyBytes = Data(repeating: 0x61, count: 256)
+        let fileSha = ClipboardMonitor.sha256Hex(legacyBytes)
         let boundary = "----SunDeckIntegrationBoundary"
         var multipart = Data("--\(boundary)\r\n".utf8)
         multipart.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"sample.bin\"\r\n".utf8))
         multipart.append(Data("Content-Type: application/octet-stream\r\n\r\n".utf8))
-        multipart.append(fiveMB)
+        multipart.append(legacyBytes)
         multipart.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
         let uploadHTTP = try sendTLSHTTPRequest(
@@ -717,18 +731,31 @@ final class SyncServerIntegrationTests: XCTestCase {
                 headers: [
                     "Authorization": "Bearer \(pairResp.token)",
                     "Content-Type": "multipart/form-data; boundary=\(boundary)",
-                    "X-File-Name": "%E6%B5%8B%E8%AF%955MB.bin",
+                    "X-File-Name": "legacy.bin",
                     "X-File-SHA256": fileSha,
-                    "X-File-Size": String(fiveMB.count)
+                    "X-File-Size": String(legacyBytes.count)
                 ],
                 body: multipart
             )
         )
-        XCTAssertEqual(uploadHTTP.statusCode, 201)
-        let uploadResp = try JSONDecoder().decode(FileUploadResponse.self, from: uploadHTTP.body)
-        XCTAssertEqual(uploadResp.savedName, "测试5MB.bin")
-        XCTAssertEqual(uploadResp.sha256, fileSha)
-        XCTAssertEqual(uploadResp.sizeBytes, UInt64(fiveMB.count))
+        XCTAssertEqual(uploadHTTP.statusCode, 404)
+        XCTAssertEqual(try Data(contentsOf: existing), existingContents)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: inboxDir.path), ["old-receipt.txt"])
+
+        let retiredDownload = try sendTLSHTTPRequest(port: port, expectedCertSHA256: expectedFP,
+            rawRequest: buildHTTPRequest(method: "GET",
+                path: "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999",
+                headers: ["Authorization": "Bearer \(pairResp.token)"], body: Data()))
+        XCTAssertEqual(retiredDownload.statusCode, 404)
+
+        let retiredOffer = #"{"type":"file_offer","transfer_id":"550e8400-e29b-41d4-a716-446655440999","file_name":"a.bin","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","download_url":"/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999","expires_at":1733100300,"timestamp":1733100000}"#
+        let retiredAck = #"{"type":"file_transfer_ack","transfer_id":"550e8400-e29b-41d4-a716-446655440999","status":"accepted","timestamp":1733100000}"#
+        for retired in [retiredOffer, retiredAck] {
+            try wsClient.sendText(Data(retired.utf8))
+            let rejection = try readObject(wsClient)
+            XCTAssertEqual(rejection["type"] as? String, "error")
+            XCTAssertEqual((rejection["error"] as? [String: Any])?["code"] as? String, "PROTO_BAD_REQUEST")
+        }
 
         // 5) DELETE /api/v1/pair revokes token and subsequent GET /api/v1/status returns 401 AUTH_TOKEN_REVOKED.
         let delHTTP = try sendTLSHTTPRequest(
@@ -818,7 +845,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(rejected.status, .rejected)
         XCTAssertEqual(rejected.error?.code, .licenseProRequired)
         XCTAssertFalse(rejected.state.keymapPaused)
-        try request("POST", "files/upload", status: 403, error: "LICENSE_PRO_REQUIRED")
+        try request("POST", "fs/upload", status: 403, error: "LICENSE_PRO_REQUIRED")
         let endpoint = "license/activate", valid = try key()
         try request("POST", endpoint, key: valid, authenticated: false, status: 401)
         try request("POST", endpoint, key: valid, target: UUID().uuidString, status: 409, error: "LICENSE_TARGET_MISMATCH")
@@ -1186,130 +1213,6 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(rej2.rejectedFields, [.displayScaleMode])
     }
 
-    func testMacToWinFileOfferStreamingDownloadAndOneTimeTokenCleanup() throws {
-        let tmpRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sundeck-file-dl-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpRoot) }
-
-        let sourceFile = tmpRoot.appendingPathComponent("项目方案 v2.bin")
-        var rawBytes = [UInt8](repeating: 0, count: 5 * 1024 * 1024)
-        for i in 0..<rawBytes.count {
-            rawBytes[i] = UInt8((i * 17 + 3) & 0xFF)
-        }
-        let payload = Data(rawBytes)
-        try payload.write(to: sourceFile)
-        let expectedSha = ClipboardMonitor.sha256Hex(payload)
-
-        let server = try SyncServer(
-            config: SyncServerConfig(listenPort: 0, inboxPath: tmpRoot.appendingPathComponent("Inbox").path),
-            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
-            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
-            pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
-            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard())
-        )
-        try server.start()
-        defer { server.stop() }
-
-        let port = server.currentListeningPort()
-        let fp = server.identityBundle.certSHA256
-        let clientId = "550e8400-e29b-41d4-a716-446655440030"
-        let (pin, _) = server.refreshPairingPin()
-        let pairResp = try performPair(port: port, fp: fp, pin: pin, clientId: clientId, name: "WinDL")
-
-        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: clientId)
-        defer { ws.close() }
-        _ = try ws.receiveNextTextMessage(timeout: 3.0) // initial_sync
-
-        let offeredSem = DispatchSemaphore(value: 0)
-        final class OfferResultBox: @unchecked Sendable {
-            var result: Result<FileOffer, IPCErrorResponse>?
-        }
-        let offeredBox = OfferResultBox()
-        server.offerFileToConnectedClients(fileURL: sourceFile) { res in
-            offeredBox.result = res
-            offeredSem.signal()
-        }
-        XCTAssertEqual(offeredSem.wait(timeout: .now() + 5.0), .success)
-        guard case .success(let preparedOffer) = offeredBox.result else {
-            return XCTFail("Expected file offer preparation to succeed")
-        }
-
-        let wsFrameData = try ws.receiveNextTextMessage(timeout: 3.0)
-        guard case .fileOffer(let offer) = try ClipboardWSMessage.decodeStrict(from: wsFrameData) else {
-            return XCTFail("Expected file_offer frame over WebSocket")
-        }
-        XCTAssertEqual(offer.transferId, preparedOffer.transferId)
-        XCTAssertEqual(offer.fileName, "项目方案 v2.bin")
-        XCTAssertEqual(offer.sizeBytes, UInt64(payload.count))
-        XCTAssertEqual(offer.sha256, expectedSha)
-        XCTAssertEqual(offer.downloadURL, "/api/v1/files/download/\(offer.transferId)")
-
-        // Send accepted + downloading acks
-        try ws.sendText(ClipboardWSMessage.fileTransferAck(FileTransferAck(
-            transferId: offer.transferId,
-            status: .accepted
-        )).encode())
-
-        // Stream download over TLS with Bearer token
-        let dlHTTP = try sendTLSHTTPRequestFull(
-            port: port,
-            expectedCertSHA256: fp,
-            rawRequest: buildHTTPRequest(
-                method: "GET",
-                path: offer.downloadURL,
-                headers: ["Authorization": "Bearer \(pairResp.token)"],
-                body: Data()
-            )
-        )
-        XCTAssertEqual(dlHTTP.statusCode, 200)
-        XCTAssertEqual(dlHTTP.headers["content-type"], "application/octet-stream")
-        XCTAssertEqual(dlHTTP.headers["content-length"], String(payload.count))
-        XCTAssertNotNil(dlHTTP.headers["content-disposition"])
-        XCTAssertEqual(dlHTTP.headers["x-transfer-id"], offer.transferId)
-        XCTAssertNotNil(dlHTTP.headers["x-file-name"])
-        XCTAssertEqual(dlHTTP.headers["x-file-sha256"], expectedSha)
-        XCTAssertEqual(dlHTTP.headers["x-file-size"], String(payload.count))
-        XCTAssertEqual(dlHTTP.headers["cache-control"], "no-store")
-        XCTAssertEqual(dlHTTP.headers["x-content-type-options"], "nosniff")
-        XCTAssertEqual(dlHTTP.body, payload)
-
-        // Second download of same transfer_id must return 404 FILE_OFFER_NOT_FOUND
-        let secondHTTP = try sendTLSHTTPRequestFull(
-            port: port,
-            expectedCertSHA256: fp,
-            rawRequest: buildHTTPRequest(
-                method: "GET",
-                path: offer.downloadURL,
-                headers: ["Authorization": "Bearer \(pairResp.token)"],
-                body: Data()
-            )
-        )
-        XCTAssertEqual(secondHTTP.statusCode, 404)
-        let notFoundErr = try JSONDecoder().decode(IPCErrorResponse.self, from: secondHTTP.body)
-        XCTAssertEqual(notFoundErr.error.code, .fileOfferNotFound)
-
-        // Completed ack updates outgoing record
-        try ws.sendText(ClipboardWSMessage.fileTransferAck(FileTransferAck(
-            transferId: offer.transferId,
-            status: .completed,
-            transferredBytes: UInt64(payload.count),
-            totalBytes: UInt64(payload.count),
-            savedName: "项目方案 v2 (1).bin"
-        )).encode())
-
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
-            if let rec = server.currentSnapshot().outgoingFiles.first(where: { $0.id == offer.transferId }),
-               rec.phase == .completed,
-               rec.savedName == "项目方案 v2 (1).bin" {
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        XCTFail("Expected outgoing file record to reach completed state with savedName")
-    }
-
     func testStrictLicenseGateReturnsLicenseProRequiredAcrossAllPaths() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-strict-pro-\(UUID().uuidString)", isDirectory: true)
@@ -1373,13 +1276,13 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(blobHTTP.statusCode, 403)
         XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: blobHTTP.body).error.code, .licenseProRequired)
 
-        // POST /api/v1/files/upload -> 403 LICENSE_PRO_REQUIRED
+        // POST /api/v1/fs/upload -> 403 LICENSE_PRO_REQUIRED
         let uploadHTTP = try sendTLSHTTPRequestFull(
             port: port,
             expectedCertSHA256: fp,
             rawRequest: buildHTTPRequest(
                 method: "POST",
-                path: "/api/v1/files/upload",
+                path: "/api/v1/fs/upload",
                 headers: ["Authorization": "Bearer \(pairResp.token)", "Content-Type": "multipart/form-data; boundary=abc"],
                 body: Data("--abc--\r\n".utf8)
             )
@@ -1387,13 +1290,13 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(uploadHTTP.statusCode, 403)
         XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: uploadHTTP.body).error.code, .licenseProRequired)
 
-        // GET /api/v1/files/download/<id> -> 403 LICENSE_PRO_REQUIRED
+        // POST /api/v1/fs/download -> 403 LICENSE_PRO_REQUIRED
         let dlHTTP = try sendTLSHTTPRequestFull(
             port: port,
             expectedCertSHA256: fp,
             rawRequest: buildHTTPRequest(
-                method: "GET",
-                path: "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999",
+                method: "POST",
+                path: "/api/v1/fs/download",
                 headers: ["Authorization": "Bearer \(pairResp.token)"],
                 body: Data()
             )

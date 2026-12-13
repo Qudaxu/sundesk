@@ -2,7 +2,6 @@ import CoreFoundation
 import CryptoKit
 import Foundation
 import Network
-import UserNotifications
 
 public struct SyncDisplayStatusProvider: Sendable {
     public let virtualDisplayActive: @Sendable () -> Bool
@@ -206,8 +205,6 @@ public final class SyncServer: @unchecked Sendable {
     public let identityBundle: TLSIdentityBundle
     public let pairingManager: PairingManager
     public let blobStore: BlobStore
-    public let fileReceiver: FileUploadReceiver
-    public let fileDownloadSender: FileDownloadSender
     public let clipboardMonitor: ClipboardMonitor
 
     public typealias SunshinePinSubmitter = @Sendable (
@@ -234,12 +231,11 @@ public final class SyncServer: @unchecked Sendable {
     private var isListening = false
     private var portConflictError: String?
     private var connections: [UUID: SyncConnectionSession] = [:]
-    private var recentFiles: [ReceivedFileRecord] = []
+    private var activeFileTransfers: [UUID: String] = [:]
     private var localActivity = LocalActivity()
     private var remoteDataPaused = false
     private var remoteDataGeneration: UInt64 = 0
     private var pingTimer: DispatchSourceTimer?
-    private var lastSweepAt = Date()
     private var lastBroadcastHostState: RemoteHostState?
 
     private struct LocalActivity: Equatable {
@@ -273,7 +269,6 @@ public final class SyncServer: @unchecked Sendable {
         pairingStorageURL: URL = PairingManager.defaultStorageURL(),
         clipboardMonitor: ClipboardMonitor? = nil,
         blobStore: BlobStore = BlobStore(),
-        fileDownloadSender: FileDownloadSender? = nil,
         displayStatusProvider: SyncDisplayStatusProvider = SyncDisplayStatusProvider(),
         remoteControlBridge: SyncRemoteControlBridge? = nil,
         logger: StructuredLogger? = nil,
@@ -298,7 +293,6 @@ public final class SyncServer: @unchecked Sendable {
         self.sunshinePinSubmitter = sunshinePinSubmitter
         self.advertiseBonjour = advertiseBonjour
         self.blobStore = blobStore
-        self.fileDownloadSender = fileDownloadSender ?? FileDownloadSender(logger: logger)
 
         let tlsManager = TLSIdentityManager(storageDirectory: tlsDirectoryURL)
         self.identityBundle = try tlsManager.loadOrCreateIdentity()
@@ -310,9 +304,6 @@ public final class SyncServer: @unchecked Sendable {
             logger: logger,
             licenseInfoProvider: { authority.syncLicenseInfo() },
             remoteAccessIntentProvider: remoteAccessIntentProvider
-        )
-        self.fileReceiver = FileUploadReceiver(
-            inboxDirectory: URL(fileURLWithPath: resolvedConfig.inboxPath, isDirectory: true)
         )
         self.clipboardMonitor = clipboardMonitor ?? ClipboardMonitor(logger: logger)
         self.clipboardMonitor.configureDelivery(nil)
@@ -356,7 +347,6 @@ public final class SyncServer: @unchecked Sendable {
         clipboardMonitor.stop()
         invalidateConfirmedSession()
 
-
         lock.lock()
         let activeListener = listener
         listener = nil
@@ -364,6 +354,7 @@ public final class SyncServer: @unchecked Sendable {
         pingTimer = nil
         let activeSessions = Array(connections.values)
         connections.removeAll()
+        activeFileTransfers.removeAll()
         localActivity = LocalActivity()
         isListening = false
         lock.unlock()
@@ -494,7 +485,6 @@ public final class SyncServer: @unchecked Sendable {
         lock.unlock()
 
         refreshClipboardDelivery()
-        let cancelledOffers = fileDownloadSender.cancelAllActiveOffers()
         for connection in currentConnections where connection.isRemoteDataRequest {
             connection.close(sendWSClose: false, reason: "Mac paused remote data")
         }
@@ -505,10 +495,6 @@ public final class SyncServer: @unchecked Sendable {
             if let result = sessionResults.last(where: { $0.connectionId == connection.id }) {
                 connection.sendSessionState(result.state)
             }
-        }
-        for transferId in cancelledOffers {
-            broadcast(.fileTransferAck(FileTransferAck(transferId: transferId, status: .cancelled)),
-                excludingClientId: nil)
         }
         broadcastHostState(reason: .sessionChanged)
         invalidateFolderViews(clientIds: sharedFolderStatus().allowedClientIds)
@@ -572,7 +558,6 @@ public final class SyncServer: @unchecked Sendable {
         let pinState = pairingManager.currentPinState()
         let paired = pairingManager.pairedClients()
         let candidates = NetworkAddressDiscovery.discoverCandidates()
-        let outgoing = fileDownloadSender.currentRecords()
 
         lock.lock()
         let listening = isListening
@@ -584,8 +569,7 @@ public final class SyncServer: @unchecked Sendable {
         let wsCount = activeSessions.count
         let connectedIds = Set(activeSessions.compactMap { $0.authenticatedClientId })
         let activity = localActivity
-        let files = recentFiles
-        let inbox = config.inboxPath
+        let fileTransferClientIds = Set(activeFileTransfers.values)
         lock.unlock()
 
         return SyncServerSnapshot(
@@ -605,9 +589,7 @@ public final class SyncServer: @unchecked Sendable {
             pinExpiresAt: pinState.expiresAt,
             pairingLockedUntil: pinState.lockedUntil,
             candidateAddresses: candidates,
-            recentFiles: files,
-            outgoingFiles: outgoing,
-            inboxPath: inbox
+            fileTransferClientIds: fileTransferClientIds
         )
     }
 
@@ -720,13 +702,23 @@ public final class SyncServer: @unchecked Sendable {
         session.start()
     }
 
+    fileprivate func markFileTransferStarted(id: UUID, clientId: String) {
+        lock.lock()
+        activeFileTransfers[id] = clientId
+        lock.unlock()
+        emitSnapshot()
+    }
+
     fileprivate func removeSession(id: UUID, wasWebSocketActive: Bool) {
         invalidateConfirmedSession(connectionId: id)
         lock.lock()
         let existed = connections.removeValue(forKey: id)
+        let hadFileTransfer = activeFileTransfers.removeValue(forKey: id) != nil
         lock.unlock()
         if existed != nil && wasWebSocketActive {
             updateLocalActivity()
+            emitSnapshot()
+        } else if hadFileTransfer {
             emitSnapshot()
         }
     }
@@ -799,77 +791,6 @@ public final class SyncServer: @unchecked Sendable {
             reason: reason,
             state: state
         )), excludingClientId: nil)
-    }
-
-    public func offerFileToConnectedClients(
-        fileURL: URL,
-        completion: (@Sendable (Result<FileOffer, IPCErrorResponse>) -> Void)? = nil
-    ) {
-        guard let dataGeneration = remoteDataTicket() else {
-            completion?(.failure(Self.remoteDataPausedError))
-            return
-        }
-        let lic = currentLicenseInfo()
-        guard lic.capabilities.fileDownload else {
-            let err = IPCErrorResponse(
-                code: .licenseProRequired,
-                message: SunDeckL10n.t(
-                    "Sending files from Mac to Windows requires an active trial or SunDeck license.",
-                    zh: "Mac → Windows 文件发送需要有效试用或 SunDeck 授权。"
-                )
-            )
-            completion?(.failure(err))
-            return
-        }
-
-        lock.lock()
-        let hasActiveWS = connections.values.contains { $0.isWebSocketActive }
-        lock.unlock()
-        guard hasActiveWS else {
-            let err = IPCErrorResponse(
-                code: .protoBadRequest,
-                message: SunDeckL10n.t(
-                    "No Windows companion is currently connected.",
-                    zh: "当前没有已连接的 Windows 客户端。"
-                )
-            )
-            completion?(.failure(err))
-            return
-        }
-
-        let sender = self.fileDownloadSender
-        let serverId = self.config.serverId
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let res = sender.prepareOffer(fileURL: fileURL, originDeviceId: serverId)
-            guard let self else {
-                completion?(res)
-                return
-            }
-            self.queue.async {
-                guard self.remoteDataTicket() == dataGeneration else {
-                    if case .success(let offer) = res {
-                        self.cancelOutgoingTransfer(transferId: offer.transferId)
-                    }
-                    completion?(.failure(Self.remoteDataPausedError))
-                    return
-                }
-                if case .success(let offer) = res {
-                    self.broadcast(.fileOffer(offer), excludingClientId: nil)
-                }
-                self.emitSnapshot()
-                completion?(res)
-            }
-        }
-    }
-
-    public func cancelOutgoingTransfer(transferId: String) {
-        if fileDownloadSender.cancel(transferId: transferId) {
-            broadcast(.fileTransferAck(FileTransferAck(
-                transferId: transferId,
-                status: .cancelled
-            )), excludingClientId: nil)
-            emitSnapshot()
-        }
     }
 
     fileprivate func disconnectClient(
@@ -1072,15 +993,10 @@ public final class SyncServer: @unchecked Sendable {
         case .remoteControlRequest(let req):
             handleRemoteControlRequest(req, from: session)
 
-        case .fileTransferAck(let ack):
-            guard remoteDataTicket() != nil else { return }
-            fileDownloadSender.handleClientAck(ack)
-            emitSnapshot()
-
         case .ping(let ping):
             session.sendWebSocketMessage(.pong(WsPongFrame(timestamp: ping.timestamp)))
 
-        case .pong, .ack, .error, .remoteStateSync, .fileOffer:
+        case .pong, .ack, .error, .remoteStateSync:
             break
         }
     }
@@ -1289,7 +1205,7 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - Heartbeat & Received Files
+    // MARK: - Heartbeat
 
     private func startHeartbeatTimer() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -1310,18 +1226,7 @@ public final class SyncServer: @unchecked Sendable {
         let now = Date()
         lock.lock()
         let wsSessions = connections.values.filter { $0.isWebSocketActive }
-        let shouldSweepFiles = now.timeIntervalSince(lastSweepAt) >= SyncProtocolConstants.fileOfferSweepIntervalSeconds
-        if shouldSweepFiles {
-            lastSweepAt = now
-        }
         lock.unlock()
-
-        if shouldSweepFiles {
-            let removed = fileDownloadSender.sweepExpired()
-            if removed > 0 {
-                emitSnapshot()
-            }
-        }
 
         for session in wsSessions {
             if now.timeIntervalSince(session.lastPongAt) > SyncProtocolConstants.wsPongTimeoutSeconds {
@@ -1333,34 +1238,6 @@ public final class SyncServer: @unchecked Sendable {
                 session.sendPing()
             }
         }
-    }
-
-    fileprivate func recordReceivedFile(_ response: FileUploadResponse) {
-        let record = ReceivedFileRecord(
-            id: response.fileId,
-            savedName: response.savedName,
-            savedPath: response.savedPath,
-            sizeBytes: response.sizeBytes,
-            sha256: response.sha256
-        )
-        lock.lock()
-        recentFiles.insert(record, at: 0)
-        if recentFiles.count > 10 {
-            recentFiles.removeLast(recentFiles.count - 10)
-        }
-        let shouldNotify = config.notifyOnFileReceived
-        lock.unlock()
-
-        logger?.info("sync.file_received", "Saved uploaded file to SunDeckInbox.", fields: [
-            "file_id": .string(response.fileId),
-            "size_bytes": .int(Int(min(response.sizeBytes, UInt64(Int.max)))),
-            "sha256": .string(response.sha256)
-        ])
-
-        if shouldNotify {
-            postFileReceivedNotification(record)
-        }
-        emitSnapshot()
     }
 
     fileprivate func currentLicenseInfo() -> SyncLicenseInfo {
@@ -1381,20 +1258,6 @@ public final class SyncServer: @unchecked Sendable {
         )
     }
 
-    private func postFileReceivedNotification(_ record: ReceivedFileRecord) {
-        // Avoid calling UNUserNotificationCenter inside headless `swift test` bundles without Bundle ID.
-        guard Bundle.main.bundleIdentifier != nil else { return }
-        let content = UNMutableNotificationContent()
-        content.title = SunDeckL10n.t("SunDeck Received a File", zh: "SunDeck 已接收文件")
-        content.body = record.savedName
-        let request = UNNotificationRequest(
-            identifier: "sundeck-file-\(record.id)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
-    }
-
     fileprivate func emitSnapshot() {
         let snapshot = currentSnapshot()
         onSnapshotChange?(snapshot)
@@ -1408,8 +1271,6 @@ private final class SyncConnectionSession: @unchecked Sendable {
         case readingHead
         case readingBufferedBody(head: HTTPRequestHead, expectedLength: Int, buffer: Data)
         case readingChunkedBody(head: HTTPRequestHead, decoder: ChunkedBodyDecoder, buffer: Data)
-        case streamingUpload(head: HTTPRequestHead, expectedRemaining: Int?, chunked: ChunkedBodyDecoder?, session: StreamingMultipartUploadSession)
-        case streamingDownload(transferId: String, handle: FileHandle, bytesRemaining: UInt64, completed: Bool)
         case sharedUpload(SharedUpload)
         case sharedDownload(SharedDownload)
         case webSocket
@@ -1509,16 +1370,6 @@ private final class SyncConnectionSession: @unchecked Sendable {
         if case .sharedUpload(let operation) = mode {
             sharedFileIO.async { operation.discardTemporaryFile() }
         }
-        if case .streamingUpload(_, _, _, let uploadSession) = mode {
-            uploadSession.cancel()
-        }
-        if case .streamingDownload(let transferId, let handle, _, let completed) = mode {
-            try? handle.close()
-            if !completed {
-                server?.fileDownloadSender.finishDownload(transferId: transferId, succeeded: false)
-                server?.emitSnapshot()
-            }
-        }
         if case .closed = mode {
             return
         }
@@ -1540,7 +1391,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
             }
             if isComplete {
                 switch self.mode {
-                case .streamingDownload, .sharedDownload, .closing, .closed:
+                case .sharedDownload, .closing, .closed:
                     return
                 default:
                     self.cleanup()
@@ -1554,7 +1405,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 return
             }
             switch self.mode {
-            case .streamingDownload, .sharedUpload, .sharedDownload: return
+            case .sharedUpload, .sharedDownload: return
             default: self.receiveNext()
             }
         }
@@ -1598,16 +1449,10 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 }
             }
 
-        case .streamingUpload(let head, let expectedRemaining, let chunked, let uploadSession):
-            feedStreamingUpload(head: head, expectedRemaining: expectedRemaining, chunked: chunked, session: uploadSession, data: data)
-
         case .sharedUpload(let operation):
             acceptSharedUploadChunk(data, operation: operation)
 
         case .sharedDownload:
-            break
-
-        case .streamingDownload:
             break
 
         case .webSocket:
@@ -1660,9 +1505,16 @@ private final class SyncConnectionSession: @unchecked Sendable {
             return
         }
 
+        // Reject retired file routes at the header boundary, before consuming their bodies.
+        if head.path == "/api/v1/files" || head.path.hasPrefix("/api/v1/files/") {
+            sendHTTPAndClose(HTTPResponseBuilder.error(
+                .init(code: .protoBadRequest, message: "Unsupported endpoint."), statusCode: 404))
+            return
+        }
+
         isSharedFolderRequest = head.path.hasPrefix("/api/v1/fs/")
         isRemoteDataRequest = head.path == "/api/v1/blobs" || head.path.hasPrefix("/api/v1/blobs/") ||
-            head.path.hasPrefix("/api/v1/files/") || head.path.hasPrefix("/api/v1/fs/")
+            isSharedFolderRequest
         if isRemoteDataRequest, remoteDataGeneration == nil || server.remoteDataTicket() != remoteDataGeneration {
             let error: IPCErrorResponse
             switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
@@ -1693,55 +1545,6 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
         if head.method == "POST", head.path == "/api/v1/fs/upload" {
             startSharedUpload(head: head, initialBody: initialBody, server: server)
-            return
-        }
-
-        if head.method == "GET" && head.path.hasPrefix("/api/v1/files/download/") {
-            handleStreamingDownload(head: head, server: server)
-            return
-        }
-
-        if head.method == "POST" && head.path == "/api/v1/files/upload" {
-            switch server.pairingManager.authenticate(
-                authorizationHeader: head.headers["authorization"]
-            ) {
-            case .error(let authErr):
-                sendHTTPAndClose(HTTPResponseBuilder.error(authErr))
-                return
-            case .authorized(let client):
-                authenticatedClientId = client.id
-            }
-
-            if !server.currentLicenseInfo().capabilities.fileUpload {
-                sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
-                    code: .licenseProRequired,
-                    message: "File upload requires an active SunDeck Pro license when strict licensing is enforced."
-                )))
-                return
-            }
-
-            switch server.fileReceiver.beginStreamingUpload(
-                headers: head.headers,
-                contentTypeHeader: head.headers["content-type"]
-            ) {
-            case .failure(let err):
-                sendHTTPAndClose(HTTPResponseBuilder.error(err))
-            case .success(let uploadSession):
-                if head.isChunked {
-                    let decoder = ChunkedBodyDecoder()
-                    mode = .streamingUpload(head: head, expectedRemaining: nil, chunked: decoder, session: uploadSession)
-                    feedStreamingUpload(head: head, expectedRemaining: nil, chunked: decoder, session: uploadSession, data: initialBody)
-                } else if let contentLength = head.contentLength, contentLength > 0 {
-                    mode = .streamingUpload(head: head, expectedRemaining: contentLength, chunked: nil, session: uploadSession)
-                    feedStreamingUpload(head: head, expectedRemaining: contentLength, chunked: nil, session: uploadSession, data: initialBody)
-                } else {
-                    uploadSession.cancel()
-                    sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
-                        code: .protoBadRequest,
-                        message: "POST /api/v1/files/upload requires Content-Length or Transfer-Encoding: chunked."
-                    )))
-                }
-            }
             return
         }
 
@@ -1782,58 +1585,6 @@ private final class SyncConnectionSession: @unchecked Sendable {
             } else {
                 mode = .readingBufferedBody(head: head, expectedLength: contentLength, buffer: initialBody)
             }
-        }
-    }
-
-    private func feedStreamingUpload(
-        head: HTTPRequestHead,
-        expectedRemaining: Int?,
-        chunked: ChunkedBodyDecoder?,
-        session uploadSession: StreamingMultipartUploadSession,
-        data: Data
-    ) {
-        if let chunked {
-            switch chunked.feed(data) {
-            case .failure(let err):
-                uploadSession.cancel()
-                sendHTTPAndClose(HTTPResponseBuilder.error(err))
-                return
-            case .success(let chunks):
-                for c in chunks {
-                    if let err = uploadSession.appendChunk(c) {
-                        sendHTTPAndClose(HTTPResponseBuilder.error(err))
-                        return
-                    }
-                }
-                if chunked.isFinished {
-                    finishStreamingUpload(uploadSession)
-                }
-            }
-        } else if let remaining = expectedRemaining {
-            let take = min(remaining, data.count)
-            if take > 0 {
-                let slice = data.subdata(in: data.startIndex..<(data.startIndex + take))
-                if let err = uploadSession.appendChunk(slice) {
-                    sendHTTPAndClose(HTTPResponseBuilder.error(err))
-                    return
-                }
-            }
-            let nextRemaining = remaining - take
-            if nextRemaining <= 0 {
-                finishStreamingUpload(uploadSession)
-            } else {
-                mode = .streamingUpload(head: head, expectedRemaining: nextRemaining, chunked: nil, session: uploadSession)
-            }
-        }
-    }
-
-    private func finishStreamingUpload(_ uploadSession: StreamingMultipartUploadSession) {
-        switch uploadSession.finish() {
-        case .success(let response):
-            server?.recordReceivedFile(response)
-            sendHTTPAndClose(HTTPResponseBuilder.json(response, statusCode: 201))
-        case .failure(let err):
-            sendHTTPAndClose(HTTPResponseBuilder.error(err))
         }
     }
 
@@ -2061,7 +1812,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 let scope = sharedScope(server: server, root: root, grant: grant, path: path, generation: generation)
                 let operation = try SharedDownload(scope: scope, revision: revision,
                     capacity: min(caps.maxDownloadFileBytes, SyncProtocolConstants.maxDownloadFileBytes))
-                startSharedDownload(operation)
+                startSharedDownload(operation, clientId: client.id)
             case "/api/v1/fs/list":
                 guard fields.count == 3, let path = fields["path"] as? String,
                       let hidden = fields["show_hidden"] as? NSNumber,
@@ -2145,6 +1896,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 capacity: min(capabilities.maxUploadFileBytes, SyncProtocolConstants.maxUploadFileBytes),
                 requireAbsent: requireAbsent != nil)
             mode = .sharedUpload(operation)
+            server.markFileTransferStarted(id: id, clientId: paired.id)
             acceptSharedUploadChunk(initialBody, operation: operation)
         } catch {
             sendHTTPAndClose(HTTPResponseBuilder.error(sharedFileError(error)))
@@ -2174,11 +1926,12 @@ private final class SyncConnectionSession: @unchecked Sendable {
         }
     }
 
-    private func startSharedDownload(_ operation: SharedDownload) {
+    private func startSharedDownload(_ operation: SharedDownload, clientId: String) {
         let headers = HTTPResponseBuilder.streamHeaders(statusCode: 200,
             contentType: "application/octet-stream", contentLength: operation.size,
             extraHeaders: ["Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"])
         mode = .sharedDownload(operation)
+        server?.markFileTransferStarted(id: id, clientId: clientId)
         if operation.size == 0 {
             sendHTTPAndClose(headers)
             return
@@ -2282,110 +2035,6 @@ private final class SyncConnectionSession: @unchecked Sendable {
         if !trailingBytes.isEmpty {
             handleIncomingBytes(trailingBytes)
         }
-    }
-
-    private func handleStreamingDownload(head: HTTPRequestHead, server: SyncServer) {
-        let clientId: String
-        switch server.pairingManager.authenticate(authorizationHeader: head.headers["authorization"]) {
-        case .error(let err):
-            sendHTTPAndClose(HTTPResponseBuilder.error(err))
-            return
-        case .authorized(let client):
-            authenticatedClientId = client.id
-            clientId = client.id
-        }
-
-        if !server.currentLicenseInfo().capabilities.fileDownload {
-            sendHTTPAndClose(HTTPResponseBuilder.error(IPCErrorResponse(
-                code: .licenseProRequired,
-                message: "File download requires an active SunDeck Pro license when strict licensing is enforced."
-            )))
-            return
-        }
-
-        let transferId = String(head.path.dropFirst("/api/v1/files/download/".count))
-        switch server.fileDownloadSender.beginDownload(transferId: transferId, clientId: clientId) {
-        case .failure(let err):
-            let statusOverride: Int? = (err.error.code == .protoBadRequest && err.error.retryable) ? 409 : nil
-            sendHTTPAndClose(HTTPResponseBuilder.error(err, statusCode: statusOverride))
-        case .success(let lease):
-            let headerData = HTTPResponseBuilder.streamHeaders(
-                statusCode: 200,
-                contentType: "application/octet-stream",
-                contentLength: lease.sizeBytes,
-                extraHeaders: lease.responseHeaders()
-            )
-            mode = .streamingDownload(
-                transferId: lease.transferId,
-                handle: lease.fileHandle,
-                bytesRemaining: lease.sizeBytes,
-                completed: false
-            )
-            connection.send(content: headerData, completion: .contentProcessed({ [weak self] err in
-                guard let self else { return }
-                if err != nil {
-                    self.cleanup()
-                    return
-                }
-                self.pumpNextDownloadChunk()
-            }))
-        }
-    }
-
-    private func pumpNextDownloadChunk() {
-        guard case .streamingDownload(let transferId, let handle, let bytesRemaining, _) = mode else {
-            return
-        }
-        if bytesRemaining == 0 {
-            try? handle.close()
-            mode = .streamingDownload(transferId: transferId, handle: handle, bytesRemaining: 0, completed: true)
-            server?.fileDownloadSender.finishDownload(transferId: transferId, succeeded: true)
-            server?.emitSnapshot()
-            mode = .closing
-            connection.send(
-                content: Data(),
-                contentContext: .finalMessage,
-                isComplete: true,
-                completion: .contentProcessed({ [weak self] _ in
-                    self?.queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                        self?.cleanup()
-                    }
-                })
-            )
-            return
-        }
-
-        let chunkSize = Int(min(UInt64(SyncProtocolConstants.fileDownloadChunkBytes), bytesRemaining))
-        let chunkData: Data
-        do {
-            chunkData = try handle.read(upToCount: chunkSize) ?? Data()
-        } catch {
-            cleanup()
-            return
-        }
-
-        if chunkData.isEmpty {
-            // Unexpected EOF before declared Content-Length
-            cleanup()
-            return
-        }
-
-        let nextRemaining = bytesRemaining - UInt64(chunkData.count)
-        mode = .streamingDownload(
-            transferId: transferId,
-            handle: handle,
-            bytesRemaining: nextRemaining,
-            completed: false
-        )
-
-        connection.send(content: chunkData, completion: .contentProcessed({ [weak self] err in
-            guard let self else { return }
-            if err != nil {
-                self.cleanup()
-                return
-            }
-            self.pumpNextDownloadChunk()
-        }))
     }
 
     private func handleWebSocketFrame(_ frame: WebSocketFrame) {

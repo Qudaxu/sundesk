@@ -10,7 +10,7 @@
 #include <shlobj.h>
 #include <winternl.h>
 
-#include "sync/FileDownloadReceiver.hpp"
+#include "sync/FilePath.hpp"
 #include "sync/FsTransferFile.hpp"
 #include "sync/Sha256.hpp"
 #include "sync/SyncError.hpp"

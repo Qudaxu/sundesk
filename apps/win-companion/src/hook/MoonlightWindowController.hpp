@@ -27,6 +27,5 @@ bool ReturnToMoonlight();
 bool DisconnectMoonlight();
 
 void RevealFileInExplorer(const std::filesystem::path& filePath);
-void OpenInboxFolderInExplorer(const std::filesystem::path& directory);
 
 }  // namespace sundeck::win

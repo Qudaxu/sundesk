@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -29,7 +30,7 @@
 #include "setup/MoonlightConfigurator.hpp"
 #include "setup/MoonlightPresetLogic.hpp"
 #include "setup/TailscaleStatusParser.hpp"
-#include "sync/FileDownloadReceiver.hpp"
+#include "sync/FilePath.hpp"
 #include "sync/FileTransferQueue.hpp"
 #include "sync/LocalFileBrowser.hpp"
 #include "sync/SyncHttpClient.hpp"
@@ -51,15 +52,6 @@ constexpr UINT kFocusTimer = 1;
 constexpr UINT kDiscoveryTimer = 2;
 constexpr int kLanSunshineProbeMs = 800;
 constexpr int kRemoteSunshineProbeMs = 3000;
-
-struct HotkeySettings {
-    bool enabled = false;
-    bool ctrl = true;
-    bool alt = true;
-    bool shift = false;
-    bool win = false;
-    int virtualKey = 'U';
-};
 
 struct RemoteTextPayload {
     std::string text;
@@ -83,11 +75,13 @@ struct AppContext {
     std::unique_ptr<sundeck::win::SettingsWindow> transferWindow;
     std::unique_ptr<sundeck::sync::FileTransferQueue> transferQueue;
     bool fileTransfersReady = false;
+    bool transferHostVerified = false;
     bool transferAuthorized = false;
     std::atomic<std::uint64_t> transferEpoch = 0;
     unsigned fileTransferTaskCount = 0;
     std::string sharedFolderName;
     std::string transferNotificationJob;
+    std::string transferFocusJob;
     std::set<std::string> notifiedTransfers;
     nlohmann::json transferJobs = nlohmann::json::array();
     std::unique_ptr<sundeck::win::FloatingDockWindow> dock;
@@ -95,7 +89,6 @@ struct AppContext {
     sundeck::clipboard::ClipboardService clipboard;
     std::filesystem::path settingsPath;
     std::filesystem::path moonlightPath;
-    HotkeySettings hotkey;
     bool moonlightFocused = false;
     bool moonlightRunning = false;
     bool moonlightStreaming = false;
@@ -104,7 +97,6 @@ struct AppContext {
     bool clipboardPaused = false;
     bool dockEnabled = true;
     int dockTopOffset = sundeck::win::kDockDefaultTopOffset;
-    bool dockPinnedForDialog = false;
     sundeck::win::DockMonitorMetrics dockMonitor;
     bool paired = false;
     std::string syncState = "disconnected";
@@ -120,7 +112,6 @@ struct AppContext {
     bool deviceChanging = false;
     std::uint64_t deviceGeneration = 0;
     nlohmann::json legacyLicenses = nlohmann::json::array();
-    std::string inboxPath;
     std::string lastError;
     std::string lastErrorCode;
     unsigned openLicenseRequest = 0;
@@ -172,8 +163,6 @@ struct AppContext {
     std::mutex workersMutex;
     std::vector<std::thread> setupWorkers;
     nlohmann::json lastClipboard = nullptr;
-    nlohmann::json uploads = nlohmann::json::array();
-    nlohmann::json downloads = nlohmann::json::array();
     nlohmann::json remoteState = nullptr;
     nlohmann::json remoteControlFeedback = nullptr;
     nlohmann::json license = {
@@ -221,57 +210,6 @@ std::string PathToUtf8(const std::filesystem::path& path) {
     return std::string(value.begin(), value.end());
 }
 
-std::string KeyName(int virtualKey) {
-    if ((virtualKey >= 'A' && virtualKey <= 'Z') || (virtualKey >= '0' && virtualKey <= '9')) {
-        return std::string(1, static_cast<char>(virtualKey));
-    }
-    if (virtualKey >= VK_F1 && virtualKey <= VK_F24) return "F" + std::to_string(virtualKey - VK_F1 + 1);
-    switch (virtualKey) {
-        case VK_SPACE: return "Space";
-        case VK_TAB: return "Tab";
-        case VK_RETURN: return "Enter";
-        case VK_DELETE: return "Delete";
-        case VK_INSERT: return "Insert";
-        case VK_HOME: return "Home";
-        case VK_END: return "End";
-        case VK_PRIOR: return "PageUp";
-        case VK_NEXT: return "PageDown";
-        default: return {};
-    }
-}
-
-int VirtualKeyFromName(std::string key) {
-    if (key.size() == 1) {
-        const char c = key[0];
-        if (c >= 'a' && c <= 'z') return c - 'a' + 'A';
-        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return c;
-    }
-    if (key.size() >= 2 && key.size() <= 3 && key[0] == 'F') {
-        const int number = std::atoi(key.c_str() + 1);
-        if (number >= 1 && number <= 24) return VK_F1 + number - 1;
-    }
-    if (key == "Space") return VK_SPACE;
-    if (key == "Tab") return VK_TAB;
-    if (key == "Enter") return VK_RETURN;
-    if (key == "Delete") return VK_DELETE;
-    if (key == "Insert") return VK_INSERT;
-    if (key == "Home") return VK_HOME;
-    if (key == "End") return VK_END;
-    if (key == "PageUp") return VK_PRIOR;
-    if (key == "PageDown") return VK_NEXT;
-    return 0;
-}
-
-std::string HotkeyLabel(const HotkeySettings& hotkey) {
-    std::string label;
-    if (hotkey.ctrl) label += "Ctrl+";
-    if (hotkey.alt) label += "Alt+";
-    if (hotkey.shift) label += "Shift+";
-    if (hotkey.win) label += "Win+";
-    label += KeyName(hotkey.virtualKey);
-    return label;
-}
-
 void OpenSettingsNow(AppContext& ctx);
 void PostMainTask(AppContext& ctx, std::function<void()> task);
 void RefreshUi(AppContext& ctx);
@@ -299,14 +237,14 @@ std::string JoinPath(const std::string& parent, const std::string& name) {
 }
 
 nlohmann::json BuildTransferState(const AppContext& ctx) {
-    const auto remote = ctx.paired && ctx.syncState == "connected";
+    const auto remote = ctx.paired && ctx.syncState == "connected" && ctx.transferHostVerified;
     const auto* capabilities = sundeck::sync::JsonObjectOrNull(ctx.remoteState, "capabilities");
     const auto maximum = sundeck::sync::kFsMaxFileBytes;
     const auto up = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_upload_file_bytes", maximum) : maximum;
     const auto down = capabilities ? sundeck::sync::JsonUint64(*capabilities, "max_download_file_bytes", maximum) : maximum;
     return {{"type", "transfer_state"}, {"mac_name", ctx.serverName}, {"remote_ready", remote},
             {"scope", std::to_string(ctx.transferEpoch.load())}, {"jobs", ctx.transferJobs},
-            {"notification_job", ctx.transferNotificationJob}, {"upload_limit", std::min(maximum, up)},
+            {"notification_job", ctx.transferFocusJob}, {"upload_limit", std::min(maximum, up)},
             {"download_limit", std::min(maximum, down)}};
 }
 
@@ -322,10 +260,11 @@ void NotifyTransferScopeChanged(AppContext& ctx) {
     ctx.transferAuthorized = false;
     ctx.sharedFolderName.clear();
     ctx.transferNotificationJob.clear();
+    ctx.transferFocusJob.clear();
     if (ctx.transferQueue) ctx.transferQueue->SetAccess(TransferAccess::Revoked);
     if (ctx.transferWindow) ctx.transferWindow->PushState(BuildTransferState(ctx));
 
-    if (!ctx.fileTransfersReady || !ctx.sync || !ctx.paired || ctx.syncState != "connected") return;
+    if (!ctx.transferHostVerified || !ctx.sync || !ctx.paired || ctx.syncState != "connected") return;
     const auto credentials = ctx.sync->CurrentCredentialsCopy();
     if (!credentials) return;
     const auto epoch = ctx.transferEpoch.load();
@@ -421,7 +360,7 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
             const auto credentials = ctx.sync->CurrentCredentialsCopy();
             const bool remote = side == "mac";
             if (side != "local" && !remote) throw SyncError("PROTO_BAD_REQUEST", "Unknown browse pane.");
-            if (remote && (!credentials || ctx.syncState != "connected" ||
+            if (remote && (!credentials || !ctx.transferHostVerified || ctx.syncState != "connected" ||
                            JsonString(message, "scope") != std::to_string(epoch)))
                 throw SyncError("FS_PATH_FORBIDDEN", "The selected Mac changed.");
             if (type == "transfer_mkdir" && (!IsFsPath(name) || name.find('/') != std::string::npos))
@@ -585,12 +524,14 @@ void RefreshTransferJobs(AppContext& ctx) {
         jobs.push_back({{"id", item.job.id}, {"state", status}, {"source", source}, {"destination", destination},
                         {"transferred", item.transferredBytes}, {"size", item.job.sizeBytes}, {"code", item.errorCode},
                         {"canReveal", item.state == TransferState::Completed && item.result && item.result->localPath.has_value()}});
-        if (ctx.transferWindow && !ctx.transferWindow->IsShown() &&
+        if (ctx.fileTransfersReady && ctx.transferNotificationJob.empty() &&
+            ctx.transferWindow && !ctx.transferWindow->IsShown() &&
             (item.state == TransferState::Completed || item.state == TransferState::Failed || item.state == TransferState::Conflict) &&
             ctx.notifiedTransfers.insert(item.job.id + "/" + status).second) {
-            ctx.transferNotificationJob = item.job.id;
-            ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck File Transfers", L"SunDeck 文件传输"),
-                sundeck::win::i18n::W(L"Open the transfer queue to check the result.", L"打开传输队列查看结果。"));
+            if (ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck File Transfers", L"SunDeck 文件传输"),
+                    sundeck::win::i18n::W(L"Open the transfer queue to check the result.", L"打开传输队列查看结果。"))) {
+                ctx.transferNotificationJob = item.job.id;
+            }
         }
     }
     if (ctx.transferJobs != jobs || ctx.fileTransferTaskCount != count) {
@@ -600,7 +541,7 @@ void RefreshTransferJobs(AppContext& ctx) {
     }
 }
 
-void OpenFileTransfers(AppContext& ctx, HWND returnTo) {
+void OpenFileTransfers(AppContext& ctx, HWND returnTo, std::string focusJob = {}) {
     if (!ctx.fileTransfersReady || !ctx.sync) return;
     if (!ctx.transferQueue) {
         ctx.transferQueue = std::make_unique<FileTransferQueue>([&ctx](const auto& job, const auto& control) {
@@ -611,7 +552,7 @@ void OpenFileTransfers(AppContext& ctx, HWND returnTo) {
     if (!ctx.transferWindow) {
         sundeck::win::SettingsWindowCallbacks callbacks;
         callbacks.buildState = [&ctx] { return BuildTransferState(ctx); };
-        callbacks.onCommand = [&ctx](const auto& message, const auto&) { HandleTransferCommand(ctx, message); };
+        callbacks.onCommand = [&ctx](const auto& message) { HandleTransferCommand(ctx, message); };
         ctx.transferWindow = std::make_unique<sundeck::win::SettingsWindow>(std::move(callbacks),
             sundeck::win::SettingsWindow::Page::FileTransfers);
         if (!ctx.transferWindow->Create(ctx.instance, LocalAppDataSunDeck() / L"WebView2")) {
@@ -624,6 +565,8 @@ void OpenFileTransfers(AppContext& ctx, HWND returnTo) {
         // Hardware verification has not established a video-window binding.
         return ctx.sync && ctx.sync->DeviceGeneration() == generation;
     });
+    ctx.transferFocusJob = std::move(focusJob);
+    ctx.transferWindow->PushState(BuildTransferState(ctx));
 }
 
 sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx);
@@ -631,7 +574,7 @@ sundeck::setup::RouteTier CurrentRouteTier(const AppContext& ctx);
 
 bool AppContext::ShouldShowDock() const {
     return dock && dock->hwnd() && dockEnabled && moonlightStreaming && !moonlightMinimized &&
-           (moonlightFocused || dockPinnedForDialog || ::GetForegroundWindow() == dock->hwnd()) &&
+           (moonlightFocused || ::GetForegroundWindow() == dock->hwnd()) &&
            !activeStreamRoute.empty() && picturePreviouslyConfirmed &&
            (companionSessionStatus == "confirmed" || companionSessionStatus == "unknown");
 }
@@ -664,8 +607,7 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"moonlight_path", PathToUtf8(moonlightPath)},
             {"moonlight_optimized", moonlightOptimized},
             {"clipboard_paused", clipboardPaused},
-            {"last_clipboard", lastClipboard}, {"uploads", uploads}, {"downloads", downloads},
-            {"inbox_path", inboxPath},
+            {"last_clipboard", lastClipboard},
             {"dock_enabled", dockEnabled},
             {"dock_visible", ShouldShowDock()},
             {"dock_top_offset", dockTopOffset},
@@ -673,14 +615,6 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"remote_control_feedback", remoteControlFeedback},
             {"license", license},
             {"license_feedback", licenseFeedback},
-            {"hotkey", {{"enabled", hotkey.enabled}, {"ctrl", hotkey.ctrl}, {"alt", hotkey.alt},
-                         {"shift", hotkey.shift}, {"win", hotkey.win},
-                         {"key", KeyName(hotkey.virtualKey)}, {"label", HotkeyLabel(hotkey)}}},
-            {"onboarding_completed", onboardingCompleted},
-            {"quality_preset", qualityPreset},
-            {"refresh_policy", refreshPolicy},
-            {"vsync_override", vsyncOverride},
-            {"frame_pacing_override", framePacingOverride},
             {"connection_route", connectionRoute},
             {"route_tier", routeTier},
             {"tailscale_relay", tailscaleRelay},
@@ -739,10 +673,7 @@ bool SaveSettings(const AppContext& ctx) {
                                   {"quality_preset", ctx.qualityPreset},
                                   {"refresh_policy", ctx.refreshPolicy},
                                   {"vsync_override", ctx.vsyncOverride},
-                                  {"frame_pacing_override", ctx.framePacingOverride},
-                                  {"hotkey", {{"enabled", ctx.hotkey.enabled}, {"ctrl", ctx.hotkey.ctrl},
-                                               {"alt", ctx.hotkey.alt}, {"shift", ctx.hotkey.shift},
-                                               {"win", ctx.hotkey.win}, {"virtual_key", ctx.hotkey.virtualKey}}}};
+                                  {"frame_pacing_override", ctx.framePacingOverride}};
     auto temporary = ctx.settingsPath;
     temporary += L".tmp";
     {
@@ -775,19 +706,8 @@ void LoadSettings(AppContext& ctx) {
         if (value.contains("moonlight_path") && value.at("moonlight_path").is_string()) {
             ctx.moonlightPath = Utf8ToWide(value.at("moonlight_path").get<std::string>());
         }
-        if (value.contains("hotkey")) {
-            const auto& hotkey = value.at("hotkey");
-            ctx.hotkey.enabled = hotkey.value("enabled", false);
-            ctx.hotkey.ctrl = hotkey.value("ctrl", true);
-            ctx.hotkey.alt = hotkey.value("alt", true);
-            ctx.hotkey.shift = hotkey.value("shift", false);
-            ctx.hotkey.win = hotkey.value("win", false);
-            const int key = hotkey.value("virtual_key", static_cast<int>('U'));
-            ctx.hotkey.virtualKey = KeyName(key).empty() ? 'U' : key;
-        }
     } catch (const std::exception& error) {
         sundeck::log::Log()->warn("settings load failed, using defaults: {}", error.what());
-        ctx.hotkey = {};
         ctx.dockEnabled = true;
         ctx.dockTopOffset = sundeck::win::kDockDefaultTopOffset;
         ctx.clipboardPaused = false;
@@ -870,66 +790,6 @@ void ShowMoonlightCheck(AppContext& ctx) {
     RefreshUi(ctx);
 }
 
-bool CheckFileSend(AppContext& ctx, bool showDialog) {
-    if (ctx.deviceChanging) {
-        ctx.lastErrorCode = "DEVICE_BUSY";
-        ctx.lastError = sundeck::win::i18n::U8Str("Updating paired device. Please wait before sending files.", "正在更新配对设备。请稍后再发送文件。");
-    } else if (!ctx.paired || !ctx.sync) {
-        ctx.lastErrorCode = "AUTH_TOKEN_MISSING";
-        ctx.lastError = sundeck::win::i18n::U8Str("Pair a Mac first before sending files.", "请先配对一台 Mac，再发送文件。");
-    } else if (ctx.syncState != "connected") {
-        ctx.lastErrorCode = "NETWORK_UNAVAILABLE";
-        ctx.lastError = sundeck::win::i18n::U8Str("Mac is currently offline. Wait for reconnection to send files.", "当前 Mac 离线。重新连接后再发送文件。");
-    } else if (!ctx.sync->CanUploadFiles()) {
-        const auto tier = sundeck::sync::JsonString(ctx.license, "tier", "unknown");
-        if (tier == "expired") {
-            ctx.lastErrorCode = "LICENSE_PRO_REQUIRED";
-            ctx.lastError = sundeck::win::i18n::U8Str("Your Mac 7-day trial has ended. Activate a SunDeck lifetime license to transfer files.", "Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。");
-        } else {
-            ctx.lastErrorCode = "FILE_SEND_UNAVAILABLE";
-            ctx.lastError = sundeck::win::i18n::U8Str("File sending is unavailable. Refresh your Mac's status.", "暂时无法发送文件，请刷新 Mac 状态。");
-            ctx.sync->RefreshServerStatus();
-        }
-    } else {
-        return true;
-    }
-    RefreshUi(ctx);
-    if (showDialog) {
-        if (ctx.lastErrorCode == "LICENSE_PRO_REQUIRED") {
-            if (::MessageBoxW(ctx.window,
-                              sundeck::win::i18n::W(
-                                  L"Your Mac 7-day trial has ended. Activate a SunDeck lifetime license to transfer files. Open License settings?",
-                                  L"Mac 端试用已到期，文件互传需要激活 SunDeck 永久授权。要打开授权页吗？"),
-                              L"SunDeck", MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES) {
-                ++ctx.openLicenseRequest;
-                OpenSettingsNow(ctx);
-                RefreshUi(ctx);
-            }
-        } else {
-            ::MessageBoxW(ctx.window, Utf8ToWide(ctx.lastError).c_str(), L"SunDeck",
-                          MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-        }
-    }
-    return false;
-}
-
-void EnqueueFiles(AppContext& ctx, const std::vector<std::wstring>& files, bool showDialog = false) {
-    if (files.empty() || !CheckFileSend(ctx, showDialog)) return;
-    std::vector<std::filesystem::path> paths;
-    for (const auto& file : files) paths.emplace_back(file);
-    if (ctx.sync && !paths.empty()) ctx.sync->EnqueueFiles(std::move(paths));
-}
-
-void SendFilesWithDialog(AppContext& ctx) {
-    if (!CheckFileSend(ctx, true) || !ctx.sync) return;
-    const auto generation = ctx.sync->DeviceGeneration();
-    ctx.dockPinnedForDialog = true;
-    const auto chosen = sundeck::win::ChooseFilesWithDialog(ctx.window);
-    ctx.dockPinnedForDialog = false;
-    if (generation == ctx.sync->DeviceGeneration()) EnqueueFiles(ctx, chosen, true);
-    SyncDockVisibility(ctx);
-}
-
 bool CheckDeviceChange(AppContext& ctx) {
     if (ctx.transferQueue) {
         using sundeck::sync::TransferState;
@@ -953,42 +813,6 @@ bool CheckDeviceChange(AppContext& ctx) {
     RefreshUi(ctx);
     return false;
 }
-
-bool ApplyHotkey(AppContext& ctx, HotkeySettings candidate) {
-    if (candidate.virtualKey == 0 || (!candidate.ctrl && !candidate.alt && !candidate.shift && !candidate.win)) {
-        return false;
-    }
-    ::UnregisterHotKey(ctx.window, sundeck::win::kFileHotkeyId);
-    const auto previous = ctx.hotkey;
-    if (candidate.enabled) {
-        UINT modifiers = MOD_NOREPEAT;
-        if (candidate.ctrl) modifiers |= MOD_CONTROL;
-        if (candidate.alt) modifiers |= MOD_ALT;
-        if (candidate.shift) modifiers |= MOD_SHIFT;
-        if (candidate.win) modifiers |= MOD_WIN;
-        if (!::RegisterHotKey(ctx.window, sundeck::win::kFileHotkeyId, modifiers, candidate.virtualKey)) {
-            if (previous.enabled) {
-                UINT oldModifiers = MOD_NOREPEAT;
-                if (previous.ctrl) oldModifiers |= MOD_CONTROL;
-                if (previous.alt) oldModifiers |= MOD_ALT;
-                if (previous.shift) oldModifiers |= MOD_SHIFT;
-                if (previous.win) oldModifiers |= MOD_WIN;
-                ::RegisterHotKey(ctx.window, sundeck::win::kFileHotkeyId, oldModifiers, previous.virtualKey);
-            }
-            ctx.lastErrorCode = "HOTKEY_REGISTER_FAILED";
-            ctx.lastError = sundeck::win::i18n::U8Str("This shortcut is already in use by another app. Choose another combo.", "快捷键已被其他应用占用，请更换组合。");
-            RefreshUi(ctx);
-            return false;
-        }
-    }
-    ctx.hotkey = candidate;
-    ctx.lastError.clear();
-    ctx.lastErrorCode.clear();
-    SaveSettings(ctx);
-    RefreshUi(ctx);
-    return true;
-}
-
 
 void PostMainTask(AppContext& ctx, std::function<void()> task) {
     if (ctx.shuttingDown.load() || !::IsWindow(ctx.window)) return;
@@ -1413,8 +1237,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
     });
 }
 
-void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
-                     const std::vector<std::wstring>& files) {
+void HandleUiCommand(AppContext& ctx, const nlohmann::json& message) {
     try {
         const auto type = message.at("type").get<std::string>();
         if (type == "pair_uri") {
@@ -1446,10 +1269,6 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
         } else if (type == "set_native_theme") {
             ctx.themePreference = message.at("theme").get<std::string>();
             RefreshUi(ctx);
-        } else if (type == "upload_files") {
-            EnqueueFiles(ctx, files);
-        } else if (type == "choose_files") {
-            SendFilesWithDialog(ctx);
         } else if (type == "set_dock_enabled") {
             SetDockEnabled(ctx, message.at("enabled").get<bool>());
         } else if (type == "remote_control_update") {
@@ -1477,25 +1296,10 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message,
             }
         } else if (type == "open_file_transfers") {
             OpenFileTransfers(ctx, ::GetForegroundWindow());
-        } else if (type == "cancel_download") {
-            ctx.sync->CancelFileDownload(message.at("id").get<std::string>());
-        } else if (type == "open_received_file") {
-            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
-            sundeck::win::RevealFileInExplorer(
-                sundeck::sync::PathFromUtf8(message.at("path").get<std::string>()));
-        } else if (type == "open_inbox_folder") {
-            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
-            sundeck::win::OpenInboxFolderInExplorer(sundeck::sync::DefaultInboxDirectory());
         } else if (type == "choose_moonlight") {
             ChooseMoonlightPath(ctx);
         } else if (type == "set_moonlight_optimized") {
             SetMoonlightOptimized(ctx, message.at("confirmed").get<bool>());
-        } else if (type == "set_hotkey") {
-            HotkeySettings candidate{message.value("enabled", false), message.value("ctrl", true),
-                                     message.value("alt", true), message.value("shift", false),
-                                     message.value("win", false), 0};
-            candidate.virtualKey = VirtualKeyFromName(message.at("key").get<std::string>());
-            (void)ApplyHotkey(ctx, candidate);
         } else if (type == "activate_host") {
             ctx.sync->ActivateHost(message.at("server_id").get<std::string>(),
                 message.at("device_generation").get<std::uint64_t>(),
@@ -1590,31 +1394,17 @@ void OpenSettingsNow(AppContext& ctx) {
     }
     sundeck::win::SettingsWindowCallbacks callbacks;
     callbacks.buildState = [&ctx] { return ctx.BuildStateJson(); };
-    callbacks.onCommand = [&ctx](const nlohmann::json& message,
-                                 const std::vector<std::wstring>& files) {
-        HandleUiCommand(ctx, message, files);
+    callbacks.onCommand = [&ctx](const nlohmann::json& message) {
+        HandleUiCommand(ctx, message);
     };
     ctx.settings = std::make_unique<sundeck::win::SettingsWindow>(std::move(callbacks));
     if (!ctx.settings->Create(ctx.instance, LocalAppDataSunDeck() / L"WebView2")) {
         ctx.settings.reset();
-        ctx.tray.ShowBalloon(
+        ctx.transferNotificationJob.clear();
+        (void)ctx.tray.ShowBalloon(
             sundeck::win::i18n::W(L"Failed to Open Dashboard", L"设置页打开失败"),
             sundeck::win::i18n::W(L"WebView2 Runtime or UI assets are missing. Check logs for details.", L"WebView2 Runtime 或 ui 资源缺失，详见日志"));
     }
-}
-
-nlohmann::json* FindUpload(AppContext& ctx, const std::string& id) {
-    for (auto& upload : ctx.uploads) {
-        if (upload.value("id", "") == id) return &upload;
-    }
-    return nullptr;
-}
-
-nlohmann::json* FindDownload(AppContext& ctx, const std::string& id) {
-    for (auto& dl : ctx.downloads) {
-        if (dl.value("id", "") == id) return &dl;
-    }
-    return nullptr;
 }
 
 std::string ConnectionAction(const std::string& code) {
@@ -1651,8 +1441,15 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.activeStreamTargetHz = 0;
         ctx.deviceGeneration = JsonUint64(event, "device_generation", 0);
         ctx.legacyLicenses = nlohmann::json::array();
-        ctx.activeDeviceId = JsonString(event, "server_id");
+        const auto activeDeviceId = JsonString(event, "server_id");
+        if (activeDeviceId != ctx.activeDeviceId) {
+            ctx.transferJobs = nlohmann::json::array();
+            ctx.fileTransferTaskCount = 0;
+        }
+        ctx.activeDeviceId = activeDeviceId;
         ctx.syncState = "disconnected";
+        ctx.fileTransfersReady = false;
+        ctx.transferHostVerified = false;
         NotifyTransferScopeChanged(ctx);
         ctx.rttMs.reset();
         ctx.networkProfile = nullptr;
@@ -1660,8 +1457,6 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.remoteControlFeedback = nullptr;
         ctx.licenseFeedback = nullptr;
         ctx.lastClipboard = nullptr;
-        ctx.uploads = nlohmann::json::array();
-        ctx.downloads = nlohmann::json::array();
         ctx.onboardingSunshineReachable.reset();
         ctx.lastError.clear();
         ctx.lastErrorCode.clear();
@@ -1723,6 +1518,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         const auto previousSyncState = ctx.syncState;
         ctx.syncState = JsonString(event, "state", "disconnected");
         if (ctx.syncState != "connected") {
+            ctx.transferHostVerified = false;
             ctx.rttMs.reset();
             ctx.connectionRoute = "unknown";
             ctx.routeTier = "unknown";
@@ -1730,6 +1526,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         }
         if (ctx.syncState != "connected") ctx.onboardingSunshineReachable.reset();
         const auto code = JsonString(event, "code");
+        if (code == "PROTO_UNSUPPORTED_VERSION") ctx.fileTransfersReady = false;
         if (!code.empty()) {
             ctx.lastErrorCode = code;
             ctx.lastError = ConnectionAction(code);
@@ -1737,7 +1534,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.lastErrorCode.clear();
             ctx.lastError.clear();
         }
-        if (previousSyncState != ctx.syncState) NotifyTransferScopeChanged(ctx);
+        if (previousSyncState != ctx.syncState || code == "PROTO_UNSUPPORTED_VERSION")
+            NotifyTransferScopeChanged(ctx);
     } else if (type == "sync_rtt") {
         ctx.rttMs = JsonInt(event, "rtt_ms", 0);
     } else if (type == "companion_session") {
@@ -1753,6 +1551,13 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         SyncDockVisibility(ctx);
     } else if (type == "remote_state_sync") {
         ctx.remoteState = JsonValueOrNull(event, "state");
+        if (!ctx.transferHostVerified && ctx.paired && ctx.syncState == "connected" &&
+            JsonString(ctx.remoteState, "server_id") == ctx.activeDeviceId) {
+            // This frame follows the pinned G2 probe and authenticated WebSocket upgrade.
+            ctx.fileTransfersReady = true;
+            ctx.transferHostVerified = true;
+            NotifyTransferScopeChanged(ctx);
+        }
         const auto status = JsonString(event, "status", "sync");
         if (status == "rejected") {
             const auto* errObj = JsonObjectOrNull(event, "error");
@@ -1773,7 +1578,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.lastError = ConnectionAction(ctx.lastErrorCode);
         if (ctx.lastError.empty() || ctx.lastErrorCode == "NETWORK_UNAVAILABLE")
             ctx.lastError = JsonString(event, "message", "Unknown error");
-        ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck Sync", L"SunDeck 同步提示"), Utf8ToWide(ctx.lastError));
+        ctx.transferNotificationJob.clear();
+        (void)ctx.tray.ShowBalloon(sundeck::win::i18n::W(L"SunDeck Sync", L"SunDeck 同步提示"), Utf8ToWide(ctx.lastError));
     } else if (type == "clipboard") {
         ctx.lastClipboard = event;
     } else if (type == "license") {
@@ -1795,94 +1601,6 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
         ctx.licenseFeedback = std::move(clean);
-    } else if (type.starts_with("upload_")) {
-        const auto id = JsonString(event, "id");
-        auto* upload = FindUpload(ctx, id);
-        if (type == "upload_queued") {
-            if (upload == nullptr) {
-                ctx.uploads.push_back({{"id", id}, {"name", JsonString(event, "name")},
-                                       {"state", "queued"}, {"sent_bytes", 0},
-                                       {"total_bytes", JsonUint64(event, "size_bytes", 0)},
-                                       {"sha256", nullptr}});
-                upload = &ctx.uploads.back();
-            }
-        }
-        if (upload != nullptr) {
-            if (type == "upload_progress") {
-                (*upload)["state"] = "uploading";
-                (*upload)["sent_bytes"] = JsonUint64(event, "sent_bytes", 0);
-                (*upload)["total_bytes"] = JsonUint64(event, "total_bytes", 0);
-            } else if (type == "upload_complete") {
-                (*upload)["state"] = "complete";
-                (*upload)["saved_name"] = JsonString(event, "saved_name");
-                (*upload)["sha256"] = JsonString(event, "sha256");
-                const auto sizeBytes = JsonUint64(event, "size_bytes", 0);
-                (*upload)["sent_bytes"] = sizeBytes;
-                (*upload)["total_bytes"] = sizeBytes;
-            } else if (type == "upload_error") {
-                (*upload)["state"] = "error";
-                (*upload)["code"] = JsonString(event, "code");
-                (*upload)["error"] = JsonString(event, "message", "Upload failed");
-            }
-        }
-        if (ctx.uploads.size() > 20) ctx.uploads.erase(ctx.uploads.begin());
-    } else if (type.starts_with("download_")) {
-        const auto id = JsonString(event, "id");
-        auto* dl = FindDownload(ctx, id);
-        if (type == "download_started") {
-            if (dl == nullptr) {
-                ctx.downloads.push_back({
-                    {"id", id},
-                    {"name", JsonString(event, "name")},
-                    {"state", "downloading"},
-                    {"received_bytes", 0},
-                    {"total_bytes", JsonUint64(event, "total_bytes", 0)},
-                    {"started_at", JsonInt64(event, "timestamp", 0)},
-                    {"sha256", JsonString(event, "sha256")}
-                });
-            }
-        } else if (dl != nullptr) {
-            if (type == "download_progress") {
-                (*dl)["state"] = "downloading";
-                (*dl)["received_bytes"] = JsonUint64(event, "received_bytes", 0);
-                (*dl)["total_bytes"] = JsonUint64(event, "total_bytes", 0);
-            } else if (type == "download_complete") {
-                (*dl)["state"] = "complete";
-                const auto savedName = JsonString(event, "saved_name");
-                (*dl)["saved_name"] = savedName;
-                (*dl)["saved_path"] = JsonString(event, "saved_path");
-                const auto sizeBytes = JsonUint64(event, "size_bytes", 0);
-                (*dl)["received_bytes"] = sizeBytes;
-                (*dl)["total_bytes"] = sizeBytes;
-                if (ctx.dock && ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
-                    ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
-                } else {
-                    ctx.tray.ShowBalloon(
-                        sundeck::win::i18n::W(L"File Received from Mac", L"已收到 Mac 文件"),
-                        Utf8ToWide(savedName + sundeck::win::i18n::U8(" saved to SunDeckInbox", " 已保存至 SunDeckInbox")));
-                }
-            } else if (type == "download_error") {
-                (*dl)["state"] = "error";
-                (*dl)["code"] = JsonString(event, "code");
-                (*dl)["error"] = JsonString(event, "message", "Download failed");
-                if (ctx.dock && ctx.dock->mode() != sundeck::win::DockMode::Hidden) {
-                    ctx.dock->PostDockEvent({{"type", "dock_file_toast"}, {"item", *dl}});
-                }
-            } else if (type == "download_cancelled") {
-                (*dl)["state"] = "cancelled";
-            }
-        } else if (type == "download_error") {
-            ctx.downloads.push_back({
-                {"id", id},
-                {"name", JsonString(event, "name")},
-                {"state", "error"},
-                {"received_bytes", 0},
-                {"total_bytes", 0},
-                {"code", JsonString(event, "code")},
-                {"error", JsonString(event, "message", "Download failed")}
-            });
-        }
-        if (ctx.downloads.size() > 20) ctx.downloads.erase(ctx.downloads.begin());
     }
     RefreshUi(ctx);
 }
@@ -1900,7 +1618,12 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (lParam == WM_LBUTTONDBLCLK) {
                     OpenDashboard(*ctx);
                 } else if (lParam == NIN_BALLOONUSERCLICK && !ctx->transferNotificationJob.empty()) {
-                    OpenFileTransfers(*ctx, nullptr);
+                    const auto target = std::exchange(ctx->transferNotificationJob, {});
+                    if (std::any_of(ctx->transferJobs.begin(), ctx->transferJobs.end(), [&](const auto& job) {
+                        return sundeck::sync::JsonString(job, "id") == target;
+                    })) OpenFileTransfers(*ctx, nullptr, target);
+                } else if (lParam == NIN_BALLOONHIDE || lParam == NIN_BALLOONTIMEOUT) {
+                    ctx->transferNotificationJob.clear();
                 } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
                     const auto origin = ::GetForegroundWindow();
                     const int command = ctx->tray.ShowContextMenu(
@@ -1972,15 +1695,6 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             case WM_CLIPBOARDUPDATE:
                 ctx->clipboard.SetPeerEligible(ctx->sync && ctx->sync->CanExchangeClipboard());
                 ctx->clipboard.HandleClipboardUpdate();
-                return 0;
-            case WM_HOTKEY:
-                if (wParam == sundeck::win::kFileHotkeyId) {
-                    if (CheckFileSend(*ctx, true) && ctx->sync) {
-                        const auto generation = ctx->sync->DeviceGeneration();
-                        const auto files = sundeck::win::ExplorerSelectionOrDialog(hwnd);
-                        if (generation == ctx->sync->DeviceGeneration()) EnqueueFiles(*ctx, files, true);
-                    }
-                }
                 return 0;
             case WM_TIMER:
                 if (wParam == kFocusTimer) {
@@ -2086,7 +1800,6 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     g_ctx = &ctx;
     ctx.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
     ctx.settingsPath = LocalAppDataSunDeck() / L"sync_settings.json";
-    ctx.inboxPath = PathToUtf8(sundeck::sync::DefaultInboxDirectory());
     std::filesystem::create_directories(ctx.settingsPath.parent_path());
 
     if (!sundeck::log::Initialize((LocalAppDataSunDeck() / L"logs").wstring())) {
@@ -2170,14 +1883,13 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     sundeck::win::FloatingDockCallbacks dockCallbacks;
     dockCallbacks.buildState = [&ctx] { return ctx.BuildStateJson(); };
-    dockCallbacks.onCommand = [&ctx](const nlohmann::json& message,
-                                     const std::vector<std::wstring>& files) {
+    dockCallbacks.onCommand = [&ctx](const nlohmann::json& message) {
         if (sundeck::sync::JsonString(message, "type") == "open_file_transfers") {
             // Unverified stream windows cannot be selected as focus origins.
             OpenFileTransfers(ctx, nullptr);
             return;
         }
-        HandleUiCommand(ctx, message, files);
+        HandleUiCommand(ctx, message);
     };
     dockCallbacks.onTopOffsetChanged = [&ctx](int newTopOffset, bool persist) {
         ctx.dockTopOffset = newTopOffset;
@@ -2190,7 +1902,6 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     if (!ctx.dock->Create(instance, LocalAppDataSunDeck() / L"WebView2")) {
         sundeck::log::Log()->error("floating dock creation failed");
     }
-    (void)ApplyHotkey(ctx, ctx.hotkey);
     ctx.lanDiscovery.Start();
     ctx.sync->Start();
     if (const auto moonlightInfo = sundeck::win::FindMoonlightWindow()) {
@@ -2218,7 +1929,6 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     ctx.lanDiscovery.Stop();
     ::KillTimer(ctx.window, kFocusTimer);
     ::KillTimer(ctx.window, kDiscoveryTimer);
-    ::UnregisterHotKey(ctx.window, sundeck::win::kFileHotkeyId);
     {
         std::lock_guard lock(ctx.workersMutex);
         for (auto& worker : ctx.setupWorkers) {

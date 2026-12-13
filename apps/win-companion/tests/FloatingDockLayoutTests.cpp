@@ -40,11 +40,11 @@ TEST_CASE("ComputeDockWindowRect positions collapsed, expanded, and panel modes 
     REQUIRE(scaledPanel.y == 180);
 
     const DockMonitorMetrics scale200{0, 0, 3840, 2160, 192};
-    const auto toast200 = ComputeDockWindowRect(DockMode::ToastNotify, 44, 288, 58, scale200);
-    REQUIRE(toast200.width == 600);
-    REQUIRE(toast200.height == 116);
-    REQUIRE(toast200.x == 3840 - 24 - 576);
-    REQUIRE(toast200.y == 88);
+    const auto expanded200 = ComputeDockWindowRect(DockMode::ExpandedBar, 44, 288, 58, scale200);
+    REQUIRE(expanded200.width == 600);
+    REQUIRE(expanded200.height == 116);
+    REQUIRE(expanded200.x == 3840 - 24 - 576);
+    REQUIRE(expanded200.y == 88);
 
     // Tall panel near max topOffset gets clamped upward so it never overflows monitor bottom.
     const auto bottomClamped = ComputeDockWindowRect(DockMode::PanelOpen, 648, 328, 420, hd100);

@@ -1,13 +1,6 @@
 import type { DisplayScaleMode, KeymapMode, RemoteHostState } from '../bridge';
 import { t, type ResolvedLanguage } from '../i18n';
 
-export function formatBytes(bytes: number): string {
-  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(1)} GB`;
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
-
 export function scaleModeLabel(mode: string, lang?: ResolvedLanguage): string {
   switch (mode as DisplayScaleMode) {
     case 'auto':
@@ -62,12 +55,6 @@ export function friendlyTransferError(
   lang?: ResolvedLanguage,
 ): string {
   switch (code) {
-    case 'FILE_OFFER_EXPIRED':
-      return t('File offer expired. Please resend from Mac.', '文件已过期，请在 Mac 端重发', lang);
-    case 'FILE_OFFER_NOT_FOUND':
-      return t('Transfer token expired. Please resend from Mac.', '传输令牌已失效，请在 Mac 端重发', lang);
-    case 'FILE_OFFER_CANCELLED':
-      return t('Transfer cancelled.', '传输已取消', lang);
     case 'FILE_INSUFFICIENT_SPACE':
       return t('Not enough disk space.', '磁盘空间不足', lang);
     case 'FILE_INVALID_FILENAME':
@@ -81,21 +68,4 @@ export function friendlyTransferError(
     default:
       return fallback && fallback.length > 0 ? fallback : t('Transfer failed. Please retry.', '传输失败，请重试', lang);
   }
-}
-
-export function containsDraggedFiles(dataTransfer: DataTransfer | null): boolean {
-  return dataTransfer !== null &&
-    (dataTransfer.types.includes('Files') || dataTransfer.files.length > 0);
-}
-
-export function hasDroppedDirectory(dataTransfer: DataTransfer): boolean {
-  if (!dataTransfer.items) return false;
-  for (let i = 0; i < dataTransfer.items.length; i += 1) {
-    const item = dataTransfer.items[i] as DataTransferItem & {
-      webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
-    };
-    const entry = item.webkitGetAsEntry?.();
-    if (entry?.isDirectory) return true;
-  }
-  return false;
 }

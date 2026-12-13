@@ -16,8 +16,7 @@ namespace sundeck::win {
 
 struct SettingsWindowCallbacks {
     std::function<nlohmann::json()> buildState;
-    std::function<void(const nlohmann::json& message,
-                       const std::vector<std::wstring>& files)> onCommand;
+    std::function<void(const nlohmann::json& message)> onCommand;
 };
 
 class SettingsWindow {

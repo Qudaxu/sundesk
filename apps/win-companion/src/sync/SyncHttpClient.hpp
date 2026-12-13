@@ -13,7 +13,7 @@
 
 #include "sync/CredentialStore.hpp"
 #include "sync/FileBrowseProtocol.hpp"
-#include "sync/FileDownloadReceiver.hpp"
+#include "sync/FilePath.hpp"
 #include "sync/FsTransferProtocol.hpp"
 #include "sync/PairingUri.hpp"
 #include "sync/ProtocolMessages.hpp"
@@ -30,8 +30,6 @@ struct HttpResponse {
 
 class SyncHttpClient {
 public:
-    using Progress = std::function<void(std::uint64_t sent, std::uint64_t total)>;
-
     SyncHttpClient();
     [[nodiscard]] PairResponse Pair(const PairingTarget& target, const std::string& pin,
                                     const PairRequest& request, TlsContext& tls);
@@ -65,17 +63,6 @@ public:
                                                       const std::string& fileUrl,
                                                       const std::string& expectedSha256,
                                                       const std::string& expectedMime);
-    [[nodiscard]] FileUploadResponse UploadFile(const SyncCredentials& credentials,
-                                                const std::filesystem::path& file,
-                                                const Progress& progress = {});
-    [[nodiscard]] FileDownloadCommitResult DownloadFile(
-        const SyncCredentials& credentials,
-        const FileOffer& offer,
-        const std::filesystem::path& destinationDir,
-        const Progress& progress = {},
-        const std::atomic<bool>* cancelFlag = nullptr,
-        const DiskFreeSpaceProbe& diskProbe = {});
-
     [[nodiscard]] FsTransferReceipt FsUpload(
         const SyncCredentials& credentials, const FsUploadRequest& request,
         const std::filesystem::path& source, const TransferControl& control = {},

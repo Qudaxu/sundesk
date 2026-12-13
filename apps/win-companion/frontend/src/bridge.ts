@@ -1,39 +1,3 @@
-export interface HotkeyState {
-  enabled: boolean;
-  ctrl: boolean;
-  alt: boolean;
-  shift: boolean;
-  win: boolean;
-  key: string;
-  label: string;
-}
-
-export interface UploadItem {
-  id: string;
-  name: string;
-  saved_name?: string;
-  state: 'queued' | 'uploading' | 'complete' | 'error';
-  sent_bytes: number;
-  total_bytes: number;
-  sha256?: string | null;
-  code?: string;
-  error?: string;
-}
-
-export interface DownloadItem {
-  id: string;
-  name: string;
-  saved_name?: string;
-  saved_path?: string;
-  state: 'downloading' | 'complete' | 'error' | 'cancelled';
-  received_bytes: number;
-  total_bytes: number;
-  started_at?: number;
-  sha256?: string;
-  code?: string;
-  error?: string;
-}
-
 export interface ClipboardSummary {
   direction: 'sent' | 'received';
   mime: string;
@@ -195,7 +159,7 @@ export interface SetupStatusSummary {
   discovered_lan_macs: DiscoveredLanMac[];
 }
 
-export type DockModeName = 'hidden' | 'collapsed' | 'toast' | 'expanded' | 'panel';
+export type DockModeName = 'hidden' | 'collapsed' | 'expanded' | 'panel';
 
 export interface SundeckState {
   paired_devices: { id: string; name: string }[];
@@ -231,15 +195,11 @@ export interface SundeckState {
   moonlight_optimized: boolean;
   clipboard_paused: boolean;
   last_clipboard: ClipboardSummary | null;
-  uploads: UploadItem[];
-  downloads: DownloadItem[];
-  inbox_path: string;
   dock_enabled: boolean;
   dock_visible?: boolean;
   dock_top_offset: number;
   remote_state: RemoteHostState | null;
   remote_control_feedback: RemoteControlFeedback | null;
-  hotkey: HotkeyState;
   license: LicenseState;
   license_feedback: LicenseFeedback | null;
   onboarding_completed: boolean;
@@ -258,7 +218,6 @@ export interface SundeckState {
 
 interface WebView2Host {
   postMessage(message: unknown): void;
-  postMessageWithAdditionalObjects?(message: unknown, objects: object[]): void;
   addEventListener(event: 'message', handler: (e: { data: unknown }) => void): void;
   removeEventListener(event: 'message', handler: (e: { data: unknown }) => void): void;
 }
@@ -284,7 +243,6 @@ export const setClipboardPaused = (paused: boolean): void =>
   post({ type: 'set_clipboard_paused', paused });
 export const openFileTransfers = (): void => post({ type: 'open_file_transfers' });
 export const openMoonlight = (): void => post({ type: 'open_moonlight' });
-export const chooseFiles = (): void => post({ type: 'choose_files' });
 export const setDockEnabled = (enabled: boolean): void =>
   post({ type: 'set_dock_enabled', enabled });
 export const sendRemoteControlUpdate = (changes: RemoteControlChanges): void =>
@@ -296,18 +254,11 @@ export const switchToWindows = (): void => post({ type: 'switch_to_windows' });
 export const returnToRemote = (): void => post({ type: 'return_to_remote' });
 export const disconnectRemote = (): void => post({ type: 'disconnect_remote' });
 export const openSettingsWindow = (): void => post({ type: 'open_settings' });
-export const cancelDownload = (id: string): void =>
-  post({ type: 'cancel_download', id });
-export const openReceivedFile = (path: string): void =>
-  post({ type: 'open_received_file', path });
-export const openInboxFolder = (): void => post({ type: 'open_inbox_folder' });
 export const dockResize = (mode: DockModeName, width: number, height: number,
   areas: { right: number; top: number; width: number; height: number }[]): void =>
   post({ type: 'dock_resize', mode, width: Math.ceil(width), height: Math.ceil(height), areas });
 export const dockSetTopOffset = (offset: { top_offset?: number; delta_y?: number; persist?: boolean }): void =>
   post({ type: 'dock_set_top_offset', ...offset });
-export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
-  post({ type: 'set_hotkey', ...hotkey });
 export const chooseMoonlightPath = (): void => post({ type: 'choose_moonlight' });
 export const setMoonlightOptimized = (confirmed: boolean): void =>
   post({ type: 'set_moonlight_optimized', confirmed });
@@ -337,29 +288,10 @@ export const skipOnboardingForNow = (): void => post({ type: 'skip_onboarding_fo
 export const reopenOnboarding = (): void => post({ type: 'reopen_onboarding' });
 export const openExternalUrl = (url: string): void => post({ type: 'open_external_url', url });
 
-export function sendDroppedFiles(files: File[]): boolean {
-  const current = host();
-  if (!current?.postMessageWithAdditionalObjects || files.length === 0) return false;
-  current.postMessageWithAdditionalObjects({ type: 'upload_files' }, files);
-  return true;
-}
-
 export function onState(callback: (state: SundeckState) => void): () => void {
   const handler = (event: { data: unknown }) => {
     const envelope = event.data as { type?: string; payload?: SundeckState };
     if (envelope?.type === 'state' && envelope.payload) callback(envelope.payload);
-  };
-  const current = host();
-  current?.addEventListener('message', handler);
-  return () => current?.removeEventListener('message', handler);
-}
-
-export function onDockFileToast(callback: (item: DownloadItem) => void): () => void {
-  const handler = (event: { data: unknown }) => {
-    const envelope = event.data as { type?: string; item?: DownloadItem };
-    if (envelope?.type === 'dock_file_toast' && envelope.item) {
-      callback(envelope.item);
-    }
   };
   const current = host();
   current?.addEventListener('message', handler);
@@ -391,21 +323,6 @@ export const browserPreviewState: SundeckState = {
   moonlight_optimized: true,
   clipboard_paused: false,
   last_clipboard: { direction: 'received', mime: 'image/png', size_bytes: 420150, timestamp: 1732500005 },
-  uploads: [],
-  downloads: [
-    {
-      id: '550e8400-e29b-41d4-a716-446655440010',
-      name: 'Design Spec v2.pdf',
-      saved_name: 'Design Spec v2.pdf',
-      saved_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox\\Design Spec v2.pdf',
-      state: 'complete',
-      received_bytes: 5242880,
-      total_bytes: 5242880,
-      started_at: 1732500010,
-      sha256: 'b'.repeat(64),
-    },
-  ],
-  inbox_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox',
   dock_enabled: true,
   dock_top_offset: 44,
   remote_state: {
@@ -448,7 +365,6 @@ export const browserPreviewState: SundeckState = {
     },
   },
   remote_control_feedback: null,
-  hotkey: { enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U', label: 'Ctrl+Alt+U' },
   license: {
     status: 'unknown',
     tier: 'unknown',

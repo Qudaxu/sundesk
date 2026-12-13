@@ -198,22 +198,6 @@ void ValidateRemoteControlField(std::string_view field) {
     if (!allowed.contains(field)) BadMessage("invalid remote control field");
 }
 
-void ValidateDownloadUrl(std::string_view url, std::string_view transferId) {
-    static const std::regex pattern(
-        "^/api/v1/files/download/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
-    if (!std::regex_match(url.begin(), url.end(), pattern)) {
-        BadMessage("invalid download_url format");
-    }
-    const auto prefix = std::string_view("/api/v1/files/download/");
-    const auto suffix = url.substr(prefix.size());
-    if (suffix.size() != transferId.size()) BadMessage("download_url transfer_id mismatch");
-    for (std::size_t i = 0; i < suffix.size(); ++i) {
-        const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(suffix[i])));
-        const char b = static_cast<char>(std::tolower(static_cast<unsigned char>(transferId[i])));
-        if (a != b) BadMessage("download_url transfer_id mismatch");
-    }
-}
-
 std::vector<std::string> UniqueStringArray(const Json& value, std::string_view key,
                                            std::size_t minLen, std::size_t maxLen) {
     const auto& arr = Field(value, key, Json::value_t::array);
@@ -474,14 +458,6 @@ Json ToJson(const BlobUploadResponse& value) {
     return result;
 }
 
-Json ToJson(const FileUploadResponse& value) {
-    Json result = {{"ok", true}, {"file_id", value.file_id}, {"saved_name", value.saved_name},
-                   {"saved_path", value.saved_path}, {"size_bytes", value.size_bytes},
-                   {"sha256", value.sha256}};
-    (void)FileUploadResponseFromJson(result);
-    return result;
-}
-
 Json ToJson(const ErrorDetail& value) {
     Json result = {{"code", value.code}, {"message", value.message}, {"retryable", value.retryable}};
     if (value.details) result["details"] = *value.details;
@@ -624,18 +600,6 @@ BlobUploadResponse BlobUploadResponseFromJson(const Json& value) {
     result.size_bytes = Unsigned(value, "size_bytes", 1, 10485760);
     result.expires_at = Timestamp(value, "expires_at");
     ValidateBlobUrl(result.file_url, result.sha256);
-    return result;
-}
-
-FileUploadResponse FileUploadResponseFromJson(const Json& value) {
-    KeysExactly(value, {"ok", "file_id", "saved_name", "saved_path", "size_bytes", "sha256"});
-    if (!Boolean(value, "ok")) BadMessage("invalid file upload response");
-    FileUploadResponse result;
-    result.file_id = UuidField(value, "file_id");
-    result.saved_name = String(value, "saved_name", 1, 255);
-    result.saved_path = String(value, "saved_path", 1, 1024);
-    result.size_bytes = Unsigned(value, "size_bytes");
-    result.sha256 = Digest(value);
     return result;
 }
 
@@ -792,93 +756,6 @@ RemoteStateSync RemoteStateSyncFromJson(const Json& value) {
         }
     }
     return result;
-}
-
-Json ToJson(const FileOffer& value) {
-    Json result = {
-        {"type", "file_offer"},
-        {"transfer_id", value.transfer_id},
-        {"file_name", value.file_name},
-        {"size_bytes", value.size_bytes},
-        {"sha256", value.sha256},
-        {"mime", value.mime ? Json(*value.mime) : Json(nullptr)},
-        {"download_url", value.download_url},
-        {"expires_at", value.expires_at},
-        {"timestamp", value.timestamp},
-        {"auto_accept_hint", value.auto_accept_hint}
-    };
-    if (value.origin_device_id) result["origin_device_id"] = *value.origin_device_id;
-    (void)FileOfferFromJson(result);
-    return result;
-}
-
-FileOffer FileOfferFromJson(const Json& value) {
-    KeysExactly(value,
-                {"type", "transfer_id", "file_name", "size_bytes", "sha256",
-                 "download_url", "expires_at", "timestamp"},
-                {"mime", "origin_device_id", "auto_accept_hint"});
-    if (String(value, "type", 1, 32) != "file_offer") BadMessage("invalid file_offer type");
-    FileOffer offer;
-    offer.transfer_id = UuidField(value, "transfer_id");
-    offer.file_name = String(value, "file_name", 1, 255);
-    offer.size_bytes = Unsigned(value, "size_bytes", 0, kMaxFileTransferBytes);
-    offer.sha256 = Digest(value);
-    offer.mime = OptionalString(value, "mime", 1, 128);
-    offer.download_url = String(value, "download_url", 59, 64);
-    ValidateDownloadUrl(offer.download_url, offer.transfer_id);
-    offer.expires_at = Timestamp(value, "expires_at");
-    offer.timestamp = Timestamp(value);
-    if (value.contains("origin_device_id")) offer.origin_device_id = UuidField(value, "origin_device_id");
-    if (value.contains("auto_accept_hint")) offer.auto_accept_hint = Boolean(value, "auto_accept_hint");
-    return offer;
-}
-
-Json ToJson(const FileTransferAck& value) {
-    Json result = {
-        {"type", "file_transfer_ack"},
-        {"transfer_id", value.transfer_id},
-        {"status", value.status},
-        {"timestamp", value.timestamp},
-        {"error", value.error ? ToJson(*value.error) : Json(nullptr)}
-    };
-    if (value.transferred_bytes) result["transferred_bytes"] = *value.transferred_bytes;
-    if (value.total_bytes) result["total_bytes"] = *value.total_bytes;
-    if (value.saved_name) result["saved_name"] = *value.saved_name;
-    (void)FileTransferAckFromJson(result);
-    return result;
-}
-
-FileTransferAck FileTransferAckFromJson(const Json& value) {
-    KeysExactly(value, {"type", "transfer_id", "status", "timestamp"},
-                {"transferred_bytes", "total_bytes", "saved_name", "error"});
-    if (String(value, "type", 1, 32) != "file_transfer_ack") BadMessage("invalid file_transfer_ack type");
-    FileTransferAck ack;
-    ack.transfer_id = UuidField(value, "transfer_id");
-    ack.status = String(value, "status", 1, 16);
-    static const std::set<std::string_view> statuses = {
-        "accepted", "downloading", "completed", "rejected", "failed", "cancelled"};
-    if (!statuses.contains(ack.status)) BadMessage("invalid file_transfer_ack status");
-    ack.timestamp = Timestamp(value);
-    if (value.contains("transferred_bytes")) {
-        ack.transferred_bytes = Unsigned(value, "transferred_bytes", 0, kMaxFileTransferBytes);
-    }
-    if (value.contains("total_bytes")) {
-        ack.total_bytes = Unsigned(value, "total_bytes", 0, kMaxFileTransferBytes);
-    }
-    ack.saved_name = OptionalString(value, "saved_name", 1, 255);
-    if (value.contains("error") && !value.at("error").is_null()) {
-        ack.error = ErrorDetailFromJson(value.at("error"));
-    }
-    if ((ack.status == "rejected" || ack.status == "failed") && !ack.error) {
-        BadMessage("rejected/failed file_transfer_ack requires error");
-    }
-    if (ack.status == "downloading" && (!ack.transferred_bytes || !ack.total_bytes)) {
-        BadMessage("downloading file_transfer_ack requires transferred_bytes and total_bytes");
-    }
-    if (ack.status == "completed" && (!ack.saved_name || ack.error.has_value())) {
-        BadMessage("completed file_transfer_ack requires saved_name and null error");
-    }
-    return ack;
 }
 
 }  // namespace sundeck::sync

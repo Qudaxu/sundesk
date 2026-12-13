@@ -8,13 +8,6 @@ export function activationReviewId(state: SundeckState, legacy?: LegacyLicenseRe
   ]);
 }
 
-export function fileSendAvailability(state: SundeckState): 'available' | 'expired' | 'unavailable' {
-  if (!state.paired || state.sync_state !== 'connected') return 'unavailable';
-  if (state.license.tier === 'expired') return 'expired';
-  if (state.license.tier !== 'unknown' && state.license.capabilities.file_upload) return 'available';
-  return 'unavailable';
-}
-
 export function hostEntitlementLabel(
   state: SundeckState, t: (english: string, chinese: string) => string,
 ): string {

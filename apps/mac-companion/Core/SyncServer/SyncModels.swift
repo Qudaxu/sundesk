@@ -13,10 +13,6 @@ public enum SyncProtocolConstants {
     public static let maxBlobStoreTotalBytes = 67_108_864
     public static let maxUploadFileBytes: UInt64 = 4_294_967_296
     public static let maxDownloadFileBytes: UInt64 = 4_294_967_296
-    public static let fileOfferTTLSeconds: TimeInterval = 300
-    public static let fileDownloadChunkBytes = 65_536
-    public static let fileOfferSweepIntervalSeconds: TimeInterval = 60
-    public static let maxDownloadRetries = 2
     public static let wsPingIntervalSeconds: TimeInterval = 25
     public static let wsPongTimeoutSeconds: TimeInterval = 60
     public static let maxWebSocketFrameBytes = 2_097_152
@@ -885,206 +881,6 @@ public struct RemoteStateSync: Codable, Equatable, Sendable {
     }
 }
 
-public struct FileOffer: Codable, Equatable, Sendable {
-    public let type: String
-    public let transferId: String
-    public let fileName: String
-    public let sizeBytes: UInt64
-    public let sha256: String
-    public let mime: String?
-    public let downloadURL: String
-    public let expiresAt: Int64
-    public let timestamp: Int64
-    public let originDeviceId: String?
-    public let autoAcceptHint: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case type
-        case transferId = "transfer_id"
-        case fileName = "file_name"
-        case sizeBytes = "size_bytes"
-        case sha256
-        case mime
-        case downloadURL = "download_url"
-        case expiresAt = "expires_at"
-        case timestamp
-        case originDeviceId = "origin_device_id"
-        case autoAcceptHint = "auto_accept_hint"
-    }
-
-    public init(
-        transferId: String = UUID().uuidString.lowercased(),
-        fileName: String,
-        sizeBytes: UInt64,
-        sha256: String,
-        mime: String? = "application/octet-stream",
-        downloadURL: String? = nil,
-        expiresAt: Int64,
-        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
-        originDeviceId: String? = nil,
-        autoAcceptHint: Bool = true
-    ) {
-        let lowerId = transferId.lowercased()
-        self.type = "file_offer"
-        self.transferId = lowerId
-        self.fileName = fileName
-        self.sizeBytes = sizeBytes
-        self.sha256 = sha256.lowercased()
-        self.mime = mime
-        self.downloadURL = downloadURL ?? "/api/v1/files/download/\(lowerId)"
-        self.expiresAt = expiresAt
-        self.timestamp = timestamp
-        self.originDeviceId = originDeviceId
-        self.autoAcceptHint = autoAcceptHint
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.type = try container.decode(String.self, forKey: .type)
-        self.transferId = try container.decode(String.self, forKey: .transferId)
-        self.fileName = try container.decode(String.self, forKey: .fileName)
-        self.sizeBytes = try container.decode(UInt64.self, forKey: .sizeBytes)
-        self.sha256 = try container.decode(String.self, forKey: .sha256)
-        self.mime = try container.decodeIfPresent(String.self, forKey: .mime)
-        self.downloadURL = try container.decode(String.self, forKey: .downloadURL)
-        self.expiresAt = try container.decode(Int64.self, forKey: .expiresAt)
-        self.timestamp = try container.decode(Int64.self, forKey: .timestamp)
-        self.originDeviceId = try container.decodeIfPresent(String.self, forKey: .originDeviceId)
-        self.autoAcceptHint = try container.decodeIfPresent(Bool.self, forKey: .autoAcceptHint) ?? true
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(type, forKey: .type)
-        try container.encode(transferId, forKey: .transferId)
-        try container.encode(fileName, forKey: .fileName)
-        try container.encode(sizeBytes, forKey: .sizeBytes)
-        try container.encode(sha256, forKey: .sha256)
-        if let mime, !mime.isEmpty {
-            try container.encode(mime, forKey: .mime)
-        } else {
-            try container.encodeNil(forKey: .mime)
-        }
-        try container.encode(downloadURL, forKey: .downloadURL)
-        try container.encode(expiresAt, forKey: .expiresAt)
-        try container.encode(timestamp, forKey: .timestamp)
-        try container.encodeIfPresent(originDeviceId, forKey: .originDeviceId)
-        try container.encode(autoAcceptHint, forKey: .autoAcceptHint)
-    }
-}
-
-public enum FileTransferAckStatus: String, Codable, Sendable {
-    case accepted
-    case downloading
-    case completed
-    case rejected
-    case failed
-    case cancelled
-}
-
-public struct FileTransferAck: Codable, Equatable, Sendable {
-    public let type: String
-    public let transferId: String
-    public let status: FileTransferAckStatus
-    public let transferredBytes: UInt64?
-    public let totalBytes: UInt64?
-    public let savedName: String?
-    public let timestamp: Int64
-    public let error: IPCErrorDetail?
-
-    enum CodingKeys: String, CodingKey {
-        case type
-        case transferId = "transfer_id"
-        case status
-        case transferredBytes = "transferred_bytes"
-        case totalBytes = "total_bytes"
-        case savedName = "saved_name"
-        case timestamp
-        case error
-    }
-
-    public init(
-        transferId: String,
-        status: FileTransferAckStatus,
-        transferredBytes: UInt64? = nil,
-        totalBytes: UInt64? = nil,
-        savedName: String? = nil,
-        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
-        error: IPCErrorDetail? = nil
-    ) {
-        self.type = "file_transfer_ack"
-        self.transferId = transferId
-        self.status = status
-        self.transferredBytes = transferredBytes
-        self.totalBytes = totalBytes
-        self.savedName = savedName
-        self.timestamp = timestamp
-        self.error = error
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(type, forKey: .type)
-        try container.encode(transferId, forKey: .transferId)
-        try container.encode(status, forKey: .status)
-        try container.encodeIfPresent(transferredBytes, forKey: .transferredBytes)
-        try container.encodeIfPresent(totalBytes, forKey: .totalBytes)
-        try container.encodeIfPresent(savedName, forKey: .savedName)
-        try container.encode(timestamp, forKey: .timestamp)
-        if let error {
-            try container.encode(error, forKey: .error)
-        } else {
-            try container.encodeNil(forKey: .error)
-        }
-    }
-}
-
-public enum OutgoingFileTransferPhase: String, Codable, Equatable, Sendable {
-    case hashing
-    case offered
-    case streaming
-    case completed
-    case cancelled
-    case expired
-    case failed
-}
-
-public struct OutgoingFileTransferRecord: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let fileName: String
-    public let sizeBytes: UInt64
-    public var transferredBytes: UInt64
-    public var phase: OutgoingFileTransferPhase
-    public var savedName: String?
-    public var errorMessage: String?
-    public let createdAt: Date
-
-    public init(
-        id: String,
-        fileName: String,
-        sizeBytes: UInt64,
-        transferredBytes: UInt64 = 0,
-        phase: OutgoingFileTransferPhase,
-        savedName: String? = nil,
-        errorMessage: String? = nil,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.fileName = fileName
-        self.sizeBytes = sizeBytes
-        self.transferredBytes = transferredBytes
-        self.phase = phase
-        self.savedName = savedName
-        self.errorMessage = errorMessage
-        self.createdAt = createdAt
-    }
-
-    public var progressFraction: Double {
-        guard sizeBytes > 0 else { return phase == .completed ? 1.0 : 0.0 }
-        return min(1.0, Double(transferredBytes) / Double(sizeBytes))
-    }
-}
-
 public struct SessionIntent: Encodable, Equatable, Sendable {
     public let serverId: String
     public let clientId: String
@@ -1140,8 +936,6 @@ public enum ClipboardWSMessage: Equatable, Sendable {
     case sessionIntent(SessionIntent)
     case remoteControlRequest(RemoteControlRequest)
     case remoteStateSync(RemoteStateSync)
-    case fileOffer(FileOffer)
-    case fileTransferAck(FileTransferAck)
 
     public func encode() throws -> Data {
         let encoder = JSONEncoder()
@@ -1156,8 +950,6 @@ public enum ClipboardWSMessage: Equatable, Sendable {
         case .sessionIntent(let msg): return try encoder.encode(msg)
         case .remoteControlRequest(let msg): return try encoder.encode(msg)
         case .remoteStateSync(let msg): return try encoder.encode(msg)
-        case .fileOffer(let msg): return try encoder.encode(msg)
-        case .fileTransferAck(let msg): return try encoder.encode(msg)
         }
     }
 
@@ -1338,96 +1130,6 @@ public enum ClipboardWSMessage: Equatable, Sendable {
             }
             return .remoteStateSync(decoded)
 
-        case "file_offer":
-            try rejectUnknownKeys(dict, allowed: [
-                "type", "transfer_id", "file_name", "size_bytes", "sha256",
-                "mime", "download_url", "expires_at", "timestamp", "origin_device_id", "auto_accept_hint"
-            ])
-            let transferId = try requireUUID(dict, key: "transfer_id")
-            guard let fileName = dict["file_name"] as? String, (1...255).contains(fileName.utf8.count) else {
-                throw SyncProtocolError(code: .fileInvalidFilename, message: "Field 'file_name' must be 1..255 UTF-8 bytes.")
-            }
-            let sizeBytes = try requireUInt64(dict, key: "size_bytes", min: 0, max: SyncProtocolConstants.maxDownloadFileBytes)
-            let sha = try requireSHA256(dict, key: "sha256")
-            guard let downloadURL = dict["download_url"] as? String,
-                  downloadURL.hasPrefix("/api/v1/files/download/"),
-                  SyncValidation.isValidUUID(String(downloadURL.dropFirst("/api/v1/files/download/".count))) else {
-                throw SyncProtocolError(code: .protoBadRequest, message: "Invalid 'download_url' format.")
-            }
-            let expiresAt = try requireNonNegativeInt64(dict, key: "expires_at")
-            let ts = try requireNonNegativeInt64(dict, key: "timestamp")
-            let origin = try optionalUUID(dict, key: "origin_device_id")
-            var mime: String? = nil
-            if let rawMime = dict["mime"], !(rawMime is NSNull) {
-                guard let m = rawMime as? String, (1...128).contains(m.count) else {
-                    throw SyncProtocolError(code: .protoBadRequest, message: "Field 'mime' must be 1..128 characters.")
-                }
-                mime = m
-            }
-            let autoAccept = (dict["auto_accept_hint"] as? Bool) ?? true
-            return .fileOffer(FileOffer(
-                transferId: transferId,
-                fileName: fileName,
-                sizeBytes: sizeBytes,
-                sha256: sha,
-                mime: mime,
-                downloadURL: downloadURL,
-                expiresAt: expiresAt,
-                timestamp: ts,
-                originDeviceId: origin,
-                autoAcceptHint: autoAccept
-            ))
-
-        case "file_transfer_ack":
-            try rejectUnknownKeys(dict, allowed: [
-                "type", "transfer_id", "status", "transferred_bytes", "total_bytes",
-                "saved_name", "timestamp", "error"
-            ])
-            let transferId = try requireUUID(dict, key: "transfer_id")
-            guard let statusRaw = dict["status"] as? String,
-                  let status = FileTransferAckStatus(rawValue: statusRaw) else {
-                throw SyncProtocolError(code: .protoBadRequest, message: "Invalid 'status' in file_transfer_ack.")
-            }
-            let ts = try requireNonNegativeInt64(dict, key: "timestamp")
-            var transferred: UInt64? = nil
-            if dict["transferred_bytes"] != nil {
-                transferred = try requireUInt64(dict, key: "transferred_bytes", min: 0, max: SyncProtocolConstants.maxDownloadFileBytes)
-            }
-            var total: UInt64? = nil
-            if dict["total_bytes"] != nil {
-                total = try requireUInt64(dict, key: "total_bytes", min: 0, max: SyncProtocolConstants.maxDownloadFileBytes)
-            }
-            var savedName: String? = nil
-            if let rawSaved = dict["saved_name"], !(rawSaved is NSNull) {
-                guard let s = rawSaved as? String, (1...255).contains(s.utf8.count) else {
-                    throw SyncProtocolError(code: .fileInvalidFilename, message: "Field 'saved_name' must be 1..255 UTF-8 bytes.")
-                }
-                savedName = s
-            }
-            var detail: IPCErrorDetail? = nil
-            if let rawError = dict["error"], !(rawError is NSNull) {
-                let errData = try JSONSerialization.data(withJSONObject: rawError, options: [])
-                detail = try JSONDecoder().decode(IPCErrorDetail.self, from: errData)
-            }
-            if (status == .rejected || status == .failed) && detail == nil {
-                throw SyncProtocolError(code: .protoBadRequest, message: "file_transfer_ack '\(status.rawValue)' requires 'error'.")
-            }
-            if status == .downloading && (transferred == nil || total == nil) {
-                throw SyncProtocolError(code: .protoBadRequest, message: "file_transfer_ack 'downloading' requires 'transferred_bytes' and 'total_bytes'.")
-            }
-            if status == .completed && (savedName == nil || detail != nil) {
-                throw SyncProtocolError(code: .protoBadRequest, message: "file_transfer_ack 'completed' requires 'saved_name' and null 'error'.")
-            }
-            return .fileTransferAck(FileTransferAck(
-                transferId: transferId,
-                status: status,
-                transferredBytes: transferred,
-                totalBytes: total,
-                savedName: savedName,
-                timestamp: ts,
-                error: detail
-            ))
-
         default:
             throw SyncProtocolError(code: .protoBadRequest, message: "Unsupported WebSocket frame type '\(type)'.")
         }
@@ -1490,23 +1192,6 @@ public enum ClipboardWSMessage: Equatable, Sendable {
         return val
     }
 
-    private static func requireUInt64(_ dict: [String: Any], key: String, min: UInt64, max: UInt64) throws -> UInt64 {
-        guard let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
-            throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' must be an unsigned integer.")
-        }
-        let signed = num.int64Value
-        guard signed >= 0 else {
-            throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' must be >= 0.")
-        }
-        let val = num.uint64Value
-        guard val >= min && val <= max else {
-            if key == "size_bytes" && val > max {
-                throw SyncProtocolError(code: .fileTooLarge, message: "File exceeds 4 GiB limit.")
-            }
-            throw SyncProtocolError(code: .protoBadRequest, message: "Field '\(key)' out of range [\(min), \(max)].")
-        }
-        return val
-    }
 }
 
 public struct BlobUploadResponse: Codable, Equatable, Sendable {
@@ -1533,33 +1218,6 @@ public struct BlobUploadResponse: Codable, Equatable, Sendable {
         self.mime = mime
         self.sizeBytes = sizeBytes
         self.expiresAt = expiresAt
-    }
-}
-
-public struct FileUploadResponse: Codable, Equatable, Sendable {
-    public let ok: Bool
-    public let fileId: String
-    public let savedName: String
-    public let savedPath: String
-    public let sizeBytes: UInt64
-    public let sha256: String
-
-    enum CodingKeys: String, CodingKey {
-        case ok
-        case fileId = "file_id"
-        case savedName = "saved_name"
-        case savedPath = "saved_path"
-        case sizeBytes = "size_bytes"
-        case sha256
-    }
-
-    public init(fileId: String, savedName: String, savedPath: String, sizeBytes: UInt64, sha256: String) {
-        self.ok = true
-        self.fileId = fileId
-        self.savedName = savedName
-        self.savedPath = savedPath
-        self.sizeBytes = sizeBytes
-        self.sha256 = sha256
     }
 }
 
@@ -1649,6 +1307,7 @@ public struct SyncLicenseInfo: Equatable, Sendable {
 public struct SyncServerConfig: Codable, Equatable, Sendable {
     public var listenPort: UInt16
     public var clipboardSyncEnabled: Bool
+    // Preserve legacy config fields across saves so paired rollback can reuse the selected inbox.
     public var notifyOnFileReceived: Bool
     public var revealInFinder: Bool
     public var inboxPath: String
@@ -1727,31 +1386,6 @@ public enum SyncServerConfigStore {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
         _ = Darwin.rename(tmp.path, url.path)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-}
-
-public struct ReceivedFileRecord: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let savedName: String
-    public let savedPath: String
-    public let sizeBytes: UInt64
-    public let sha256: String
-    public let receivedAt: Date
-
-    public init(
-        id: String,
-        savedName: String,
-        savedPath: String,
-        sizeBytes: UInt64,
-        sha256: String,
-        receivedAt: Date = Date()
-    ) {
-        self.id = id
-        self.savedName = savedName
-        self.savedPath = savedPath
-        self.sizeBytes = sizeBytes
-        self.sha256 = sha256
-        self.receivedAt = receivedAt
     }
 }
 
@@ -1844,9 +1478,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
     public var pinExpiresAt: Date?
     public var pairingLockedUntil: Date?
     public var candidateAddresses: [CandidateNetworkAddress]
-    public var recentFiles: [ReceivedFileRecord]
-    public var outgoingFiles: [OutgoingFileTransferRecord]
-    public var inboxPath: String
+    public var fileTransferClientIds: Set<String>
 
     public init(
         isListening: Bool = false,
@@ -1865,9 +1497,7 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         pinExpiresAt: Date? = nil,
         pairingLockedUntil: Date? = nil,
         candidateAddresses: [CandidateNetworkAddress] = [],
-        recentFiles: [ReceivedFileRecord] = [],
-        outgoingFiles: [OutgoingFileTransferRecord] = [],
-        inboxPath: String = SyncServerConfig.defaultInboxURL().path
+        fileTransferClientIds: Set<String> = []
     ) {
         self.isListening = isListening
         self.listenPort = listenPort
@@ -1885,8 +1515,6 @@ public struct SyncServerSnapshot: Equatable, Sendable {
         self.pinExpiresAt = pinExpiresAt
         self.pairingLockedUntil = pairingLockedUntil
         self.candidateAddresses = candidateAddresses
-        self.recentFiles = recentFiles
-        self.outgoingFiles = outgoingFiles
-        self.inboxPath = inboxPath
+        self.fileTransferClientIds = fileTransferClientIds
     }
 }
