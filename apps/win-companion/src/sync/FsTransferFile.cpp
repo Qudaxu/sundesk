@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <utility>
@@ -14,6 +15,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <ktmw32.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -39,6 +41,16 @@ namespace fs = std::filesystem;
 [[noreturn]] void SourceChanged() {
     throw SyncError("FS_SOURCE_CHANGED", "The selected local source changed. Refresh the selection.", 409);
 }
+
+[[noreturn]] void OverwriteUnavailable() {
+    throw SyncError("LOCAL_FS_OVERWRITE_UNAVAILABLE", "Safe replacement is unavailable for this local folder.");
+}
+
+#ifdef _WIN32
+[[noreturn]] void DestinationChanged() {
+    throw SyncError("FS_CONFLICT", "The reviewed destination changed or cannot be replaced. Review it again.", 409);
+}
+#endif
 
 std::string TempName() {
     std::array<unsigned char, 16> random{};
@@ -207,19 +219,24 @@ void DeleteTemp(NativeHandle file, const Directory&, const fs::path&) noexcept {
     SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
 }
 
-bool RenameExclusively(NativeHandle file, const Directory& directory,
-                       const fs::path&, const fs::path& target) {
+DWORD RenameWindowsFileExclusively(NativeHandle file, HANDLE root, const fs::path& target) {
     const auto length = target.native().size() * sizeof(wchar_t);
     const auto total = sizeof(FILE_RENAME_INFO) + length;
     auto storage = std::make_unique<std::byte[]>(total);
     auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.get());
     info->ReplaceIfExists = FALSE;
-    info->RootDirectory = directory.get();
+    info->RootDirectory = root;
     info->FileNameLength = static_cast<DWORD>(length);
     std::memcpy(info->FileName, target.c_str(), length);
     if (SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(total)))
-        return true;
-    const DWORD error = GetLastError();
+        return ERROR_SUCCESS;
+    return GetLastError();
+}
+
+bool RenameExclusively(NativeHandle file, const Directory& directory,
+                       const fs::path&, const fs::path& target) {
+    const auto error = RenameWindowsFileExclusively(file, directory.get(), target);
+    if (error == ERROR_SUCCESS) return true;
     if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return false;
     // Some filesystems report access denied for an existing directory or reparse point.
     if (error == ERROR_ACCESS_DENIED &&
@@ -227,6 +244,138 @@ bool RenameExclusively(NativeHandle file, const Directory& directory,
     if (error == ERROR_DISK_FULL) InsufficientSpace();
     IoError();
 }
+
+template<typename Function>
+Function TransactionFunction(HMODULE library, const char* name) {
+    return library ? std::bit_cast<Function>(GetProcAddress(library, name)) : nullptr;
+}
+
+struct TransactionApi {
+    const HMODULE manager = LoadLibraryExW(L"KtmW32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const decltype(&CreateTransaction) create =
+        TransactionFunction<decltype(&CreateTransaction)>(manager, "CreateTransaction");
+    const decltype(&CommitTransaction) commit =
+        TransactionFunction<decltype(&CommitTransaction)>(manager, "CommitTransaction");
+    const decltype(&RollbackTransaction) rollback =
+        TransactionFunction<decltype(&RollbackTransaction)>(manager, "RollbackTransaction");
+    const decltype(&CreateFileTransactedW) open = TransactionFunction<decltype(&CreateFileTransactedW)>(
+        GetModuleHandleW(L"Kernel32.dll"), "CreateFileTransactedW");
+    ~TransactionApi() { if (manager) FreeLibrary(manager); }
+};
+
+const TransactionApi& LoadTransactionApi() {
+    static const TransactionApi api;
+    return api;
+}
+
+fs::path VolumePath(HANDLE file) {
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()),
+                                                  VOLUME_NAME_GUID | FILE_NAME_NORMALIZED);
+    if (length == 0 || length >= path.size()) return {};
+    path.resize(length);
+    return fs::path(std::move(path));
+}
+
+[[noreturn]] void TransactionFailure(DWORD error) {
+    if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) InsufficientSpace();
+    if (error == ERROR_CALL_NOT_IMPLEMENTED || error == ERROR_INVALID_FUNCTION ||
+        error == ERROR_NOT_SUPPORTED || error == ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE ||
+        error == ERROR_RM_NOT_ACTIVE || error == ERROR_EFS_NOT_ALLOWED_IN_TRANSACTION)
+        OverwriteUnavailable();
+    IoError();
+}
+
+[[noreturn]] void TargetOperationFailed(DWORD error) {
+    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ||
+        error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_ACCESS_DENIED ||
+        error == ERROR_SHARING_VIOLATION || error == ERROR_TRANSACTIONAL_CONFLICT)
+        DestinationChanged();
+    TransactionFailure(error);
+}
+
+class DownloadTransaction {
+public:
+    explicit DownloadTransaction(const Directory& directory) {
+        std::array<wchar_t, 16> fileSystem{};
+        DWORD flags = 0;
+        if (!GetVolumeInformationByHandleW(directory.get(), nullptr, 0, nullptr, nullptr, &flags,
+                                           fileSystem.data(), static_cast<DWORD>(fileSystem.size())) ||
+            !(flags & FILE_SUPPORTS_TRANSACTIONS) || std::wstring_view(fileSystem.data()) != L"NTFS" ||
+            !api_.create || !api_.commit || !api_.rollback || !api_.open)
+            OverwriteUnavailable();
+
+        // Use the pinned volume's GUID path so a drive-letter reassignment cannot redirect TxF.
+        path_ = VolumePath(directory.get());
+        if (path_.empty()) OverwriteUnavailable();
+        transaction_ = Handle(api_.create(nullptr, nullptr, TRANSACTION_DO_NOT_PROMOTE, 0, 0, 0, nullptr));
+        if (!transaction_) OverwriteUnavailable();
+    }
+    ~DownloadTransaction() { if (!committed_ && transaction_) api_.rollback(transaction_.get()); }
+    DownloadTransaction(const DownloadTransaction&) = delete;
+    DownloadTransaction& operator=(const DownloadTransaction&) = delete;
+
+    Handle CreateStage(const fs::path& name) const {
+        auto file = Open(path_ / name, CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+        if (!file) TransactionFailure(GetLastError());
+        return file;
+    }
+
+    void StageReplacement(NativeHandle staged, const fs::path& target, std::string_view revision) const {
+        const auto destination = path_ / target;
+        auto old = Open(destination, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+        if (!old) TargetOperationFailed(GetLastError());
+
+        FILE_BASIC_INFO basic{};
+        BY_HANDLE_FILE_INFORMATION identity{};
+        if (GetFileType(old.get()) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandleEx(old.get(), FileBasicInfo, &basic, sizeof(basic)) ||
+            !GetFileInformationByHandle(old.get(), &identity) ||
+            (basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE |
+                                     FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0 ||
+            identity.nNumberOfLinks != 1)
+            DestinationChanged();
+
+        // An 8.3 alias can disappear with the old file, even though the spelling that was
+        // reviewed differs from the name being removed. Require the resolved name to match.
+        const auto resolved = VolumePath(old.get());
+        if (resolved.empty() ||
+            CompareStringOrdinal(resolved.c_str(), -1, destination.c_str(), -1, TRUE) != CSTR_EQUAL)
+            DestinationChanged();
+        const auto fileIndex = (std::uint64_t{identity.nFileIndexHigh} << 32) | identity.nFileIndexLow;
+        if (fileIndex == 0 || revision != WindowsFileRevision(fileIndex, basic.CreationTime.QuadPart,
+                                                             basic.ChangeTime.QuadPart, basic.LastWriteTime.QuadPart))
+            DestinationChanged();
+
+        const auto backup = path_ / PathFromUtf8(TempName());
+        auto error = RenameWindowsFileExclusively(old.get(), nullptr, backup);
+        if (error != ERROR_SUCCESS) TargetOperationFailed(error);
+        error = RenameWindowsFileExclusively(staged, nullptr, destination);
+        if (error != ERROR_SUCCESS) TargetOperationFailed(error);
+        FILE_DISPOSITION_INFO remove{TRUE};
+        if (!SetFileInformationByHandle(old.get(), FileDispositionInfo, &remove, sizeof(remove)))
+            TargetOperationFailed(GetLastError());
+    }
+
+    void Commit() {
+        if (!api_.commit(transaction_.get())) TransactionFailure(GetLastError());
+        committed_ = true;
+    }
+
+private:
+    Handle Open(const fs::path& path, DWORD disposition, DWORD flags) const {
+        // A TxF writer acquires an exclusive transactional lock when opened for modification.
+        // Zero share access also excludes existing read and write mappings and handles.
+        return Handle(api_.open(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, disposition,
+                                flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr,
+                                transaction_.get(), nullptr, nullptr));
+    }
+
+    const TransactionApi& api_ = LoadTransactionApi();
+    fs::path path_;
+    Handle transaction_;
+    bool committed_ = false;
+};
 
 #else
 
@@ -377,11 +526,35 @@ void FsUploadFile::CheckUnchanged() const {
 #endif
 }
 
+bool CanSafelyOverwrite(const fs::path& directory) {
+#ifdef _WIN32
+    try {
+        const Directory pinned(directory);
+        const DownloadTransaction transaction(pinned);
+        const auto stage = transaction.CreateStage(PathFromUtf8(TempName()));
+        return static_cast<bool>(stage);
+    } catch (const SyncError&) {
+        return false;
+    }
+#else
+    (void)directory;
+    return false;
+#endif
+}
+
 struct FsDownloadFile::State {
     State(const fs::path& destination, std::string_view requestedName, std::uint64_t expected,
-          const DiskFreeSpaceProbe& diskProbe)
+          const DiskFreeSpaceProbe& diskProbe, std::optional<std::string_view> revision)
         : name(SanitizeWindowsFilename(requestedName)), directory(destination), temporary(PathFromUtf8(TempName())),
           expectedSize(expected) {
+        if (revision) {
+#ifdef _WIN32
+            if (revision->empty() || name != requestedName) DestinationChanged();
+            overwriteRevision = *revision;
+#else
+            OverwriteUnavailable();
+#endif
+        }
         std::optional<std::uint64_t> available;
         if (diskProbe) {
             available = diskProbe(directory.displayPath);
@@ -395,14 +568,30 @@ struct FsDownloadFile::State {
             if (!error) available = usage.available;
         }
         if (available && *available < expectedSize) InsufficientSpace();
+#ifdef _WIN32
+        if (revision) {
+            transaction.emplace(directory);
+            file = transaction->CreateStage(temporary);
+            return;
+        }
+#endif
         file = OpenTemp(directory, temporary);
     }
 
-    ~State() { if (file && !committed) DeleteTemp(file.get(), directory, temporary); }
+    ~State() {
+#ifdef _WIN32
+        if (transaction) return;  // The file handle closes before the volume rolls back the stage.
+#endif
+        if (file && !committed) DeleteTemp(file.get(), directory, temporary);
+    }
 
     std::string name;
     Directory directory;
     fs::path temporary;
+#ifdef _WIN32
+    std::optional<DownloadTransaction> transaction;
+    std::string overwriteRevision;
+#endif
     Handle file;
     std::uint64_t expectedSize;
     std::uint64_t received = 0;
@@ -411,8 +600,9 @@ struct FsDownloadFile::State {
 };
 
 FsDownloadFile::FsDownloadFile(const fs::path& directory, std::string_view requestedName,
-                               std::uint64_t expectedSize, const DiskFreeSpaceProbe& diskProbe)
-    : state_(std::make_unique<State>(directory, requestedName, expectedSize, diskProbe)) {}
+                               std::uint64_t expectedSize, const DiskFreeSpaceProbe& diskProbe,
+                               std::optional<std::string_view> overwriteRevision)
+    : state_(std::make_unique<State>(directory, requestedName, expectedSize, diskProbe, overwriteRevision)) {}
 
 FsDownloadFile::~FsDownloadFile() = default;
 
@@ -439,7 +629,7 @@ void FsDownloadFile::Write(std::span<const std::byte> data) {
 }
 
 void FsDownloadFile::PrepareCommit() {
-    if (state_->committed || state_->received != state_->expectedSize)
+    if (state_->committed || !state_->file || state_->received != state_->expectedSize)
         throw SyncError("FS_SOURCE_CHANGED", "Download is incomplete.", 409, true);
     if (state_->prepared) return;
 #ifdef _WIN32
@@ -458,6 +648,24 @@ void FsDownloadFile::PrepareCommit() {
 
 fs::path FsDownloadFile::Commit(bool requireAbsent) {
     PrepareCommit();
+#ifdef _WIN32
+    if (state_->transaction) {
+        const auto target = PathFromUtf8(state_->name);
+        auto result = state_->directory.displayPath / target;
+        try {
+            if (requireAbsent) DestinationChanged();
+            state_->transaction->StageReplacement(state_->file.get(), target, state_->overwriteRevision);
+            state_->file = Handle{};
+            state_->transaction->Commit();
+        } catch (...) {
+            state_->file = Handle{};
+            state_->transaction.reset();
+            throw;
+        }
+        state_->committed = true;
+        return result;
+    }
+#endif
     for (unsigned int attempt = 0; attempt < (requireAbsent ? 1u : 10000u); ++attempt) {
         const auto target = PathFromUtf8(NumberedTransferFilename(state_->name, attempt));
         auto result = state_->directory.displayPath / target;

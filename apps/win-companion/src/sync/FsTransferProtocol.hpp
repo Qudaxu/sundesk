@@ -28,6 +28,8 @@ struct FsDownloadRequest {
     TransferConflict conflict = TransferConflict::KeepBoth;
     bool requireAbsent = false;
     std::string reviewedFilename;
+    // Local destination revision. The download request transmits only the remote source revision.
+    std::string overwriteRevision;
 };
 
 struct FsTransferReceipt {
