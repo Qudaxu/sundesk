@@ -247,3 +247,48 @@ TEST_CASE("A native transfer selection cannot span destinations or directions", 
                                           second}));
     CHECK(queue.Snapshot().empty());
 }
+
+TEST_CASE("Overwrite confirms only the current regular Windows destination", "[fs][queue][overwrite]") {
+    FileTransferQueue queue([](const TransferJob& job, const TransferControl&) -> TransferResult {
+        if (!job.reviewedConflict)
+            throw TransferNameConflict({"report.txt", FsEntry{"report.txt", FsKind::File, 92, 1234, "revision"}, "report (1).txt", true});
+        REQUIRE(job.conflict == TransferConflict::Overwrite);
+        REQUIRE(job.reviewedConflict->target->revision == "revision");
+        return {.remotePath = "report.txt"};
+    });
+    REQUIRE(queue.Enqueue({.id = "download", .direction = TransferDirection::Download}));
+    REQUIRE(WaitFor(queue, 0, TransferState::Conflict));
+    auto review = queue.Snapshot().front();
+    CHECK_FALSE(queue.Overwrite("download", review.reviewNumber + 1));
+    REQUIRE(queue.Overwrite("download", review.reviewNumber));
+    REQUIRE(WaitFor(queue, 0, TransferState::Completed));
+}
+
+TEST_CASE("Overwrite rejects uploads and non-file conflicts", "[fs][queue][overwrite]") {
+    for (const auto direction : {TransferDirection::Upload, TransferDirection::Download}) {
+        FileTransferQueue queue([direction](const TransferJob&, const TransferControl&) -> TransferResult {
+            const auto kind = direction == TransferDirection::Upload ? FsKind::File : FsKind::Directory;
+            throw TransferNameConflict({"target", FsEntry{"target", kind, 0, 1, "revision"}, "other", true});
+        });
+        REQUIRE(queue.Enqueue({.id = "job", .direction = direction}));
+        REQUIRE(WaitFor(queue, 0, TransferState::Conflict));
+        CHECK_FALSE(queue.Overwrite("job", queue.Snapshot().front().reviewNumber));
+    }
+}
+
+TEST_CASE("Each overwrite requires a fresh individual review after a destination changes", "[fs][queue][overwrite]") {
+    FileTransferQueue queue([](const TransferJob& job, const TransferControl&) -> TransferResult {
+        const auto revision = job.reviewedConflict ? "new" : "old";
+        throw TransferNameConflict({job.remotePath, FsEntry{job.remotePath, FsKind::File, 2, 1, revision}, "other", true});
+    });
+    REQUIRE(queue.Enqueue({.id = "one", .direction = TransferDirection::Download, .remotePath = "one"}));
+    REQUIRE(WaitFor(queue, 0, TransferState::Conflict));
+    const auto first = queue.Snapshot().front().reviewNumber;
+    REQUIRE(queue.Overwrite("one", first));
+    REQUIRE(WaitFor(queue, 0, TransferState::Conflict));
+    const auto second = queue.Snapshot().front();
+    CHECK(second.reviewNumber != first);
+    REQUIRE(second.conflictReview->target);
+    CHECK(second.conflictReview->target->revision == "new");
+    CHECK_FALSE(queue.Overwrite("one", first));
+}

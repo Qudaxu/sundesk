@@ -56,6 +56,7 @@ struct TransferJob {
     std::string sourceRootName;
     std::string destinationRootName;
     std::optional<TransferConflictReview> reviewedConflict;
+    TransferConflict conflict = TransferConflict::KeepBoth;
 };
 
 struct TransferResult {
@@ -102,6 +103,7 @@ public:
               bool applyToBatch = false);
     bool Retry(std::string_view id);
     bool KeepBoth(std::string_view id, std::uint64_t reviewNumber, bool applyToBatch = false);
+    bool Overwrite(std::string_view id, std::uint64_t reviewNumber);
     void SetAccess(TransferAccess access);
     void CancelAll();
     void ClearFinished();
