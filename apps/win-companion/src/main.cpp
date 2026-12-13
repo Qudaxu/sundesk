@@ -385,7 +385,8 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
     const auto& credentials = destination.credentials;
     const auto& lease = destination.lease;
     const auto current = [&] { return destination.IsCurrent(); };
-    const auto selectedPath = job.reviewedConflict ? job.reviewedConflict->previewPath : destination.original;
+    const bool overwrite = job.reviewedConflict && job.conflict == TransferConflict::Overwrite;
+    const auto selectedPath = job.reviewedConflict ? (overwrite ? job.reviewedConflict->targetPath : job.reviewedConflict->previewPath) : destination.original;
     if (job.reviewedConflict) {
         const auto& previous = *job.reviewedConflict;
         const auto target = destination.Inspect(previous.targetPath);
@@ -395,9 +396,11 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
             throw TransferNameConflict(destination.Review(previous.targetPath, target));
         }
     }
-    if (auto target = destination.Inspect(selectedPath)) {
-        if (!job.reviewedConflict && target->kind == FsKind::File) destination.ValidateSource();
-        throw TransferNameConflict(destination.Review(selectedPath, std::move(target), !job.reviewedConflict));
+    if (!overwrite) {
+        if (auto target = destination.Inspect(selectedPath)) {
+            if (!job.reviewedConflict && target->kind == FsKind::File) destination.ValidateSource();
+            throw TransferNameConflict(destination.Review(selectedPath, std::move(target), !job.reviewedConflict));
+        }
     }
 
     try {
@@ -409,8 +412,10 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
             return {receipt.path, std::nullopt};
         }
         const FsDownloadRequest request{.rootId = job.remoteRoot, .path = job.remotePath,
-            .revision = job.remoteRevision, .sizeBytes = job.sizeBytes, .maxBytes = job.maxBytes, .requireAbsent = true,
-            .reviewedFilename = LeafName(selectedPath)};
+            .revision = job.remoteRevision, .sizeBytes = job.sizeBytes, .maxBytes = job.maxBytes,
+            .conflict = overwrite ? TransferConflict::Overwrite : TransferConflict::KeepBoth,
+            .requireAbsent = !overwrite, .reviewedFilename = LeafName(selectedPath),
+            .overwriteRevision = overwrite ? job.reviewedConflict->target->revision : std::string{}};
         const auto savedPath = client.FsDownload(credentials, request, lease.path(), control);
         return {job.remotePath, savedPath};
     } catch (const SyncError& error) {
@@ -563,6 +568,8 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
             applied = queue.Skip(id, JsonUint64(message, "review_number", 0), JsonBool(message, "apply_to_batch", false));
         } else if (type == "transfer_keep_both") {
             applied = queue.KeepBoth(id, JsonUint64(message, "review_number", 0), JsonBool(message, "apply_to_batch", false));
+        } else if (type == "transfer_overwrite") {
+            applied = queue.Overwrite(id, JsonUint64(message, "review_number", 0));
         } else if (type == "transfer_reveal") {
             applied = false;
             for (const auto& item : queue.Snapshot()) {
@@ -627,7 +634,10 @@ void RefreshTransferJobs(AppContext& ctx) {
                         {"canReveal", item.state == TransferState::Completed && item.result && item.result->localPath.has_value()}});
         if (item.state == TransferState::Conflict) {
             nlohmann::json review{{"number", item.reviewNumber}, {"sourceModifiedAt", item.job.sourceModifiedAt},
-                                  {"batchEligible", item.batchEligible}};
+                                  {"batchEligible", item.batchEligible},
+                                  {"canOverwrite", !upload && item.conflictReview && item.conflictReview->target &&
+                                      item.conflictReview->target->kind == sundeck::sync::FsKind::File &&
+                                      !item.conflictReview->target->revision.empty() && !item.conflictReview->targetPath.empty()}};
             if (item.conflictReview) {
                 const auto& conflict = *item.conflictReview;
                 review["targetPath"] = JoinPath(destinationRoot, conflict.targetPath);

@@ -7,6 +7,7 @@ interface ConflictReview {
   number: number;
   sourceModifiedAt: number;
   batchEligible: boolean;
+  canOverwrite: boolean;
   targetPath?: string;
   previewPath?: string;
   target?: { size: number; modifiedAt: number; kind: 'file' | 'directory' };
@@ -84,6 +85,7 @@ export function TransferWindow() {
   const [review, setReview] = useState<{ selection: BrowseSelection; scope: string; macId: string } | null>(null);
   const [error, setError] = useState('');
   const [batchReview, setBatchReview] = useState<number | null>(null);
+  const [overwrite, setOverwrite] = useState<{ id: string; number: number } | null>(null);
   const local = useMemo(() => browse('local', ''), []);
   const mac = useMemo(() => state.remote_ready && state.mac_id ? browse('mac', state.scope) : null,
     [state.remote_ready, state.mac_id, state.scope]);
@@ -95,6 +97,7 @@ export function TransferWindow() {
       const next = data as TransferState;
       setReview(current => next.remote_ready && current?.scope === next.scope && current.macId === next.mac_id
         ? current : null);
+      setOverwrite(current => current && next.jobs.some(job => job.id === current.id && job.state === 'conflict' && job.conflict?.number === current.number && job.conflict.canOverwrite) ? current : null);
       setState(next);
     };
     view?.addEventListener('message', receive);
@@ -104,12 +107,13 @@ export function TransferWindow() {
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (review) setReview(null);
+      if (overwrite) setOverwrite(null);
+      else if (review) setReview(null);
       else hide();
     };
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
-  }, [review]);
+  }, [review, overwrite]);
   useEffect(() => {
     if (state.notification_job) document.getElementById('transfer-job-' + state.notification_job)?.scrollIntoView({ block: 'nearest' });
   }, [state.notification_job]);
@@ -166,6 +170,9 @@ export function TransferWindow() {
               onClick={() => resolveConflict('transfer_keep_both', job)}>
               {t('Keep both', '保留两者')}
             </button>}
+            {job.conflict?.canOverwrite && <button type="button" onClick={() => { setBatchReview(null); setOverwrite({ id: job.id, number: job.conflict!.number }); }}>
+              {t('Replace…', '覆盖…')}
+            </button>}
             <button type="button" onClick={() => resolveConflict('transfer_skip', job)}>
               {t('Skip', '跳过')}
             </button>
@@ -180,9 +187,17 @@ export function TransferWindow() {
                   ? t('Activate this Mac to start another transfer.', '激活此 Mac 后可开始新传输。')
                   : job.code === 'NETWORK_UNAVAILABLE'
                     ? t('The connection was interrupted. Reconnect and retry from the start.', '连接已中断。请重新连接并从头重试。')
+                  : job.code === 'LOCAL_FS_OVERWRITE_UNAVAILABLE'
+                    ? t('Safe replacement is unavailable in this folder. Retry and choose Keep both.', '此文件夹不支持安全覆盖。请重试并选择保留两者。')
                   : t('Check access and try again.', '请检查共享权限后重试。')}</span>
           )}
         </div>
+        {overwrite?.id === job.id && overwrite.number === job.conflict?.number && <section role="dialog" aria-label={t('Confirm replacement', '确认覆盖')} className="rounded border border-[var(--sd-border-default)] p-2">
+          <p>{t('Replace this existing Windows file? This applies only to this file.', '覆盖此 Windows 文件？此操作仅适用于该文件。')}</p>
+          <p className="break-all">{job.conflict.targetPath}</p>
+          <button type="button" onClick={() => { run('transfer_overwrite', { id: job.id, review_number: overwrite.number }); setOverwrite(null); }}>{t('Confirm replacement', '确认覆盖')}</button>
+          <button type="button" onClick={() => setOverwrite(null)}>{t('Cancel', '取消')}</button>
+        </section>}
         {job.state === 'conflict' && job.conflict?.batchEligible && (
           <label className="flex items-start gap-2 text-sm">
             <input type="checkbox" checked={batchReview === job.conflict.number}

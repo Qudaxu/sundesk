@@ -80,6 +80,7 @@ bool FileTransferQueue::EnqueueSelection(std::vector<TransferJob> jobs) {
     std::list<Item> pending;
     for (auto& job : jobs) {
         job.reviewedConflict.reset();
+        job.conflict = TransferConflict::KeepBoth;
         TransferSnapshot view;
         view.job = std::move(job);
         pending.push_back({.view = std::move(view), .selection = selection});
@@ -145,6 +146,7 @@ bool FileTransferQueue::Retry(std::string_view id) {
     if (!item || access_ != TransferAccess::Available ||
         (item->view.state != TransferState::Failed && item->view.state != TransferState::Cancelled)) return false;
     item->view.job.reviewedConflict.reset();
+    item->view.job.conflict = TransferConflict::KeepBoth;
     item->selection.reset();
     item->confirmBatchSkip = false;
     Requeue(*item);
@@ -161,6 +163,22 @@ bool FileTransferQueue::KeepBoth(std::string_view id, std::uint64_t reviewNumber
         if (!CanApplyToBatch(*item)) return false;
         item->selection->decision = BatchDecision::KeepBoth;
     }
+    item->view.job.conflict = TransferConflict::KeepBoth;
+    item->view.job.reviewedConflict = std::move(item->view.conflictReview);
+    Requeue(*item);
+    return true;
+}
+
+bool FileTransferQueue::Overwrite(std::string_view id, std::uint64_t reviewNumber) {
+    std::lock_guard lock(mutex_);
+    auto* item = Find(id);
+    if (!item || item->view.state != TransferState::Conflict || access_ != TransferAccess::Available ||
+        item->view.job.direction != TransferDirection::Download || item->view.reviewNumber != reviewNumber ||
+        !item->view.conflictReview || item->view.conflictReview->targetPath.empty() ||
+        !item->view.conflictReview->target || item->view.conflictReview->target->kind != FsKind::File ||
+        item->view.conflictReview->target->revision.empty()) return false;
+    if (item->selection) item->selection->decision.reset();
+    item->view.job.conflict = TransferConflict::Overwrite;
     item->view.job.reviewedConflict = std::move(item->view.conflictReview);
     Requeue(*item);
     return true;
@@ -266,12 +284,15 @@ bool FileTransferQueue::CanApplyToBatch(const Item& item) const {
 }
 
 void FileTransferQueue::HandleConflict(Item& item, std::optional<TransferConflictReview> review) {
+    const bool wasReviewed = item.view.job.reviewedConflict.has_value();
+    item.view.job.conflict = TransferConflict::KeepBoth;
+    item.view.job.reviewedConflict.reset();
     item.view.conflictReview = std::move(review);
     item.view.reviewNumber = ++reviewNumber_;
     item.view.state = TransferState::Conflict;
     auto& selection = item.selection;
     if (selection && selection->decision) {
-        if (!item.view.job.reviewedConflict && SameFileCollision(item.initialReview, item.view.conflictReview)) {
+        if (!wasReviewed && SameFileCollision(item.initialReview, item.view.conflictReview)) {
             if (*selection->decision == BatchDecision::Skip) {
                 MarkSkipped(item);
             } else {
