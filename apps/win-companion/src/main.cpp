@@ -272,6 +272,11 @@ std::string HotkeyLabel(const HotkeySettings& hotkey) {
     return label;
 }
 
+void OpenSettingsNow(AppContext& ctx);
+void PostMainTask(AppContext& ctx, std::function<void()> task);
+void RefreshUi(AppContext& ctx);
+void SpawnSetupWorker(AppContext& ctx, std::function<void()> work);
+
 using sundeck::sync::FileTransferQueue;
 using sundeck::sync::TransferAccess;
 using sundeck::sync::TransferConflict;
@@ -846,8 +851,6 @@ void ChooseMoonlightPath(AppContext& ctx) {
     SaveSettings(ctx);
     RefreshUi(ctx);
 }
-
-void OpenSettingsNow(AppContext& ctx);
 
 void OpenDashboard(AppContext& ctx) {
     ++ctx.openDashboardRequest;
@@ -1770,10 +1773,18 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
     } else if (type == "clipboard") {
         ctx.lastClipboard = event;
     } else if (type == "license") {
+        const auto previousTier = JsonString(ctx.license, "tier", "unknown");
         nlohmann::json clean = event.is_object() ? event : nlohmann::json::object();
         clean.erase("type");
         ctx.license = std::move(clean);
-        if (ctx.transferQueue) ctx.transferQueue->SetAccess(CurrentTransferAccess(ctx));
+        const auto tier = JsonString(ctx.license, "tier", "unknown");
+        const bool accessRestored = (previousTier == "expired" || previousTier == "unknown") &&
+                                    (tier == "trial" || tier == "pro");
+        if (accessRestored && !ctx.transferAuthorized) {
+            NotifyTransferScopeChanged(ctx);
+        } else if (ctx.transferQueue) {
+            ctx.transferQueue->SetAccess(CurrentTransferAccess(ctx));
+        }
     } else if (type == "license_feedback_clear") {
         ctx.licenseFeedback = nullptr;
     } else if (type == "license_feedback") {
