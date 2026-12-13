@@ -110,7 +110,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             server.stop()
             try? FileManager.default.removeItem(at: root)
         }
-        let folder = root.resolvingSymlinksInPath().appendingPathComponent("Shared")
+        let physicalRoot = root.path.hasPrefix("/var/") ? "/private" + root.path : root.path
+        let folder = URL(fileURLWithPath: physicalRoot).appendingPathComponent("Shared")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let id = UUID().uuidString.lowercased()
         let token = try pairSessionClient(server, id: id)
