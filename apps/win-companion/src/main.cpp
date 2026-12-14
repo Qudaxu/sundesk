@@ -419,6 +419,10 @@ sundeck::sync::TransferResult RunFileTransfer(AppContext& ctx, const TransferJob
         const auto savedPath = client.FsDownload(credentials, request, lease.path(), control);
         return {job.remotePath, savedPath};
     } catch (const SyncError& error) {
+        if (!error.diagnosticStage.empty()) {
+            sundeck::log::Log()->warn("file replacement conflict stage={} win32_error={}",
+                                      error.diagnosticStage, error.diagnosticNativeCode);
+        }
         if (!destination.upload && error.code == "NETWORK_UNAVAILABLE") {
             std::vector<FsEntry> source;
             try {

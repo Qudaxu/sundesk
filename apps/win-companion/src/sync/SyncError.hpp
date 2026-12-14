@@ -19,6 +19,9 @@ public:
     std::string code;
     unsigned int status;
     bool retryable;
+    // Optional non-sensitive local diagnostics, never sent over the wire.
+    std::string diagnosticStage;
+    unsigned long diagnosticNativeCode = 0;
 };
 
 inline void ClearRecoveredRemoteControlError(std::string_view status, std::string& errorCode,
