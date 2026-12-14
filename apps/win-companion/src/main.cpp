@@ -715,6 +715,7 @@ nlohmann::json AppContext::BuildStateJson() const {
     const auto target = sundeck::setup::ComputeMoonlightTargetSettings(
         monitorMetrics, CurrentPresetOptions(*this), gpuCapability, CurrentRouteTier(*this));
     return {{"paired", paired}, {"server_name", serverName}, {"host", host}, {"port", port},
+            {"onboarding_completed", onboardingCompleted},
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
             {"rtt_ms", rttMs ? nlohmann::json(*rttMs) : nlohmann::json(nullptr)},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
