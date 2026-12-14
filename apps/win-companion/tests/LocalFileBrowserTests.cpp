@@ -85,6 +85,21 @@ bool CreateJunction(const std::filesystem::path& link, const std::filesystem::pa
 
 }  // namespace
 
+TEST_CASE("A Windows download commits only to an absent name under a directory lease", "[fs][download][overwrite]") {
+    const TemporaryLocalTree tree;
+    const auto lease = LocalFsOpenDirectory(tree.Root().id, tree.Relative());
+    FsDownloadFile first(lease.path(), "report.txt", 3);
+    FsDownloadFile second(lease.path(), "report.txt", 3);
+    first.Write(std::as_bytes(std::span<const char>("one", 3)));
+    second.Write(std::as_bytes(std::span<const char>("two", 3)));
+    REQUIRE(first.Commit(true) == lease.path() / L"report.txt");
+    CHECK_THROWS_AS(second.Commit(true), SyncError);
+    std::ifstream result(tree.path / L"report.txt");
+    std::string contents;
+    result >> contents;
+    CHECK(contents == "one");
+}
+
 TEST_CASE("A reviewed Windows download can replace a file while its directory lease is held", "[fs][download][overwrite][ntfs]") {
     const TemporaryLocalTree tree;
     if (!CanSafelyOverwrite(tree.path)) SKIP("A local NTFS volume with TxF is required.");

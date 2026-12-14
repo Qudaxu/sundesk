@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 #include <ktmw32.h>
+#include <winternl.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -222,34 +223,43 @@ void DeleteTemp(NativeHandle file, const Directory&, const fs::path&) noexcept {
     SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
 }
 
-DWORD RenameWindowsFileExclusively(NativeHandle file, HANDLE root, const fs::path& target) {
+// A full path reopens the destination directory for writing, conflicting with
+// the browser lease. A native simple-name rename stays in the file's own
+// directory without reopening its parents or relaxing their share modes.
+DWORD RenameWindowsFileExclusively(NativeHandle file, const fs::path& target) {
+    ValidateComponent(target);
+    if (target.has_parent_path() || target.native().find(L':') != std::wstring::npos)
+        return ERROR_INVALID_NAME;
+    using SetInformation = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+    using DosError = ULONG (NTAPI*)(NTSTATUS);
+    static const auto library = GetModuleHandleW(L"ntdll.dll");
+    static const auto set = std::bit_cast<SetInformation>(GetProcAddress(library, "NtSetInformationFile"));
+    static const auto dosError = std::bit_cast<DosError>(GetProcAddress(library, "RtlNtStatusToDosError"));
+    if (!set || !dosError) return ERROR_NOT_SUPPORTED;
     const auto length = target.native().size() * sizeof(wchar_t);
     const auto total = sizeof(FILE_RENAME_INFO) + length;
     auto storage = std::make_unique<std::byte[]>(total);
     auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.get());
     info->ReplaceIfExists = FALSE;
-    info->RootDirectory = root;
+    info->RootDirectory = nullptr;
     info->FileNameLength = static_cast<DWORD>(length);
     std::memcpy(info->FileName, target.c_str(), length);
-    if (SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(total)))
-        return ERROR_SUCCESS;
-    return GetLastError();
+    IO_STATUS_BLOCK result{};
+    constexpr auto renameInformation = static_cast<FILE_INFORMATION_CLASS>(10); // FileRenameInformation
+    const auto status = set(file, &result, info, static_cast<ULONG>(total), renameInformation);
+    return status == 0 ? ERROR_SUCCESS : dosError(status);
 }
 
 fs::path VolumePath(HANDLE file);
 
 bool RenameExclusively(NativeHandle file, const Directory& directory,
                        const fs::path&, const fs::path& target) {
-    // Use the absolute-path form, as in the transactional rename. Resolve the pinned
-    // directory to a volume GUID path so a drive-letter change cannot redirect it.
-    const auto pinnedPath = VolumePath(directory.get());
-    if (pinnedPath.empty()) IoError();
-    const auto error = RenameWindowsFileExclusively(file, nullptr, pinnedPath / target);
+    const auto error = RenameWindowsFileExclusively(file, target);
     if (error == ERROR_SUCCESS) return true;
     if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return false;
     // Some filesystems report access denied for an existing directory or reparse point.
     if (error == ERROR_ACCESS_DENIED &&
-        GetFileAttributesW((pinnedPath / target).c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+        GetFileAttributesW((directory.nativePath / target).c_str()) != INVALID_FILE_ATTRIBUTES) return false;
     if (error == ERROR_DISK_FULL) InsufficientSpace();
     IoError();
 }
@@ -356,10 +366,10 @@ public:
                                                              basic.ChangeTime.QuadPart, basic.LastWriteTime.QuadPart))
             DestinationChanged("target_revision");
 
-        const auto backup = path_ / PathFromUtf8(TempName());
-        auto error = RenameWindowsFileExclusively(old.get(), nullptr, backup);
+        const auto backup = PathFromUtf8(TempName());
+        auto error = RenameWindowsFileExclusively(old.get(), backup);
         if (error != ERROR_SUCCESS) TargetOperationFailed(error, "rename_target");
-        error = RenameWindowsFileExclusively(staged, nullptr, destination);
+        error = RenameWindowsFileExclusively(staged, target);
         if (error != ERROR_SUCCESS) TargetOperationFailed(error, "rename_stage");
         FILE_DISPOSITION_INFO remove{TRUE};
         if (!SetFileInformationByHandle(old.get(), FileDispositionInfo, &remove, sizeof(remove)))
