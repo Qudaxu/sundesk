@@ -4,6 +4,18 @@
 
 **部分实测。当前没有组合可据此自动认定观看者、定向断流或确认最后一路正常结束。** 用户能断开再连接，仍缺少受控基座可独立复核的会话证据。下表限定产品可承诺的范围，未测项保留待验。
 
+## 2026-12-14 · 本机只读复核与隔离回归
+
+11:12–11:18 JST，macOS 27.2.1 (26B131) arm64。既有基座报告 1.0.0-beta.1，严格模式 CLI 查询两次均返回显示 44、电源断言未持有。公开配置中全局 Do 和 Undo 均引用 sundeck-cli，Desktop 未排除全局命令。匿名访问回环管理接口 `GET /api/clients/list` 返回 401。未更改配置，未切换显示或结束已有应用。此处无法判定观看者或最后一路视频是否结束，也未验证已认证管理接口的能力。
+
+在独立套接字上运行 `testCLIWithSimulatedDisplayAndRepeatedUndo`。真实 CLI 读取 2560×1600、60 Hz 的 Sunshine 环境变量，经 IPC 启动、查询、停止、重复停止和复查。首个 CLI 退出后仍能查询显示，首次停止销毁一次，重复停止返回空标识。使用测试显示和电源驱动，未覆盖 WindowServer、真实 Undo 时序或崩溃恢复。
+
+```sh
+swift build --package-path apps/mac-cli --product sundeck-cli
+SUNDECK_TEST_CLI="$PWD/apps/mac-cli/.build/debug/sundeck-cli" \
+  swift test --package-path apps/mac-companion --filter testCLIWithSimulatedDisplayAndRepeatedUndo
+```
+
 ## 2026-12-12 · 真机记录（日本时间 UTC+9）
 
 - 受控端为 macOS 27.2.1 (26B131) arm64，Sunshine `2026.914.233613`，SunDeck `1.0.0-beta.1`。无头，观察到一块活动虚拟屏。全局 Prep Commands 已配置 Do / Undo，两条命令指向的 CLI 均存在。`apps.json` 的 Desktop 未排除全局命令。配置存在不能证明命令逐次执行。
