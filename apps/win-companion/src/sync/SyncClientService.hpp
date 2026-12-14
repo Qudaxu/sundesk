@@ -135,6 +135,8 @@ private:
     bool activating_ = false;
     std::optional<SessionIdentity> streamIntent_;
     std::string streamStatus_;
+    bool remoteDataPaused_ = false;
+    bool streamRevoked_ = false;
     std::uint64_t sessionRevision_ = 0;
     std::atomic<bool> stopped_ = false;
     std::atomic<bool> clipboardPaused_ = false;

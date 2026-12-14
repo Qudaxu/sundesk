@@ -1,5 +1,11 @@
-import type { DisplayScaleMode, KeymapMode, RemoteHostState } from '../bridge';
+import type { DisplayScaleMode, KeymapMode, RemoteHostState, SundeckState } from '../bridge';
 import { t, type ResolvedLanguage } from '../i18n';
+
+export function canUseSession(state: SundeckState): boolean {
+  return state.sync_state === 'connected' && state.setup_status.companion_session_status === 'confirmed' &&
+    state.remote_state != null && !state.remote_state.remote_data_paused &&
+    ['trial', 'pro'].includes(state.license.tier);
+}
 
 export function scaleModeLabel(mode: string, lang?: ResolvedLanguage): string {
   switch (mode as DisplayScaleMode) {

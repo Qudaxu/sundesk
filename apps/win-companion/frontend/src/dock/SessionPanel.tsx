@@ -1,3 +1,4 @@
+import { canUseSession } from './dockHelpers';
 import { AppWindow } from 'lucide-react';
 import { openSettingsWindow, setClipboardPaused, type SundeckState } from '../bridge';
 import { hostEntitlementLabel } from '../hostLicense';
@@ -6,11 +7,8 @@ import { formatMacDisplayName, useLanguage } from '../i18n';
 export function SessionPanel({ state }: { state: SundeckState }) {
   const { lang, t } = useLanguage();
   const clipboardPreferred = !state.clipboard_paused;
-  const clipboardActive = clipboardPreferred && state.sync_state === 'connected' &&
-    state.setup_status.companion_session_status === 'confirmed' &&
-    state.remote_state?.clipboard_sync_enabled === true &&
-    state.remote_state.capabilities.clipboard_text &&
-    ['pro', 'trial'].includes(state.license.tier);
+  const clipboardActive = clipboardPreferred && canUseSession(state) &&
+    state.remote_state?.clipboard_sync_enabled === true && state.remote_state.capabilities.clipboard_text;
   const clipboardStatus = !clipboardPreferred ? t('Paused on this PC.', '已在此电脑暂停。')
     : clipboardActive ? t('Sync is on for this session.', '当前会话双向同步已开启。')
     : t('Sync is unavailable in the current session.', '当前会话暂不可同步。');

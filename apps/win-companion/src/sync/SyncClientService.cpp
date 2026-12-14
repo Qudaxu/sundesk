@@ -907,6 +907,8 @@ void SyncClientService::LoadActiveDevice() {
     ++clipboardEpoch_;
     ownsClipboardSession_ = false;
     hostClipboardEnabled_ = false;
+    remoteDataPaused_ = false;
+    streamRevoked_ = false;
     streamIntent_.reset();
     streamStatus_.clear();
     ++deviceGeneration_;
@@ -1118,6 +1120,7 @@ void SyncClientService::BeginStreamIntent() {
     asio::post(io_, [this, generation = EventGeneration()] {
         const auto device = Credentials();
         if (stopped_ || generation != deviceGeneration_ || !device) return;
+        streamRevoked_ = remoteDataPaused_;
         streamIntent_ = SessionIdentity{device->server_id, device->client_id, CredentialStore::NewUuid()};
         streamStatus_.clear();
         ApplySessionState({*streamIntent_, licenseConnected_ ? "pending" : "unknown",
@@ -1139,6 +1142,9 @@ void SyncClientService::CancelStreamIntent() {
 
 void SyncClientService::ApplySessionState(const CompanionSessionState& state) {
     if (!streamIntent_ || state.identity != *streamIntent_ || streamStatus_ == "ended") return;
+    // Reopening data does not authorize an old intent. Still accept an
+    // authenticated end notification for this exact session.
+    if (streamRevoked_ && state.status == "confirmed") return;
     ++sessionRevision_;
     streamStatus_ = state.status;
     const bool owns = state.status == "confirmed";
@@ -1220,7 +1226,14 @@ void SyncClientService::HandleWsMessage(const nlohmann::json& message) {
     if (type == "remote_state_sync") {
         const auto sync = RemoteStateSyncFromJson(message);
         if (sync.state.server_id != savedDevices_.activeId) return;
-        if (hostClipboardEnabled_.exchange(sync.state.clipboard_sync_enabled) != sync.state.clipboard_sync_enabled)
+        remoteDataPaused_ = sync.state.remote_data_paused;
+        if (remoteDataPaused_ && streamIntent_ && streamStatus_ != "ended") {
+            streamRevoked_ = true;
+            if (streamStatus_ != "unknown")
+                ApplySessionState({*streamIntent_, "unknown", "unknown"});
+        }
+        const bool enabled = !remoteDataPaused_ && sync.state.clipboard_sync_enabled;
+        if (hostClipboardEnabled_.exchange(enabled) != enabled)
             ++clipboardEpoch_;
         SetHostEntitlement(sync.state);
         if (sync.reason == "license_changed") RefreshServerStatus();

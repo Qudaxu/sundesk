@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { AlertTriangle, Lock } from 'lucide-react';
 import type { KeymapMode, SundeckState } from '../bridge';
 import { openSettingsWindow, sendRemoteControlUpdate } from '../bridge';
-import { friendlyTransferError } from './dockHelpers';
+import { canUseSession, friendlyTransferError } from './dockHelpers';
 import { useLanguage } from '../i18n';
 
 interface KeymapPanelProps {
@@ -61,9 +61,7 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
     },
   ];
   const remote = state.remote_state;
-  const available = state.setup_status.companion_session_status === 'confirmed' &&
-    state.sync_state === 'connected' && ['trial', 'pro'].includes(state.license.tier) &&
-    remote?.capabilities.remote_control === true;
+  const available = canUseSession(state) && remote?.capabilities.remote_control === true;
   const currentMode = remote?.keymap_mode ?? 'uu_office';
   const officeAllowed = remote?.capabilities.uu_office_keymap ?? state.license.capabilities.uu_office_keymap;
   const feedback = state.remote_control_feedback;

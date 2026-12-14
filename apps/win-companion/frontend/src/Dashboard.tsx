@@ -16,11 +16,13 @@ export function Dashboard({ state, openSettings, openLicense }: {
   const [showDevices, setShowDevices] = useState(false);
   const setup = state.setup_status;
   const connected = state.sync_state === 'connected';
-  const confirmedPicture = Boolean(setup.active_stream_route) && state.moonlight_streaming &&
-    (setup.companion_session_status === 'confirmed' ||
-      (setup.companion_session_status === 'unknown' && setup.picture_previously_confirmed));
   const dataPaused = state.remote_state?.remote_data_paused === true;
   const reclaimed = dataPaused || setup.companion_session_status === 'host_reclaim';
+  // Keep the picture accessible through a data outage. A fresh unknown result
+  // from a connected Mac supersedes historical confirmation.
+  const confirmedPicture = !reclaimed && Boolean(setup.active_stream_route) && state.moonlight_streaming &&
+    (setup.companion_session_status === 'confirmed' ||
+      (!connected && setup.companion_session_status === 'unknown' && setup.picture_previously_confirmed));
   const uncertainPicture = state.moonlight_streaming || ['pending', 'unknown', 'confirmed']
     .includes(setup.companion_session_status ?? '');
   const expired = connected && state.license.tier === 'expired';
@@ -38,7 +40,7 @@ export function Dashboard({ state, openSettings, openLicense }: {
     : t('Remote connection', '跨网连接');
   const safeManualAction = () => returnToRemote();
   const task = reclaimed ? {
-    title: t('Access was reclaimed on the Mac', 'Mac 已收回远程访问'),
+    title: t('Remote data stopped on the Mac', 'Mac 已停止远程数据访问'),
     action: t('Check current connection', '检查当前连接'),
     run: refreshStatus,
   } : confirmedPicture ? {
@@ -125,7 +127,7 @@ export function Dashboard({ state, openSettings, openLicense }: {
           </p>}
           {dataStatus && <p role="status" className="mt-1 text-sm text-[var(--sd-text-secondary)]">{dataStatus}</p>}
           {reclaimed && <p className="mt-1 text-sm text-[var(--sd-text-secondary)]">
-            {t('Data access stopped. Check the picture in Moonlight.', '数据已停止。请在 Moonlight 中核对画面。')}
+            {t('Data access stopped. Check the picture in Moonlight. Use Alt+Tab to find the matching window and disconnect there if needed.', '数据已停止。请按 Alt+Tab 核对对应的 Moonlight 窗口，必要时在该窗口手动断开。')}
           </p>}
           {expired && confirmedPicture && <p className="mt-1 text-sm text-[var(--sd-text-secondary)]">
             {t('Trial ended. Your current picture can continue.', '试用已结束，当前画面可以继续。')}

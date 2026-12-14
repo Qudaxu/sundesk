@@ -4,7 +4,7 @@ import type { DisplayScaleMode, QualityPreset, SundeckState } from '../bridge';
 import {
   openSettingsWindow, sendRemoteControlUpdate, setQualityPreset,
 } from '../bridge';
-import { friendlyTransferError, scaleModeLabel } from './dockHelpers';
+import { canUseSession, friendlyTransferError, scaleModeLabel } from './dockHelpers';
 import { useLanguage } from '../i18n';
 
 interface DisplayPanelProps {
@@ -24,9 +24,7 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
     ? vd.available_scale_modes
     : DEFAULT_SCALE_MODES;
   const dynamicAllowed = remote?.capabilities.dynamic_hidpi ?? state.license.capabilities.dynamic_hidpi;
-  const available = state.setup_status.companion_session_status === 'confirmed' &&
-    state.sync_state === 'connected' && ['trial', 'pro'].includes(state.license.tier) &&
-    remote?.capabilities.remote_control === true;
+  const available = canUseSession(state) && remote?.capabilities.remote_control === true;
   const feedback = state.remote_control_feedback;
   const displayFeedback =
     feedback &&

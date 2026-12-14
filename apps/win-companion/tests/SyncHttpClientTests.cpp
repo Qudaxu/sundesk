@@ -364,11 +364,25 @@ TEST_CASE("saved pairing survives rollback and G2 WebSocket ignores retired file
     std::mutex mutex;
     std::condition_variable readFence;
     bool sawLegacyCode = false;
+    std::string sessionId;
+    std::string sessionStatus;
+    unsigned snapshots = 0;
     SyncClientService::Callbacks callbacks;
     callbacks.onEvent = [&](const nlohmann::json& event) {
         const auto code = event.value("code", "");
         if (code == "PROTO_UNSUPPORTED_VERSION") updateMac = true;
         if (event.value("type", "").starts_with("download_")) retiredTransfer = true;
+        if (event.value("type", "") == "companion_session") {
+            std::lock_guard lock(mutex);
+            sessionId = event.value("session_id", "");
+            sessionStatus = event.value("status", "");
+            readFence.notify_all();
+        }
+        if (event.value("type", "") == "remote_state_sync") {
+            std::lock_guard lock(mutex);
+            ++snapshots;
+            readFence.notify_all();
+        }
         if (code == "FILE_OFFER_EXPIRED") {
             std::lock_guard lock(mutex);
             sawLegacyCode = true;
@@ -420,6 +434,51 @@ TEST_CASE("saved pairing survives rollback and G2 WebSocket ignores retired file
     status.body() = "{}";
     status.prepare_payload();
     http::write(statusStream, status);
+    // Reclaim may be observed via the snapshot before any session_state update.
+    service.BeginStreamIntent();
+    std::unique_lock lock(mutex);
+    const auto received = [&](auto predicate) {
+        return readFence.wait_for(lock, std::chrono::seconds(3), predicate);
+    };
+    REQUIRE(received([&] { return sessionStatus == "pending"; }));
+    auto confirmation = SessionIntent({credentials.server_id, credentials.client_id, sessionId});
+    confirmation["type"] = "session_state";
+    confirmation["status"] = "confirmed";
+    confirmation["reason"] = nullptr;
+    RemoteStateSync snapshot;
+    snapshot.status = "sync";
+    snapshot.reason = "session_changed";
+    snapshot.timestamp = 1732500103;
+    snapshot.state.server_id = credentials.server_id;
+    snapshot.state.license_tier = "pro";
+    snapshot.state.keymap_mode = "uu_office";
+    snapshot.state.display_scale_mode = "auto";
+    snapshot.state.capabilities = {true, true, true, 10485760, kMaxFileTransferBytes};
+    const auto sendSnapshot = [&](bool paused) {
+        snapshot.state.remote_data_paused = paused;
+        const auto before = snapshots;
+        ws.write(asio::buffer(ToJson(snapshot).dump()));
+        REQUIRE(received([&] { return snapshots > before; }));
+    };
+    ws.write(asio::buffer(confirmation.dump()));
+    sendSnapshot(false);
+    REQUIRE(sessionStatus == "confirmed");
+    REQUIRE(service.CanExchangeClipboard());
+    sendSnapshot(true);
+    CHECK_FALSE(service.CanExchangeClipboard());
+    CHECK(sessionStatus == "unknown");
+    ws.write(asio::buffer(confirmation.dump()));
+    sendSnapshot(false);
+    CHECK_FALSE(service.CanExchangeClipboard());
+    CHECK(sessionStatus == "unknown");
+    const auto oldSession = sessionId;
+    service.BeginStreamIntent();
+    REQUIRE(received([&] { return sessionStatus == "pending" && sessionId != oldSession; }));
+    confirmation["session_id"] = sessionId;
+    ws.write(asio::buffer(confirmation.dump()));
+    REQUIRE(received([&] { return sessionStatus == "confirmed"; }));
+    CHECK(service.CanExchangeClipboard());
+    lock.unlock();
     CHECK(store.Load().devices.at(saved.activeId).token == credentials.token);
 }
 

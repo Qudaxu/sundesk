@@ -1690,6 +1690,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.remoteState = JsonValueOrNull(event, "state");
         if (JsonBool(ctx.remoteState, "remote_data_paused", false)) {
             ctx.reconnectPending = false;
+            ctx.picturePreviouslyConfirmed = false;
+            SyncDockVisibility(ctx);
             if (ctx.transferQueue) ctx.transferQueue->SetAccess(TransferAccess::Revoked);
         }
         if (!ctx.transferHostVerified && ctx.paired && ctx.syncState == "connected" &&

@@ -298,3 +298,30 @@ test('the WebView bridge keeps transfer, clipboard, and picture actions distinct
     else globalThis.window = originalWindow;
   }
 });
+
+test('reclaim overrides stale confirmation and reopening data does not restore the old picture', async () => {
+  const { Dashboard } = await vite.ssrLoadModule('/src/Dashboard.tsx');
+  const state = {
+    ...browserPreviewState, sync_state: 'connected', moonlight_streaming: true, clipboard_paused: false,
+    license: { ...browserPreviewState.license, tier: 'pro' },
+    setup_status: { ...browserPreviewState.setup_status, companion_session_status: 'confirmed',
+      picture_previously_confirmed: true, active_stream_route: 'lan' },
+    remote_state: { ...browserPreviewState.remote_state, remote_data_paused: true,
+      clipboard_sync_enabled: true, capabilities: { clipboard_text: true, remote_control: true } },
+  };
+  const render = component => renderToStaticMarkup(createElement(component, { state }));
+  setLanguageOverrideForTests('en');
+  try {
+    assert.match(render(Dashboard), /Picture route to verify/);
+    assert.doesNotMatch(render(SessionPanel), /Sync is on for this session/);
+    state.setup_status.companion_session_status = 'unknown';
+    state.remote_state.remote_data_paused = false;
+    assert.match(render(Dashboard), /Check the current picture/);
+    assert.doesNotMatch(render(Dashboard), /Return to Mac Stream/);
+    state.setup_status.companion_session_status = 'confirmed';
+    assert.match(render(SessionPanel), /Sync is on for this session/);
+    assert.match(render(Dashboard), /Return to Mac Stream/);
+  } finally {
+    setLanguageOverrideForTests(null);
+  }
+});
