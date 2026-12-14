@@ -104,6 +104,24 @@ TEST_CASE("A reviewed Windows download can replace a file while its directory le
     CHECK(contents == "new");
 }
 
+TEST_CASE("A Windows directory lease prevents renaming the destination and its ancestors", "[fs][download][overwrite]") {
+    const TemporaryLocalTree tree;
+    const auto parent = tree.path / L"parent";
+    const auto child = parent / L"child";
+    std::filesystem::create_directories(child);
+    auto lease = LocalFsOpenDirectory(tree.Root().id, tree.Relative() + "/parent/child");
+
+    const auto movedChild = parent / L"moved-child";
+    const bool childMoved = MoveFileW(child.c_str(), movedChild.c_str());
+    if (childMoved) MoveFileW(movedChild.c_str(), child.c_str());
+    CHECK_FALSE(childMoved);
+
+    const auto movedParent = tree.path / L"moved-parent";
+    const bool parentMoved = MoveFileW(parent.c_str(), movedParent.c_str());
+    if (parentMoved) MoveFileW(movedParent.c_str(), parent.c_str());
+    CHECK_FALSE(parentMoved);
+}
+
 TEST_CASE("Windows local browse lists and makes directories below an opaque physical root") {
     const TemporaryLocalTree tree;
     const auto root = tree.Root();
