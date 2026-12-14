@@ -1,14 +1,14 @@
 # #26 · V1 双端产品验收台账
 
-**产品放行仍受阻。** 本台账覆盖 [#11 故事 1–34](archive/issue-11-r3.txt)。真机记录仅覆盖一组 beta 无头手动操作。最终双端候选、原生 Windows 和其余真机验收待登记。产品验收与签名、公证、收款、发码和上线各自放行。当前记录不能触发发售。 [发售手册](../RELEASE_SIGNING_AND_LICENSING.md)
+**产品放行仍受阻。** 本台账覆盖 [#11 故事 1–34](archive/issue-11-r3.txt)。已登记同版测试包、原生 Windows 回归和局域网双向实传。仍缺安装后交互、会话归属、升级与恢复等真机证据。产品验收与签名、公证、收款、发码和上线各自放行。当前记录不能触发发售。 [发售手册](../RELEASE_SIGNING_AND_LICENSING.md)
 
 ## 候选与环境
 
 | 项 | 已知值与待登记值 |
 |---|---|
 | 台账取证起点 | 集成提交 `3b8ff56` 已接通 G2 四入口并清退旧传输入口。`40d997d` 合入收回提示、编号冲突提交保护和双栏路径修复。 `a84b481` 加入编号预览和对预览路径的排他提交。以下自动化结果注明取证范围。 |
-| Mac 候选 | 本地测试包 `a9424c4903b78c704c42cf297d14f71a4b6c24ba`，1.0.0-beta.1 / 2026121401，DMG SHA-256 `61a3fcc5cb1c622c5ddc2e9cbd8f156e7a2835b8d84063be7e747938e964e2b0`。SunDeck Local Dev 签名，未公证。 |
-| Windows 候选 | 控制伴侣提交、应用构建号、安装包 SHA-256 待登记。 |
+| Mac 候选 | 本地测试包 `a8efef1c783195162570c8592debff8c6636900a`，1.0.0-beta.1 / 2026121402，DMG SHA-256 `305144d32e654954b03b6ec0c4d8bf2da05d7b32a45ec9b6ab74b61f693044c5`。SunDeck Local Dev 签名，未公证。 |
+| Windows 候选 | 同一提交 `a8efef1`，Release x64，1.0.0-beta.1，安装包 SHA-256 `04ba151e666247ac3b73c85ea6c86a64dc18e6280a339e4f19a50802741c6a94`，未签名。 |
 | 自动化宿主 | 本机使用 macOS 27.2.1 (26B131) arm64、Apple Swift 6.4.2、Node 20.20.2。 |
 | Mac 历史真机 | 无头 macOS 27.2.1 (26B131) arm64，SunDeck 1.0.0-beta.1，Sunshine `2026.914.233613`。取样时有活动虚拟屏。 |
 | Windows 历史真机 | 用户由 Windows 控制伴侣启动 Moonlight 6.2.0。Windows 系统、控制伴侣版本及串流目标均待核对。 |
@@ -23,7 +23,7 @@
 | Mac Swift，含实际回环 TLS/WSS | `SUNDECK_LOG_DIR="$(mktemp -d)" swift test --package-path apps/mac-companion`。单独复核线上回归可追加 `--filter SyncServerIntegrationTests`。 | `6958338` 全量发现 119 项，118 项通过，4 GiB 项按需运行。启用 4 GiB 项后，`1cdc0d4` 全量 118 项通过，测试包括真实 TLS/WSS。 |
 | CLI 参数和 Unix Socket | `SUNDECK_LOG_DIR="$(mktemp -d)" swift test --package-path apps/mac-cli`。实际显示创建、停止和崩溃恢复在隔离 Mac 执行 `SUNDECK_DISABLE_ONBOARDING_AUTO=1 SUNDECK_LOG_DIR="$(mktemp -d)" bash scripts/test-m1-mac.sh`。 | CLI 3 项通过。历史 M1 脚本等待 IPC 失败，独立显示诊断亦失败。 [T01 记录](verification.md) · [T02 诊断](stream-matrix.md#m1) |
 | C++ 客户端实际回环 TLS/WSS | Windows 原生 `SyncHttpClientTests.cpp` 用例含指纹、代际、激活、文件与 WSS 重连。Mac 临时适配运行的结果须标明替换的路由、凭据和测试夹具。 | `a84b481` 在 Mac 用临时路由和内存凭据适配器运行 C++ 真实回环，9 项及 173 条断言通过。 |
-| Windows 原生 C++ / Catch2 v3 | 安装前端依赖后，在仓库根执行 `powershell -File scripts/build-win.ps1 -SkipInstall`。另记录 WebView2 与 Win32 手动验收。 [原生环境要求](verification.md) | 待 Windows。DPAPI、原生路由、重解析点及窗口/焦点须在 Windows 执行。 |
+| Windows 原生 C++ / Catch2 v3 | 安装前端依赖后，在仓库根执行 `powershell -File scripts/build-win.ps1 -SkipInstall`。另记录 WebView2 与 Win32 手动验收。 [原生环境要求](verification.md) | Windows 原生 CTest 112 项中通过 111，跳过 1，失败 0。窗口和焦点仍待交互验收。 |
 | 可移植 Catch2 v3 | 使用 vcpkg 准备原生依赖，CMake 配置与构建 `apps/win-companion`，在构建目录执行 `ctest --output-on-failure`。记录具体 triplet 和 CMake 选项。 | `a84b481` 在 arm64-osx vcpkg、Debug 构建下 75 项通过。 |
 | Windows 前端 | 在 `apps/win-companion/frontend` 执行 `npm ci`、`npm run build` 和 `node --test tests/*.mjs`。 | `a84b481` 前端构建和 Node 13 项通过。双栏浏览使用 Chromium 和模拟 WebView 消息桥复核。 |
 | Draft 2020-12 Schema 与公钥预检 | 仓库根运行 `uv run --with jsonschema==4.26.0 scripts/verify-protocol.py`。Mac 公钥检查按发售手册执行。 | 19 个 Schema，全部引用与 59 个正反样例通过。 [协议和样例](../PROTOCOL.md#错误与复跑) |
@@ -32,7 +32,7 @@
 
 #23 同名文件、坏摘要及提交期竞争复核使用 `testGrantedBinaryTransfersKeepBothAndDoNotCommitFailedUploads`。修订后的收回用例验证 WSS 仍可认证重连并读到暂停状态，未提交的上传已清理，配对仍有效。切换用例 `testPairedClipboardSurvivesFileCutoverAndLegacyInboxIsUntouched` 检查旧 files 路由返回 404，拒绝旧文件消息，原收件文件、配对与剪贴板 Blob 保留。
 
-Mac 的 4 GiB 回环使用 Python 客户端和测试账户，上传、提交并下载 **4,294,967,296** 字节。下载 SHA-256 为 `124e808a28154d5510e7085adb321bc073185f55c706b2bd3514bc0227a86555`，与测试源相同。复跑命令为 `SUNDECK_LOG_DIR="$(mktemp -d)" SUNDECK_G2_SOAK_CLIENT="$PWD/scripts/test-g2-4gib-client.py" swift test --package-path apps/mac-companion --filter testLoopbackTransfersExactlyFourGiB`。该回环覆盖 Mac 服务读写路径和长度边界，Windows 客户端及实际网络实测仍待完成。
+Mac 的 4 GiB 回环使用 Python 客户端和测试账户，上传、提交并下载 **4,294,967,296** 字节。下载 SHA-256 为 `124e808a28154d5510e7085adb321bc073185f55c706b2bd3514bc0227a86555`，与测试源相同。复跑命令为 `SUNDECK_LOG_DIR="$(mktemp -d)" SUNDECK_G2_SOAK_CLIENT="$PWD/scripts/test-g2-4gib-client.py" swift test --package-path apps/mac-companion --filter testLoopbackTransfersExactlyFourGiB`。该回环覆盖 Mac 服务读写路径和长度边界，Windows 原生实传见末节。
 
 ## 逐故事证据
 
@@ -57,8 +57,8 @@ Mac 的 4 GiB 回环使用 Python 客户端和测试账户，上传、提交并�
 | 15 | 跨会话和跨 Mac 切换。仅确认归属时恢复该机缩放、键位，直连恢复默认基线。 | `RemoteControlAndScaleTests.testAvailableScaleModesAndInPlaceApplyScaleMode` 和 `ProtocolMessagesTests.cpp` 的 `session state applies only to the matching launch identity`。 | 实际归属及下一位直连用户，自动恢复保持门控。 |
 | 16 | 从主控台、控制坞、托盘、通知反复打开同一 A 窗，保留原路径、设备、队列，纯数据可用。 | #24 `95ea682` / `3de52b2` 原生桥接与 `FloatingDockLayoutTests.cpp` 焦点用例。切换前的内部集成证据。 | #25 同版完整四入口与纯数据场景，旧通知不得改投。 |
 | 17 | 全屏中收起、关闭或按 Esc 隐藏，任务继续。焦点回到仍匹配的来源，Alt+Tab 后保持现状。 | `FloatingDockLayoutTests.cpp` 的 `file window returns focus only to the still-current origin` 有可移植回归。 | Win32/WebView2 两显示器、桌面来源、Alt+Tab、编辑和弹层。 |
-| 18 | 两端浏览、新建目录，双向传零字节、4 GiB、超限与特殊名称文件。 | S `testGrantedBinaryTransfersKeepBothAndDoNotCommitFailedUploads`。W `G2 upload sends fixed-length raw bytes, base64url metadata and a zero-byte receipt`、`G2 download sends a revision and hides incomplete or cancelled files`。共享目录历史使用稀疏超限项。 [目录记录](shared-folder-verification.md) | 实际双向 4,294,967,296 字节逐端校验长度与摘要，额外测中文长名和保留名。 |
-| 19 | 预设保留两者，跳过有回执，覆盖须二次确认并复核变化。 | S 文件回环和 `FsTransferFileTests.cpp` 的 `Atomic download keeps a racing target and handles a long Chinese name`，`FileTransferQueueTests.cpp` 的 `An unresolved conflict serializes the queue and skip has a local receipt`。 | Windows 真实测试确认目录异型和目标改写保护；普通覆盖因事务重命名共享冲突失败。Mac 明确覆盖仍未开放。批量保留两者和跳过已实现，仍需真机回归。 |
+| 18 | 两端浏览、新建目录，双向传零字节、4 GiB、超限与特殊名称文件。 | S `testGrantedBinaryTransfersKeepBothAndDoNotCommitFailedUploads`。W `G2 upload sends fixed-length raw bytes, base64url metadata and a zero-byte receipt`、`G2 download sends a revision and hides incomplete or cancelled files`。共享目录历史使用稀疏超限项。 [目录记录](shared-folder-verification.md) | 原生客户端已双向实传 4,294,967,296 字节并校验长度与摘要。待安装包交互、中文长名和保留名复测。 |
+| 19 | 预设保留两者，跳过有回执，覆盖须二次确认并复核变化。 | S 文件回环和 `FsTransferFileTests.cpp` 的 `Atomic download keeps a racing target and handles a long Chinese name`，`FileTransferQueueTests.cpp` 的 `An unresolved conflict serializes the queue and skip has a local receipt`。 | Windows 真实测试确认目录异型和目标改写保护；已修复目录租约下的共享冲突，跨机单文件覆盖通过。Mac 明确覆盖仍未开放。批量保留两者和跳过已实现，仍需真机回归。 |
 | 20 | 两台同名设备只有获准身份可访问指定共享目录。验证路径和敏感项拒绝。 | S `testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks`。历史 TLS 验证显式授权、重新配对、旧根及链接。 [目录记录](shared-folder-verification.md) | 原生 Windows 访问目标、Mac TCC 拒绝、共享根更换。 |
 | 21 | 在 iPad 用官方 Moonlight 独立完成四位审批、触控、软件键盘、退出与外接键盘。 | 引导随 Mac 构建，使用上游文档。 [iPad 取证项](mac-engine-hub-verification.md#hardware-checks-still-required) | iPadOS、Moonlight 与输入设备版本，完整实操未测。 |
 | 22 | 在 MacBook 分别验证 LAN 屏幕共享和私网 Moonlight，记录原样输入及适配。 | Mac 帮助提供路径。 [MacBook 取证项](mac-engine-hub-verification.md#hardware-checks-still-required) | 两条真实连接均待验，按系统与客户端版本限定支持。 |
@@ -81,7 +81,7 @@ Mac 的 4 GiB 回环使用 Python 客户端和测试账户，上传、提交并�
 |---|---|---|
 | 无头 beta Mac × Windows 控制伴侣 × Moonlight 6.2.0 | 用户成功断开、重连，快捷键退出后原配对仍在。只读 Mac 采样、管理接口 401 及实际版本见 [#13 串流矩阵](stream-matrix.md)。两类配对未分别确认。 | 可提示用户在对应 Moonlight 窗口手动核对或退出。自动接管、关窗和锁屏保持禁用。 |
 | G2 Mac × Windows，可达时的管理与激活 | Mac 与客户端真实 TLS/WSS 回环，以及注入身份和可移植测试。 | 回环支持测试进入下一轮。原生 DPAPI、真实 TLS 线路、隔夜及到期远程激活须以候选实机记录放行。 |
-| G2 同版，授权目录内双向普通文件 | Mac 实际 TLS 4 GiB 回环，C++ 可移植队列，#25 切换协议回归。现有目标可比较路径、大小及修改时间，预览编号后保留两者或跳过。预览名被占用会重新确认。批量保留两者和跳过已实现。Windows 明确覆盖存在共享冲突，Mac 明确覆盖仍未开放。 | 目标上限为双方协商较小值且含 4 GiB。必须完成真机实字节双向、权限变化、中断恢复及四入口切换才可承诺。 |
+| G2 同版，授权目录内双向普通文件 | Mac 实际 TLS 4 GiB 回环，C++ 可移植队列，#25 切换协议回归。现有目标可比较路径、大小及修改时间，预览编号后保留两者或跳过。预览名被占用会重新确认。批量保留两者和跳过已实现。Windows NTFS 单文件覆盖通过原生回归，Mac 明确覆盖仍未开放。 | 目标上限为双方协商较小值且含 4 GiB。必须完成真机实字节双向、权限变化、中断恢复及四入口切换才可承诺。 |
 | G2 同版，画面归属、定向结束与剪贴板 | 注入归属的回环验证。历史实际串流缺少单次身份与官方终止证据。 | 归属待确认时仅显示已观察到的数据/伴侣状态与画面待核对，禁用会话写入和双向剪贴板。先停数据再手动核对画面。 |
 | 实机回收、最后一路正常结束、显示恢复 | `#13` 部分无头证据和隔离显示诊断失败。 | #13 的自动化放权依据仍缺失。错误窗口、误锁风险或无法恢复远程访问时冻结候选。 |
 | 混版、旧码迁移或故障回退 | 历史真实回环及兼容矩阵。 | 依 [协议](../PROTOCOL.md#先探测再配对或恢复连接) 指明升级端。两种顺序、混版回退、存量凭据和文件需实机安装包验证。 |
@@ -133,4 +133,21 @@ Windows 上传到 Mac 的明确覆盖仍由 Mac 安全拒绝。两端可使用�
 - #18、#19：C++ 回环复现了暂停快照先到时仍允许旧会话交换剪贴板的情况，修复前四条断言失败。修复后先暂停、迟到确认、重新开放数据均不能恢复原会话权限，另一会话独立确认后可用。使用测试对端提供确认，未改变真实 Sunshine 归属判断。Mac 上使用临时路由、内存凭据等适配的 TLS/WSS 测试共 9 项 184 条断言通过，相关单项另连续三次各 22 条断言通过。
 - 前端 15 项及构建通过。收回优先于历史画面状态，已连上基座但归属未知时提示核对。数据重连期间保留既有画面入口。暂停时不显示剪贴板同步中，不开放键位和缩放写入。实际 WebView2 和原生控制坞仍待验。
 - Swift 全量同时设置 `SUNDECK_TEST_CLI` 和 `SUNDECK_G2_SOAK_CLIENT` 后 120 项通过，无跳过。4 GiB 上传及下载均为 4,294,967,296 字节，摘要与上文一致。CLI 3 项、Mac 可移植 Catch2 85 项、19 个 Schema 的 59 个样例通过。DMG 校验、只读挂载后的应用签名检查均通过。使用镜像内 Release CLI 复跑[隔离 IPC 场景](stream-matrix.md)通过。未安装替换运行中的基座。
-- Windows SSH 在 TCP 连接阶段超时，未运行原生测试。下一次从相同提交独立检出，在 Windows 运行前端、MSVC Release 和完整 CTest，单独核实 `[overwrite]` 与目录保护，再构建安装包并核对摘要。#13、#23、#26 仍未签收。
+- 当时 Windows SSH 在 TCP 连接阶段超时，后续已连通，结果见下节。下一次从相同提交独立检出，在 Windows 运行前端、MSVC Release 和完整 CTest，单独核实 `[overwrite]` 与目录保护，再构建安装包并核对摘要。#13、#23、#26 仍未签收。
+
+## 2026-12-14 · a8efef1 双端测试包与原生实传
+
+Windows 11 构建 26300、MSVC 19.51.36244 x64 Release、NTFS、Inno Setup 6.7.3。独立检出执行 npm ci、前端 15 项、build-win.ps1 -SkipInstall、package-win.ps1 -SkipBuild。原生 CTest 111 通过，0 失败。仅非事务卷场景跳过，测试机可写盘均为 NTFS。Mac 可移植 Catch2 85 项、CLI 3 项、19 个 Schema 的 59 个样例均通过。DMG 校验、只读挂载与应用签名检查通过。两端包未安装到现用环境。
+
+Windows 文件浏览器持有目录租约时，原版普通下载和确认覆盖在重命名时均可复现失败。改用[同目录简单文件名重命名](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)，不再按完整路径重新打开目标目录。保留目录及祖先防改名保护、版本复核、排他创建和事务回滚。测试覆盖新文件、并发占名、旧版目标、重解析点及目录保护。Mac 对已存在文件的覆盖仍安全拒绝，故事 19 保持开放。
+
+Windows 原生 SyncHttpClient 经局域网直接连接隔离的 Swift SyncServer，使用临时配对、证书指纹和已授权临时目录。SSH 只传测试配置和结果。依次上传和下载 0、1,024 和 4,294,967,296 字节，1,024 字节项明确覆盖已复核的 Windows 测试文件。独立运行和全量复跑各通过 26 条断言。全量使用只读挂载的 DMG 内 CLI 和仓库的 SSH 脚本，Swift 120 项全部通过，跨机用例耗时 133.324 秒。4 GiB 项下载 SHA-256 为 `124e808a28154d5510e7085adb321bc073185f55c706b2bd3514bc0227a86555`，与生成的源数据一致。测试没有操作 WebView2，未覆盖点击确认流程。
+
+复跑前在 Windows 独立目录构建原生测试，确认目标 SSH 主机密钥与两端可用空间。示例中的别名、路径和地址按测试环境替换。测试凭据仅经标准输入传递。
+
+```sh
+SUNDECK_TEST_SSH=win-test SUNDECK_TEST_WIN_DIR='D:\sundesk' \
+SUNDECK_TEST_MAC_IP=192.168.1.10 SUNDECK_LOG_DIR="$(mktemp -d)" \
+SUNDECK_G2_SOAK_CLIENT="$PWD/scripts/test-g2-windows-lan.py" \
+swift test --package-path apps/mac-companion --filter testLoopbackTransfersExactlyFourGiB
+```
