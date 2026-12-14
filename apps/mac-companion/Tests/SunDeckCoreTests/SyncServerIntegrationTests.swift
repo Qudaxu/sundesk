@@ -1877,7 +1877,7 @@ extension SyncServerIntegrationTests {
         child.standardInput = input
         try child.run()
         try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: [
-            "root": root, "token": pair.token, "fingerprint": fp, "port": port
+            "root": root, "token": pair.token, "fingerprint": fp, "port": port, "server_id": server.config.serverId
         ]))
         try input.fileHandleForWriting.close()
         child.waitUntilExit()

@@ -25,6 +25,11 @@
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
+#ifdef _WIN32
+#include <iostream>
+#include <windows.h>
+#include "sync/LocalFileBrowser.hpp"
+#endif
 #include "sync/Sha256.hpp"
 #include "sync/SyncHttpClient.hpp"
 #include "sync/SyncClientService.hpp"
@@ -875,3 +880,75 @@ TEST_CASE("G2 browse uses the paired TLS identity and token after the anonymous 
         CHECK(server.requestTarget() == "/api/v1/fs/roots");
     }
 }
+
+#ifdef _WIN32
+
+// Invoked explicitly by the isolated Swift test host. Never read or write a
+// real pairing store. The temporary bearer arrives over stdin only.
+TEST_CASE("Windows transfers with an isolated Mac host", "[.lan]") {
+    using namespace sundeck::sync;
+    if (!GetEnvironmentVariableW(L"SUNDECK_TEST_LAN", nullptr, 0)) SKIP("Requires the isolated Swift host");
+    const auto input = nlohmann::json::parse(std::cin);
+    const SyncCredentials credentials{.token = input.at("token").get<std::string>(),
+        .server_id = input.at("server_id").get<std::string>(),
+        .host = input.at("host").get<std::string>(), .port = input.at("port").get<std::uint16_t>(),
+        .cert_sha256 = input.at("fingerprint").get<std::string>()};
+    const auto root = input.at("root").get<std::string>();
+    TemporaryDirectory temp(CredentialStore::NewUuid());
+    const auto relative = temp.path.relative_path().generic_u8string();
+    const std::string folder(relative.begin(), relative.end());
+    const auto drives = LocalFsRoots();
+    const auto drive = std::ranges::find_if(drives, [&](const auto& item) {
+        return item.name == temp.path.root_name().string();
+    });
+    REQUIRE(drive != drives.end());
+    auto lease = LocalFsOpenDirectory(drive->id, folder);
+    SyncHttpClient client;
+    std::string block(1024 * 1024, 0);
+    for (size_t i = 0; i < block.size(); ++i) block[i] = static_cast<char>(i & 255);
+    for (const auto bytes : {0ULL, 1024ULL, 4294967296ULL}) {
+        const auto name = std::to_string(bytes) + ".bin";
+        const auto source = temp.path / "source.bin";
+        Sha256 expected;
+        {
+            std::ofstream file(source, std::ios::binary);
+            for (auto left = bytes; left;) {
+                const auto count = std::min<std::size_t>(left, block.size());
+                file.write(block.data(), count);
+                expected.Update(std::string_view(block.data(), count));
+                left -= count;
+            }
+            file.close();
+            REQUIRE(file.good());
+        }
+        const auto receipt = client.FsUpload(credentials, {root, name, CredentialStore::NewUuid(), bytes}, source);
+        REQUIRE(receipt.path == name);
+        const auto entries = client.FsStatBatch(credentials, root, {name}, [] { return true; });
+        REQUIRE(entries.size() == 1);
+        REQUIRE(entries.front().sizeBytes == bytes);
+        FsDownloadRequest request{root, name, entries.front().revision, bytes};
+        request.requireAbsent = true;
+        if (bytes == 1024) {
+            std::ofstream(temp.path / name) << "original";
+            const auto reviewed = LocalFsStat(lease, folder + "/" + name);
+            REQUIRE(reviewed);
+            request.conflict = TransferConflict::Overwrite;
+            request.requireAbsent = false;
+            request.reviewedFilename = name;
+            request.overwriteRevision = reviewed->revision;
+        }
+        const auto saved = client.FsDownload(credentials, request, lease.path());
+        REQUIRE(saved == lease.path() / name);
+        REQUIRE(std::filesystem::file_size(saved) == bytes);
+        std::ifstream file(saved, std::ios::binary);
+        Sha256 actual;
+        std::string buffer(block.size(), 0);
+        while (file.read(buffer.data(), buffer.size()) || file.gcount())
+            actual.Update(std::string_view(buffer.data(), file.gcount()));
+        REQUIRE(file.eof());
+        const auto digest = actual.FinalHex();
+        REQUIRE(digest == expected.FinalHex());
+        std::cout << "Verified " << bytes << " bytes SHA-256 " << digest << std::endl;
+    }
+}
+#endif
