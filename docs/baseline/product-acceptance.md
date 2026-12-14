@@ -58,7 +58,7 @@ Mac 的 4 GiB 回环使用 Python 客户端和测试账户，上传、提交并�
 | 16 | 从主控台、控制坞、托盘、通知反复打开同一 A 窗，保留原路径、设备、队列，纯数据可用。 | #24 `95ea682` / `3de52b2` 原生桥接与 `FloatingDockLayoutTests.cpp` 焦点用例。切换前的内部集成证据。 | #25 同版完整四入口与纯数据场景，旧通知不得改投。 |
 | 17 | 全屏中收起、关闭或按 Esc 隐藏，任务继续。焦点回到仍匹配的来源，Alt+Tab 后保持现状。 | `FloatingDockLayoutTests.cpp` 的 `file window returns focus only to the still-current origin` 有可移植回归。 | Win32/WebView2 两显示器、桌面来源、Alt+Tab、编辑和弹层。 |
 | 18 | 两端浏览、新建目录，双向传零字节、4 GiB、超限与特殊名称文件。 | S `testGrantedBinaryTransfersKeepBothAndDoNotCommitFailedUploads`。W `G2 upload sends fixed-length raw bytes, base64url metadata and a zero-byte receipt`、`G2 download sends a revision and hides incomplete or cancelled files`。共享目录历史使用稀疏超限项。 [目录记录](shared-folder-verification.md) | 实际双向 4,294,967,296 字节逐端校验长度与摘要，额外测中文长名和保留名。 |
-| 19 | 预设保留两者，跳过有回执，覆盖须二次确认并复核变化。 | S 文件回环和 `FsTransferFileTests.cpp` 的 `Atomic download keeps a racing target and handles a long Chinese name`，`FileTransferQueueTests.cpp` 的 `An unresolved conflict serializes the queue and skip has a local receipt`。 | 真实并发创建、目录异型及目标变化仍待验收。明确覆盖与同类批量处理待完成。 |
+| 19 | 预设保留两者，跳过有回执，覆盖须二次确认并复核变化。 | S 文件回环和 `FsTransferFileTests.cpp` 的 `Atomic download keeps a racing target and handles a long Chinese name`，`FileTransferQueueTests.cpp` 的 `An unresolved conflict serializes the queue and skip has a local receipt`。 | Windows 真实测试确认目录异型和目标改写保护；普通覆盖因事务重命名共享冲突失败。Mac 明确覆盖仍未开放。批量保留两者和跳过已实现，仍需真机回归。 |
 | 20 | 两台同名设备只有获准身份可访问指定共享目录。验证路径和敏感项拒绝。 | S `testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks`。历史 TLS 验证显式授权、重新配对、旧根及链接。 [目录记录](shared-folder-verification.md) | 原生 Windows 访问目标、Mac TCC 拒绝、共享根更换。 |
 | 21 | 在 iPad 用官方 Moonlight 独立完成四位审批、触控、软件键盘、退出与外接键盘。 | 引导随 Mac 构建，使用上游文档。 [iPad 取证项](mac-engine-hub-verification.md#hardware-checks-still-required) | iPadOS、Moonlight 与输入设备版本，完整实操未测。 |
 | 22 | 在 MacBook 分别验证 LAN 屏幕共享和私网 Moonlight，记录原样输入及适配。 | Mac 帮助提供路径。 [MacBook 取证项](mac-engine-hub-verification.md#hardware-checks-still-required) | 两条真实连接均待验，按系统与客户端版本限定支持。 |
@@ -81,7 +81,7 @@ Mac 的 4 GiB 回环使用 Python 客户端和测试账户，上传、提交并�
 |---|---|---|
 | 无头 beta Mac × Windows 控制伴侣 × Moonlight 6.2.0 | 用户成功断开、重连，快捷键退出后原配对仍在。只读 Mac 采样、管理接口 401 及实际版本见 [#13 串流矩阵](stream-matrix.md)。两类配对未分别确认。 | 可提示用户在对应 Moonlight 窗口手动核对或退出。自动接管、关窗和锁屏保持禁用。 |
 | G2 Mac × Windows，可达时的管理与激活 | Mac 与客户端真实 TLS/WSS 回环，以及注入身份和可移植测试。 | 回环支持测试进入下一轮。原生 DPAPI、真实 TLS 线路、隔夜及到期远程激活须以候选实机记录放行。 |
-| G2 同版，授权目录内双向普通文件 | Mac 实际 TLS 4 GiB 回环，C++ 可移植队列，#25 切换协议回归。现有目标可比较路径、大小及修改时间，预览编号后保留两者或跳过。预览名被占用会重新确认。安全覆盖与批量冲突处理仍待完成。 | 目标上限为双方协商较小值且含 4 GiB。必须完成真机实字节双向、权限变化、中断恢复及四入口切换才可承诺。 |
+| G2 同版，授权目录内双向普通文件 | Mac 实际 TLS 4 GiB 回环，C++ 可移植队列，#25 切换协议回归。现有目标可比较路径、大小及修改时间，预览编号后保留两者或跳过。预览名被占用会重新确认。批量保留两者和跳过已实现。Windows 明确覆盖存在共享冲突，Mac 明确覆盖仍未开放。 | 目标上限为双方协商较小值且含 4 GiB。必须完成真机实字节双向、权限变化、中断恢复及四入口切换才可承诺。 |
 | G2 同版，画面归属、定向结束与剪贴板 | 注入归属的回环验证。历史实际串流缺少单次身份与官方终止证据。 | 归属待确认时仅显示已观察到的数据/伴侣状态与画面待核对，禁用会话写入和双向剪贴板。先停数据再手动核对画面。 |
 | 实机回收、最后一路正常结束、显示恢复 | `#13` 部分无头证据和隔离显示诊断失败。 | #13 的自动化放权依据仍缺失。错误窗口、误锁风险或无法恢复远程访问时冻结候选。 |
 | 混版、旧码迁移或故障回退 | 历史真实回环及兼容矩阵。 | 依 [协议](../PROTOCOL.md#先探测再配对或恢复连接) 指明升级端。两种顺序、混版回退、存量凭据和文件需实机安装包验证。 |
@@ -117,3 +117,9 @@ Windows agent 在独立检出上测试了提交 `e0fde7075a36dc78b68df9333d278c2
 符号链接替换分段由于缺少创建符号链接的权限而跳过。非事务文件系统测试由于没有可写测试卷而跳过。报告未覆盖应用界面和两端实际传输，后续界面接通后仍须复测。
 
 来源是 Windows agent 的《SunDeck-NTFS-overwrite-validation-e0fde70.md》，完整日志保存在该机器的独立测试目录旁。
+
+## 遗留问题 · 双向明确覆盖
+
+Windows 11 上，候选 `7fb905d2471de294e456a5b727883a4cf074ce8b` 的真实 Mac → Windows 普通文件覆盖在确认后回到待确认，原文件保留。应用诊断为 `stage=rename_target win32_error=32`，目录租约回归在 Windows 失败。目标在确认期间改写时会重新审核，目录异型和取消保护通过。测试报告位于用户提供的本机共享目录 `sundeckshare/sundeck-win-overwrite-1cdfdee-1711/SunDeck-7fb905d-test-report.md`。
+
+Windows 上传到 Mac 的明确覆盖仍由 Mac 安全拒绝。两端可使用保留两者或跳过。2026-12-14 用户确认先记录并继续其他工作；故事 19 和 #23 的覆盖验收保持未通过。后续修复须保留目标版本复核、授权撤销、目录约束与用户文件，在同版双端复测普通覆盖及并发变化。
