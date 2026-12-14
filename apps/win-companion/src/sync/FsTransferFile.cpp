@@ -47,8 +47,11 @@ namespace fs = std::filesystem;
 }
 
 #ifdef _WIN32
-[[noreturn]] void DestinationChanged() {
-    throw SyncError("FS_CONFLICT", "The reviewed destination changed or cannot be replaced. Review it again.", 409);
+[[noreturn]] void DestinationChanged(const char* stage = "validation", DWORD nativeCode = 0) {
+    SyncError error("FS_CONFLICT", "The reviewed destination changed or cannot be replaced. Review it again.", 409);
+    error.diagnosticStage = stage;
+    error.diagnosticNativeCode = nativeCode;
+    throw error;
 }
 #endif
 
@@ -292,11 +295,11 @@ fs::path VolumePath(HANDLE file) {
     IoError();
 }
 
-[[noreturn]] void TargetOperationFailed(DWORD error) {
+[[noreturn]] void TargetOperationFailed(DWORD error, const char* stage) {
     if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ||
         error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_ACCESS_DENIED ||
         error == ERROR_SHARING_VIOLATION || error == ERROR_TRANSACTIONAL_CONFLICT)
-        DestinationChanged();
+        DestinationChanged(stage, error);
     TransactionFailure(error);
 }
 
@@ -330,7 +333,7 @@ public:
     void StageReplacement(NativeHandle staged, const fs::path& target, std::string_view revision) const {
         const auto destination = path_ / target;
         auto old = Open(destination, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-        if (!old) TargetOperationFailed(GetLastError());
+        if (!old) TargetOperationFailed(GetLastError(), "open_target");
 
         FILE_BASIC_INFO basic{};
         BY_HANDLE_FILE_INFORMATION identity{};
@@ -340,27 +343,27 @@ public:
             (basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE |
                                      FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0 ||
             identity.nNumberOfLinks != 1)
-            DestinationChanged();
+            DestinationChanged("target_metadata");
 
         // An 8.3 alias can disappear with the old file, even though the spelling that was
         // reviewed differs from the name being removed. Require the resolved name to match.
         const auto resolved = VolumePath(old.get());
         if (resolved.empty() ||
             CompareStringOrdinal(resolved.c_str(), -1, destination.c_str(), -1, TRUE) != CSTR_EQUAL)
-            DestinationChanged();
+            DestinationChanged("target_path");
         const auto fileIndex = (std::uint64_t{identity.nFileIndexHigh} << 32) | identity.nFileIndexLow;
         if (fileIndex == 0 || revision != WindowsFileRevision(fileIndex, basic.CreationTime.QuadPart,
                                                              basic.ChangeTime.QuadPart, basic.LastWriteTime.QuadPart))
-            DestinationChanged();
+            DestinationChanged("target_revision");
 
         const auto backup = path_ / PathFromUtf8(TempName());
         auto error = RenameWindowsFileExclusively(old.get(), nullptr, backup);
-        if (error != ERROR_SUCCESS) TargetOperationFailed(error);
+        if (error != ERROR_SUCCESS) TargetOperationFailed(error, "rename_target");
         error = RenameWindowsFileExclusively(staged, nullptr, destination);
-        if (error != ERROR_SUCCESS) TargetOperationFailed(error);
+        if (error != ERROR_SUCCESS) TargetOperationFailed(error, "rename_stage");
         FILE_DISPOSITION_INFO remove{TRUE};
         if (!SetFileInformationByHandle(old.get(), FileDispositionInfo, &remove, sizeof(remove)))
-            TargetOperationFailed(GetLastError());
+            TargetOperationFailed(GetLastError(), "remove_target");
     }
 
     void Commit() {

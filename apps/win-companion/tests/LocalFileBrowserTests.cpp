@@ -5,6 +5,7 @@
 #include <iterator>
 #include <filesystem>
 #include <fstream>
+#include <span>
 
 #include <windows.h>
 #include <winioctl.h>
@@ -83,6 +84,25 @@ bool CreateJunction(const std::filesystem::path& link, const std::filesystem::pa
 }
 
 }  // namespace
+
+TEST_CASE("A reviewed Windows download can replace a file while its directory lease is held", "[fs][download][overwrite][ntfs]") {
+    const TemporaryLocalTree tree;
+    if (!CanSafelyOverwrite(tree.path)) SKIP("A local NTFS volume with TxF is required.");
+    const auto target = tree.path / L"report.txt";
+    std::ofstream(target) << "local";
+    const auto root = tree.Root();
+    const auto relative = tree.Relative();
+    auto lease = LocalFsOpenDirectory(root.id, relative);
+    const auto reviewed = LocalFsStat(lease, relative + "/report.txt");
+    REQUIRE(reviewed);
+    FsDownloadFile writer(lease.path(), "report.txt", 3, {}, reviewed->revision);
+    writer.Write(std::as_bytes(std::span<const char>("new", 3)));
+    REQUIRE(writer.Commit() == lease.path() / L"report.txt");
+    std::ifstream result(target);
+    std::string contents;
+    result >> contents;
+    CHECK(contents == "new");
+}
 
 TEST_CASE("Windows local browse lists and makes directories below an opaque physical root") {
     const TemporaryLocalTree tree;
