@@ -153,3 +153,12 @@ SUNDECK_TEST_MAC_IP=192.168.1.10 SUNDECK_LOG_DIR="$(mktemp -d)" \
 SUNDECK_G2_SOAK_CLIENT="$PWD/scripts/test-g2-windows-lan.py" \
 swift test --package-path apps/mac-companion --filter testLoopbackTransfersExactlyFourGiB
 ```
+
+## 2026-12-15/16 · Windows Session 1 真实入口与跨版本/到期/崩溃复核
+
+`2026-12-15 23:47 – 2026-12-16 00:10 +08:00`（Mac `00:47 – 01:10 +09:00`），在 Windows 11 家庭版 `10.0.26300`（Session 1 解锁交互桌面、单屏 `3120×2080` 200% DPI、NTFS C:/D:、Moonlight `6.2.0.0`）上复核候选 `a8efef1`：
+
+- **正式安装与到期提示**：确认 `D:\sundeckapp\SunDeck\SunDeckWinCompanion.exe`（SHA-256 `30f90035ccacc18f576578797e71d4e1777bb03fb3200e3396337a18180d3d28`）与 `a8efef1` 构建产物一致，安装包 SHA-256 与 `dist/spec11-a8efef1/SHA256SUMS` 一致。原地升级后 `strict-license.enforced` 已清除，许可声明齐全，原 DPAPI `sync_credentials.dat` 与配置保留。真实鼠标右键正式实例系统托盘图标打开主控台，面对已到期且暂停数据的实机 Mac（`1.0.0-beta.1` / `2026121402`），准确显示「试用已到期」「激活这台 Mac」「Mac 已停止远程数据访问」「共享目录暂不可用」并禁用主控台文件传输按钮。
+- **真实托盘、冲突重试、焦点与崩溃恢复**：隔离 `a8efef1` 实例经真实 DPAPI 与局域网 TLS/WSS 连接隔离 Swift SyncServer，验证了真实鼠标右键托盘重开待确认冲突窗口（同句柄、同设备、同目录、原冲突保留）、取消并从头重试、保留两者不覆盖原文件、清理已结束、记事本前台时不抢焦点，以及强杀重启后无 `.tmp` 残留并自动凭 DPAPI 重连。原生 Windows Catch2 `[dpapi],[license],[devices],[overwrite]` 复跑 15 通过、1 跳过（无非 TxF 卷）、153 断言全通过。
+- **跨版本协议探测**：隔离 `a8efef1` Windows 实例连接模拟 1 代协议 Mac，主控台提示「更新这台 Mac 上的 SunDeck」并声明保留已有配对，验证 `sync_credentials.dat` SHA-256 未变。
+- **剩余受阻与待现场项**：系统完成通知横幅点击因 Windows 11 午夜勿扰模式（`NIIF_RESPECT_QUIET_TIME`）受阻；真实 Moonlight Desktop 串流、全屏控制坞、双屏混合 DPI（125%/150%/200%）、双端剪贴板隔离、本机收回画面核对、LAN ↔ 手机热点切网、次日回连与同名设备撤权仍待用户现场完成，详表见 [Windows 交互验收](windows-interactive-acceptance.md)。产品放行仍保持受阻。
