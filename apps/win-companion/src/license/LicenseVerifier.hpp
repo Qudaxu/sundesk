@@ -108,7 +108,7 @@ public:
     static constexpr std::string_view kDefaultPublicKeyHex = SUNDECK_LICENSE_PUBKEY_HEX;
 #else
     static constexpr std::string_view kDefaultPublicKeyHex =
-        "8237eb4fe6a19199566fe8767f6893cd9b86fe843b5a76c94c90074bac641773";
+        "b05a9a24504fffe84bc12ac5495460e4cce5051f71adc900125061c23ea0f79a";
 #endif
 
     explicit LicenseVerifier(
