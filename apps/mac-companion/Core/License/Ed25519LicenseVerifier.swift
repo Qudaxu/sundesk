@@ -182,8 +182,8 @@ public enum Base64URLCodec {
 public final class Ed25519LicenseVerifier: @unchecked Sendable {
     public static let keyPrefix = "SUNDECK1"
 
-    /// Replaceable 32-byte production Ed25519 public key placeholder (private key is NEVER stored in repo).
-    public static let defaultPublicKeyHex = "8237eb4fe6a19199566fe8767f6893cd9b86fe843b5a76c94c90074bac641773"
+    /// Replaceable 32-byte Ed25519 public key (private key is never stored in the repository).
+    public static let defaultPublicKeyHex = "b05a9a24504fffe84bc12ac5495460e4cce5051f71adc900125061c23ea0f79a"
 
     public static let defaultPublicKeyRaw: Data = dataFromHex(defaultPublicKeyHex)!
 
