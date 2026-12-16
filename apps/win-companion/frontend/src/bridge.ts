@@ -253,6 +253,7 @@ export const refreshRemoteControlState = (): void =>
 export const focusDock = (): void => post({ type: 'focus_dock' });
 export const switchToWindows = (): void => post({ type: 'switch_to_windows' });
 export const returnToRemote = (): void => post({ type: 'return_to_remote' });
+export const disconnectMoonlight = (): void => post({ type: 'disconnect_moonlight' });
 export const disconnectRemote = (): void => post({ type: 'disconnect_remote' });
 export const openSettingsWindow = (): void => post({ type: 'open_settings' });
 export const dockResize = (mode: DockModeName, width: number, height: number,

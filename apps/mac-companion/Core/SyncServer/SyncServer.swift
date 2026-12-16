@@ -36,6 +36,7 @@ public struct SyncRemoteControlBridge: Sendable {
     ) -> Result<Void, RemoteControlApplyFailure>
 
     public let restoreSessionBaseline: @Sendable (SyncLicenseInfo) -> Void
+    public let setKeymapPausedForReclaim: @Sendable (Bool) -> Void
 
     public init(
         currentState: @escaping @Sendable (_ clipboardSyncEnabled: Bool, _ licenseInfo: SyncLicenseInfo) -> RemoteHostState,
@@ -45,11 +46,13 @@ public struct SyncRemoteControlBridge: Sendable {
             _ licenseInfo: SyncLicenseInfo,
             _ setClipboardSyncEnabled: @escaping @Sendable (Bool) -> Void
         ) -> Result<Void, RemoteControlApplyFailure>,
-        restoreSessionBaseline: @escaping @Sendable (SyncLicenseInfo) -> Void = { _ in }
+        restoreSessionBaseline: @escaping @Sendable (SyncLicenseInfo) -> Void = { _ in },
+        setKeymapPausedForReclaim: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         self.currentState = currentState
         self.applyChanges = applyChanges
         self.restoreSessionBaseline = restoreSessionBaseline
+        self.setKeymapPausedForReclaim = setKeymapPausedForReclaim
     }
 
     public static func live(
@@ -195,6 +198,10 @@ public struct SyncRemoteControlBridge: Sendable {
                 if license.capabilities.dynamicHiDPI {
                     _ = displayManager.applyScaleMode(.auto)
                 }
+            },
+            setKeymapPausedForReclaim: { paused in
+                inputInterceptor.flushSyntheticKeys(reason: paused ? "host_reclaim" : "host_resume")
+                inputInterceptor.setPaused(paused)
             }
         )
     }
@@ -256,6 +263,9 @@ public final class SyncServer: @unchecked Sendable {
     private var previouslyConfirmedSessionIds: Set<String> = []
     // Test fixtures may inject an independent observation before starting the server.
     var sessionOwnershipEvidence: (@Sendable (SessionIntent, UUID) -> Bool)?
+    /// Allows a single authenticated companion to claim session control when no other paired
+    /// companion is simultaneously active and remote data access is not paused.
+    public var allowSingleActiveCompanionControl: Bool = false
     private static let retainedSessionCount = 128
 
     public var onGenerationMismatch: (@Sendable () -> Void)?
@@ -489,6 +499,7 @@ public final class SyncServer: @unchecked Sendable {
             connection.close(sendWSClose: false, reason: "Mac paused remote data")
         }
         invalidateConfirmedSession()
+        remoteControlBridge?.setKeymapPausedForReclaim(true)
 
         // Keep the authenticated control channel open for truthful feedback and requery.
         for connection in currentConnections where connection.isWebSocketActive {
@@ -510,6 +521,7 @@ public final class SyncServer: @unchecked Sendable {
             }
             self.remoteDataPaused = false
             self.lock.unlock()
+            self.remoteControlBridge?.setKeymapPausedForReclaim(false)
             self.refreshClipboardDelivery()
             self.broadcastHostState(reason: .hostChanged)
             self.invalidateFolderViews(clientIds: self.sharedFolderStatus().allowedClientIds)
@@ -1027,11 +1039,18 @@ public final class SyncServer: @unchecked Sendable {
         var state = SessionState(identity: intent, status: .pending)
         session.sendSessionState(state)
 
-        // Production has no independent evidence that can confirm the viewing device.
+        let hasExplicitEvidence = sessionOwnershipEvidence?(intent, session.id) == true
+        let activeClients = Set(connections.values.compactMap {
+            $0.isWebSocketActive ? $0.authenticatedClientId?.lowercased() : nil
+        })
+        let singleActiveCompanion = allowSingleActiveCompanionControl &&
+            activeClients.count == 1 &&
+            activeClients.contains(clientId.lowercased())
+
         if remoteDataTicket() != nil,
            !previouslyConfirmedSessionIds.contains(sessionId),
            !sessionResults.contains(where: { $0.state.status == .confirmed }),
-           sessionOwnershipEvidence?(intent, session.id) == true {
+           (hasExplicitEvidence || singleActiveCompanion) {
             previouslyConfirmedSessionIds.insert(sessionId)
             state.status = .confirmed
         } else {

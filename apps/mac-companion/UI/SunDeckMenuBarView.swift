@@ -22,12 +22,18 @@ struct SunDeckMenuBarView: View {
         }
         .keyboardShortcut(",")
 
-        Button(!model.showsVideoActivity && model.canReclaim
-            ? t("Stop remote data access", zh: "停止数据访问")
-            : t("Reclaim Mac", zh: "收回本机")) {
-            delegate.reclaimRemoteData()
+        if model.syncState.remoteDataPaused {
+            Button(t("Resume remote data", zh: "恢复远程数据")) {
+                delegate.resumeRemoteData()
+            }
+        } else {
+            Button(!model.showsVideoActivity && model.canReclaim
+                ? t("Stop remote data access", zh: "停止数据访问")
+                : t("Reclaim Mac", zh: "收回本机")) {
+                delegate.reclaimRemoteData()
+            }
+            .disabled(!model.canReclaim)
         }
-        .disabled(!model.canReclaim)
 
         Menu(t("Help & Feedback", zh: "帮助与反馈")) {
             Button(t("Direct connection guide…", zh: "直连指南…")) {

@@ -1844,6 +1844,51 @@ private final class IntegrationMockDisplayDriver: VirtualDisplayDriver, @uncheck
 }
 
 extension SyncServerIntegrationTests {
+    func testSingleActiveCompanionControlConfirmsAloneAndBlocksMultiClientOrReclaim() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        server.allowSingleActiveCompanionControl = true
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+
+        let clientA = UUID().uuidString.lowercased()
+        let tokenA = try pairSessionClient(server, id: clientA)
+        let wsA = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenA, clientId: clientA)
+        defer { wsA.close() }
+        _ = try readObject(wsA) // initial remote_state_sync
+
+        // Single active authenticated companion confirms session control without Sunshine evidence
+        let sid1 = UUID().uuidString.lowercased()
+        try sendSessionIntent(wsA, serverId: server.config.serverId, clientId: clientA, sessionId: sid1)
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "confirmed")
+
+        // Host reclaim immediately revokes session control and blocks new confirmation until resumed
+        server.reclaimRemoteData()
+        _ = try readObject(wsA) // session_state unknown
+        _ = try readObject(wsA) // remote_state_sync paused
+        let sid2 = UUID().uuidString.lowercased()
+        try sendSessionIntent(wsA, serverId: server.config.serverId, clientId: clientA, sessionId: sid2)
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "unknown")
+
+        // After resume, if a second distinct companion is simultaneously connected, ambiguous takeover stays unknown
+        server.resumeRemoteData()
+        _ = try readObject(wsA) // remote_state_sync resumed
+        let clientB = UUID().uuidString.lowercased()
+        let tokenB = try pairSessionClient(server, id: clientB)
+        let wsB = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenB, clientId: clientB)
+        defer { wsB.close() }
+        _ = try readObject(wsB) // initial remote_state_sync
+
+        let sid3 = UUID().uuidString.lowercased()
+        try sendSessionIntent(wsB, serverId: server.config.serverId, clientId: clientB, sessionId: sid3)
+        XCTAssertEqual(try readObject(wsB)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsB)["status"] as? String, "unknown")
+    }
+
     func testLoopbackTransfersExactlyFourGiB() throws {
         guard let script = ProcessInfo.processInfo.environment["SUNDECK_G2_SOAK_CLIENT"], !script.isEmpty else {
             throw XCTSkip("Set SUNDECK_G2_SOAK_CLIENT to the absolute path of scripts/test-g2-4gib-client.py.")

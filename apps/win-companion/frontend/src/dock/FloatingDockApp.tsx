@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AppWindow, ArrowLeftRight, Film, Keyboard, Monitor, Power, Settings, X } from 'lucide-react';
 import {
-  browserPreviewState, dockResize, focusDock, isInsideWebView, onState, openFileTransfers,
+  browserPreviewState, disconnectMoonlight, dockResize, focusDock, isInsideWebView, onState, openFileTransfers,
   refreshRemoteControlState, requestState, switchToWindows,
 } from '../bridge';
 import { CollapsedStrip } from './CollapsedStrip';
@@ -146,10 +146,22 @@ export default function FloatingDockApp() {
           {(panel === 'display' || panel === 'quality') && <DisplayPanel state={state} section={panel} />}
           {panel === 'keymap' && <KeymapPanel state={state} />}
           {panel === 'session' && <SessionPanel state={state} />}
-          {panel === 'end' && <p className="sd-dock-surface rounded-b-xl p-3 text-sm">
-            {t('Use Moonlight’s Quit Session action in the stream you want to end. SunDeck cannot verify which Moonlight window belongs to this session.',
-              '请在要结束的 Moonlight 画面中退出会话。SunDeck 暂无法核对该会话对应的窗口。')}
-          </p>}
+          {panel === 'end' && <div className="sd-dock-surface space-y-3 rounded-b-xl p-3 text-sm">
+            <p className="text-[var(--sd-text-secondary)]">
+              {t('Close the local Moonlight stream window on this PC? Apps running on your Mac will stay open and the Mac will not lock.',
+                '关闭本机 Moonlight 串流窗口并结束观看？Mac 上正在运行的应用不会被关闭，也不会锁屏。')}
+            </p>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => { disconnectMoonlight(); close(); }}
+                className="flex-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700">
+                {t('Confirm End Stream', '确认结束串流')}
+              </button>
+              <button type="button" onClick={closePanel}
+                className="rounded-lg bg-[var(--sd-bg-subtle)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--sd-bg-hover)]">
+                {t('Cancel', '取消')}
+              </button>
+            </div>
+          </div>}
         </div>
       )}
       {open && (

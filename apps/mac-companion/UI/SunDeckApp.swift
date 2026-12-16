@@ -311,6 +311,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             )
+            sync.allowSingleActiveCompanionControl = true
             sync.onGenerationMismatch = { [weak self] in
                 Task { @MainActor [weak self] in self?.model.controllerUpdateNeeded = true }
             }

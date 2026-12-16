@@ -325,3 +325,43 @@ test('reclaim overrides stale confirmation and reopening data does not restore t
     setLanguageOverrideForTests(null);
   }
 });
+
+test('dashboard allows connecting again when session status is unknown and Moonlight is not streaming', async () => {
+  const { Dashboard } = await vite.ssrLoadModule('/src/Dashboard.tsx');
+  const state = {
+    ...browserPreviewState, sync_state: 'connected', moonlight_installed: true, moonlight_streaming: false,
+    license: { ...browserPreviewState.license, tier: 'pro' },
+    setup_status: { ...browserPreviewState.setup_status, companion_session_status: 'unknown',
+      picture_previously_confirmed: false, active_stream_route: 'lan', stream_launching: false },
+    remote_state: { ...browserPreviewState.remote_state, remote_data_paused: false },
+  };
+  const render = () => renderToStaticMarkup(createElement(Dashboard, { state }));
+  setLanguageOverrideForTests('en');
+  try {
+    assert.match(render(), /Check the current picture/);
+    assert.match(render(), /Connect again/);
+    state.moonlight_streaming = true;
+    assert.match(render(), /Check the current picture/);
+    assert.doesNotMatch(render(), /Connect again/);
+  } finally {
+    setLanguageOverrideForTests(null);
+  }
+});
+
+test('native state exposes quality preset fields and switch_to_windows minimizes Moonlight instead of opening Dashboard', async () => {
+  const { readFileSync } = await import('node:fs');
+  const mainCpp = readFileSync(new URL('../../src/main.cpp', import.meta.url), 'utf8');
+  const buildStateStart = mainCpp.indexOf('nlohmann::json AppContext::BuildStateJson()');
+  const buildStateEnd = mainCpp.indexOf('bool SaveSettings(', buildStateStart);
+  const buildStateBody = mainCpp.slice(buildStateStart, buildStateEnd);
+  assert.match(buildStateBody, /"quality_preset"/);
+  assert.match(buildStateBody, /"refresh_policy"/);
+  assert.match(buildStateBody, /"vsync_override"/);
+  assert.match(buildStateBody, /"frame_pacing_override"/);
+  assert.match(mainCpp, /else if \(type == "switch_to_windows"\)\s*\{[^}]*SwitchToWindowsDesktop\(\)/);
+  assert.match(mainCpp, /else if \(type == "return_to_remote"\)\s*\{[^}]*ReturnToMoonlight\(\)/);
+  assert.match(mainCpp, /else if \(type == "disconnect_moonlight"\)\s*\{[^}]*DisconnectMoonlight\(\)/);
+  assert.match(mainCpp, /wasPaused && ctx\.moonlightStreaming && !ctx\.activeStreamRoute\.empty\(\) && ctx\.sync[\s\S]*BeginStreamIntent\(\)/);
+  const trayCpp = readFileSync(new URL('../../src/ui/TrayController.cpp', import.meta.url), 'utf8');
+  assert.match(trayCpp, /返回远程画面\(&R\)/);
+});

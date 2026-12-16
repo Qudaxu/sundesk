@@ -78,7 +78,10 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
                                  : i18n::W(L"Mac Sync Service Disconnected", L"Mac 同步服务未连接"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
-                  kTrayCmdReturnToRemote, i18n::W(L"Check Moonlight Picture (&R)", L"核对 Moonlight 画面(&R)"));
+                  kTrayCmdReturnToRemote,
+                  data.dataPaused
+                      ? i18n::W(L"Check Moonlight Picture (&R)", L"核对 Moonlight 画面(&R)")
+                      : i18n::W(L"Return to Remote Stream (&R)", L"返回远程画面(&R)"));
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, i18n::W(L"Open Dashboard (&S)...", L"打开主控台(&S)..."));
     if (data.fileTransfersReady)
         ::AppendMenuW(menu, MF_STRING, kTrayCmdFileTransfers, i18n::W(L"File Transfers (&F)...", L"文件传输(&F)..."));

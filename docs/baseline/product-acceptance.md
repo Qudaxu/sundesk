@@ -162,3 +162,18 @@ swift test --package-path apps/mac-companion --filter testLoopbackTransfersExact
 - **真实托盘、冲突重试、焦点与崩溃恢复**：隔离 `a8efef1` 实例经真实 DPAPI 与局域网 TLS/WSS 连接隔离 Swift SyncServer，验证了真实鼠标右键托盘重开待确认冲突窗口（同句柄、同设备、同目录、原冲突保留）、取消并从头重试、保留两者不覆盖原文件、清理已结束、记事本前台时不抢焦点，以及强杀重启后无 `.tmp` 残留并自动凭 DPAPI 重连。原生 Windows Catch2 `[dpapi],[license],[devices],[overwrite]` 复跑 15 通过、1 跳过（无非 TxF 卷）、153 断言全通过。
 - **跨版本协议探测**：隔离 `a8efef1` Windows 实例连接模拟 1 代协议 Mac，主控台提示「更新这台 Mac 上的 SunDeck」并声明保留已有配对，验证 `sync_credentials.dat` SHA-256 未变。
 - **剩余受阻与待现场项**：系统完成通知横幅点击因 Windows 11 午夜勿扰模式（`NIIF_RESPECT_QUIET_TIME`）受阻；真实 Moonlight Desktop 串流、全屏控制坞、双屏混合 DPI（125%/150%/200%）、双端剪贴板隔离、本机收回画面核对、LAN ↔ 手机热点切网、次日回连与同名设备撤权仍待用户现场完成，详表见 [Windows 交互验收](windows-interactive-acceptance.md)。产品放行仍保持受阻。
+
+## 2026-12-16 · Mac 公钥更新构建 `b10503b`（`2026121601`）
+
+为启用 `origin/codex/spec-11`（`1f54224` / `863c432`）中的新 Ed25519 验签公钥（`b05a9a24...`）以完成实机 PRO 激活与后续现场验收，合入 `1f54224` 后单独登记 Mac 构建（`apps/win-companion` 无代码变更，Windows 端继续使用 `a8efef1` 正式安装实例）：
+
+- **提交**：`b10503b0178355d9be8fd8e6306ff377f81bb2e2`
+- **版本 / 构建号**：`1.0.0-beta.1` / `2026121601`（`SunDeck Local Dev` 签名，未公证）
+- **DMG SHA-256**：`f1338029655edc167f593ee10ee7678982f9d817e01235d0dbda628f738d1af7`
+- **二进制 `SunDeckMacCompanion` SHA-256**：`a85b424691d0f7b60537681f27e51de8c9d234be7c0bb35714f3caae51a45468`
+- **预检**：`scripts/verify-mac-license-pubkey.py` 通过，`LicenseVerifierTests` 7/7 通过，已安装至 `/Applications/SunDeck.app`。按交接规范，此前 `a8efef1` 构建的 Mac 证据不自动外推至本次新构建。
+- **实机 Pro 与现场更新（2026-12-16 01:32 – 2026-12-17 00:30 +09:00）**：
+  - Mac 经新公钥验证离线授权后进入 `Host Pro` 并恢复 B2 键位引擎；Windows 自动重连并读回 `Host Pro` 与共享目录。
+  - 现场依次验证并通过：**第 1 项（关闭勿扰后系统完成通知横幅点击重开）**、**第 2 项（真实 Moonlight Desktop 串流、全屏悬浮控制坞 7 项动作含显示缩放/键位/画质/双向剪贴板/文件传输/切回 Windows ↔ 返回远程桌面/二次确认结束串流、`Alt+Tab` 不抢焦点）**、**第 3 项（Mac 本机收回立即隐藏控制坞、暂停并释放 B2 键位无 Ctrl 粘连、停数据保留配对、Mac 菜单栏一键恢复远程数据、Windows 主控台与托盘自动还原为「返回远程桌面/返回远程画面」）**。
+  - 本轮实机验收共定位并修复 6 项跨端/Windows 缺陷（`Dashboard.tsx` 再次连接入口、`ShouldShowFloatingDock` 控制坞可见性、`BuildStateJson` 画质字段、`switch_to_windows`/`return_to_remote`/`disconnect_moonlight` 闭环、Mac `SyncServer` 单活伴侣控制权与收回暂停键位、Mac 菜单栏恢复入口及 Windows 恢复自动重发 `BeginStreamIntent` 与托盘文案）；最终实机运行 Mac `2026121702`（SHA-256 `46b69089f45807953cde16e61f535cd3aa2b833804862ec520c0411322b11eed`）与 Windows `SunDeckWinCompanion.exe`（SHA-256 `59ec3b01948d43fa3d9b5287591d2305a48dd49e4696ad624cf0b11375fde328`），前端 17/17、Windows 原生 CTest 112 通过 / 1 跳过 / 0 失败、Swift 相关回归全通过。
+  - **仅余环境受限项**：第 4 项（LAN ↔ 手机热点 ↔ LAN 切网与 DERP）、次日回连、非 TxF 卷覆盖、双屏混合 DPI、第二台同名 Windows、iPad/MacBook 直连，以及基于最新修复提交重打一对冻结安装包（DMG + Inno Setup）与正式签名公证。

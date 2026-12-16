@@ -136,7 +136,8 @@ export function Dashboard({ state, openSettings, openLicense }: {
             disabled={setup.stream_launching || state.device_changing} onClick={task.run}>
             {setup.stream_launching ? t('Connecting…', '正在连接…') : task.action}
           </button>
-          {reclaimed && connected && !setup.stream_launching && !state.moonlight_streaming && (!dataPaused || expired) &&
+          {(reclaimed || (uncertainPicture && !confirmedPicture)) && connected && !mismatch && !setup.stream_launching && !state.moonlight_streaming &&
+            ((expired && (!dataPaused || reclaimed)) || (!dataPaused && state.moonlight_installed)) &&
             <button type="button" className={`${secondary} ml-2 mt-2`} onClick={expired ? openLicense : launchRemoteStream}>
               {expired ? t('Activate this Mac', '激活这台 Mac') : t('Connect again', '再次连接')}
             </button>}

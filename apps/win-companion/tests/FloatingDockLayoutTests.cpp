@@ -84,3 +84,45 @@ TEST_CASE("file window returns focus only to the still-current origin") {
     CHECK_FALSE(CanReturnTransferFocus(true, false, true));
     CHECK_FALSE(CanReturnTransferFocus(true, true, false));
 }
+
+TEST_CASE("floating dock shows for companion-launched streams even when ownership is unknown and hides on reclaim") {
+    DockVisibilityInput base{};
+    base.dockAvailable = true;
+    base.dockEnabled = true;
+    base.moonlightStreaming = true;
+    base.moonlightMinimized = false;
+    base.moonlightOrDockFocused = true;
+    base.hasActiveStreamRoute = true;
+    base.remoteDataPaused = false;
+    base.companionSessionStatus = "unknown";
+
+    CHECK(ShouldShowFloatingDock(base));
+
+    auto confirmed = base;
+    confirmed.companionSessionStatus = "confirmed";
+    CHECK(ShouldShowFloatingDock(confirmed));
+
+    auto pending = base;
+    pending.companionSessionStatus = "pending";
+    CHECK(ShouldShowFloatingDock(pending));
+
+    auto reclaimedStatus = base;
+    reclaimedStatus.companionSessionStatus = "host_reclaim";
+    CHECK_FALSE(ShouldShowFloatingDock(reclaimedStatus));
+
+    auto pausedData = base;
+    pausedData.remoteDataPaused = true;
+    CHECK_FALSE(ShouldShowFloatingDock(pausedData));
+
+    auto ended = base;
+    ended.companionSessionStatus = "ended";
+    CHECK_FALSE(ShouldShowFloatingDock(ended));
+
+    auto directMoonlight = base;
+    directMoonlight.hasActiveStreamRoute = false;
+    CHECK_FALSE(ShouldShowFloatingDock(directMoonlight));
+
+    auto unfocused = base;
+    unfocused.moonlightOrDockFocused = false;
+    CHECK_FALSE(ShouldShowFloatingDock(unfocused));
+}

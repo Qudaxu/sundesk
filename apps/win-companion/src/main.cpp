@@ -705,10 +705,16 @@ sundeck::setup::StreamPresetOptions CurrentPresetOptions(const AppContext& ctx);
 sundeck::setup::RouteTier CurrentRouteTier(const AppContext& ctx);
 
 bool AppContext::ShouldShowDock() const {
-    return dock && dock->hwnd() && dockEnabled && moonlightStreaming && !moonlightMinimized &&
-           (moonlightFocused || ::GetForegroundWindow() == dock->hwnd()) &&
-           !activeStreamRoute.empty() && picturePreviouslyConfirmed &&
-           (companionSessionStatus == "confirmed" || companionSessionStatus == "unknown");
+    return sundeck::win::ShouldShowFloatingDock({
+        .dockAvailable = dock && dock->hwnd() != nullptr,
+        .dockEnabled = dockEnabled,
+        .moonlightStreaming = moonlightStreaming,
+        .moonlightMinimized = moonlightMinimized,
+        .moonlightOrDockFocused = moonlightFocused || (dock && ::GetForegroundWindow() == dock->hwnd()),
+        .hasActiveStreamRoute = !activeStreamRoute.empty(),
+        .remoteDataPaused = sundeck::sync::JsonBool(remoteState, "remote_data_paused", false),
+        .companionSessionStatus = companionSessionStatus,
+    });
 }
 
 nlohmann::json AppContext::BuildStateJson() const {
@@ -739,6 +745,10 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"moonlight_installed", !moonlightPath.empty()},
             {"moonlight_path", PathToUtf8(moonlightPath)},
             {"moonlight_optimized", moonlightOptimized},
+            {"quality_preset", qualityPreset},
+            {"refresh_policy", refreshPolicy},
+            {"vsync_override", vsyncOverride},
+            {"frame_pacing_override", framePacingOverride},
             {"clipboard_paused", clipboardPaused},
             {"last_clipboard", lastClipboard},
             {"dock_enabled", dockEnabled},
@@ -1420,13 +1430,31 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message) {
             ctx.sync->SendRemoteControlUpdate(std::move(changes));
         } else if (type == "remote_control_refresh") {
             ctx.sync->RequestRemoteState();
-        } else if (type == "switch_to_windows" || type == "open_settings") {
+        } else if (type == "switch_to_windows") {
+            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+            if (!sundeck::win::SwitchToWindowsDesktop()) {
+                OpenDashboard(ctx);
+            }
+        } else if (type == "open_settings") {
             if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
             OpenDashboard(ctx);
         } else if (type == "focus_dock") {
             if (ctx.ShouldShowDock()) ctx.dock->FocusForInput();
         } else if (type == "return_to_remote") {
-            ShowMoonlightCheck(ctx);
+            const bool dataPaused = sundeck::sync::JsonBool(ctx.remoteState, "remote_data_paused", false);
+            if (dataPaused || ctx.companionSessionStatus == "host_reclaim" ||
+                !sundeck::win::ReturnToMoonlight()) {
+                ShowMoonlightCheck(ctx);
+            }
+        } else if (type == "disconnect_moonlight") {
+            if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
+            if (sundeck::win::DisconnectMoonlight()) {
+                ctx.streamStatusMessage = sundeck::win::i18n::U8Str(
+                    "Closed local Moonlight window.", "已关闭本机 Moonlight 串流窗口。");
+            } else {
+                ShowMoonlightCheck(ctx);
+            }
+            RefreshUi(ctx);
         } else if (type == "open_moonlight") {
             if (!ctx.moonlightPath.empty()) {
                 ::ShellExecuteW(ctx.window, L"open", ctx.moonlightPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1687,12 +1715,17 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         }
         SyncDockVisibility(ctx);
     } else if (type == "remote_state_sync") {
+        const bool wasPaused = JsonBool(ctx.remoteState, "remote_data_paused", false);
         ctx.remoteState = JsonValueOrNull(event, "state");
-        if (JsonBool(ctx.remoteState, "remote_data_paused", false)) {
+        const bool nowPaused = JsonBool(ctx.remoteState, "remote_data_paused", false);
+        if (nowPaused) {
             ctx.reconnectPending = false;
             ctx.picturePreviouslyConfirmed = false;
             SyncDockVisibility(ctx);
             if (ctx.transferQueue) ctx.transferQueue->SetAccess(TransferAccess::Revoked);
+        } else if (wasPaused && ctx.moonlightStreaming && !ctx.activeStreamRoute.empty() && ctx.sync) {
+            ctx.sync->BeginStreamIntent();
+            SyncDockVisibility(ctx);
         }
         if (!ctx.transferHostVerified && ctx.paired && ctx.syncState == "connected" &&
             JsonString(ctx.remoteState, "server_id") == ctx.activeDeviceId) {
@@ -1769,12 +1802,16 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     ctx->transferNotificationJob.clear();
                 } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
                     const auto origin = ::GetForegroundWindow();
+                    const bool dataPaused = sundeck::sync::JsonBool(ctx->remoteState, "remote_data_paused", false);
                     const int command = ctx->tray.ShowContextMenu(
                         {ctx->syncState == "connected", ctx->clipboardPaused,
-                         ctx->dockEnabled, ctx->moonlightStreaming, ctx->fileTransfersReady});
+                         ctx->dockEnabled, ctx->moonlightStreaming, ctx->fileTransfersReady, dataPaused});
                     if (command == sundeck::win::kTrayCmdReturnToRemote) {
-                        ShowMoonlightCheck(*ctx);
-                        OpenDashboard(*ctx);
+                        if (dataPaused || ctx->companionSessionStatus == "host_reclaim" ||
+                            !sundeck::win::ReturnToMoonlight()) {
+                            ShowMoonlightCheck(*ctx);
+                            OpenDashboard(*ctx);
+                        }
                     }
                     if (command == sundeck::win::kTrayCmdSettings) OpenDashboard(*ctx);
                     if (command == sundeck::win::kTrayCmdFileTransfers) OpenFileTransfers(*ctx, origin);
@@ -1870,7 +1907,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     ctx->moonlightMinimized = minimized;
                     ctx->moonlightFocused = focused;
                     ctx->moonlightStreaming = streaming;
-                    if (streaming && ctx->picturePreviouslyConfirmed && !ctx->activeStreamRoute.empty()) {
+                    if (streaming && !ctx->activeStreamRoute.empty()) {
                         ctx->activePictureObserved = true;
                     }
                     if (!streaming && ctx->activePictureObserved && !ctx->streamLaunching) {
