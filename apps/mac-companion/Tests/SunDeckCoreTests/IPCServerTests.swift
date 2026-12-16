@@ -231,6 +231,55 @@ final class IPCServerTests: XCTestCase {
         XCTAssertEqual(driver.invalidateCount, 2)
     }
 
+    func testCLIWithSimulatedDisplayAndRepeatedUndo() throws {
+        guard let cli = ProcessInfo.processInfo.environment["SUNDECK_TEST_CLI"] else {
+            throw XCTSkip("Set SUNDECK_TEST_CLI to the built sundeck-cli executable")
+        }
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let socket = tempDir.appendingPathComponent("cli.sock").path
+        let logger = StructuredLogger(logFileURL: tempDir.appendingPathComponent("host.log"))
+        let driver = MockVirtualDisplayDriver()
+        let manager = VirtualDisplayManager(
+            driver: driver, watchdog: SunshineWatchdog(disabled: true, logger: logger),
+            powerManager: PowerAssertionManager(driver: TestNoOpPowerDriver(), logger: logger),
+            logger: logger, persistentStandby: false
+        )
+        let server = IPCServer(socketPath: socket, logger: logger) { manager.handleIPCRequest($0) }
+        try server.start()
+        defer { server.stop() }
+
+        func run(_ args: String...) throws -> [String: Any] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: cli)
+            process.arguments = args + ["--strict"]
+            process.environment = [
+                "SUNDECK_SOCKET_PATH": socket, "SUNDECK_LOG_DIR": tempDir.path,
+                "SUNSHINE_CLIENT_WIDTH": "2560", "SUNSHINE_CLIENT_HEIGHT": "1600",
+                "SUNSHINE_CLIENT_FPS": "60", "SUNSHINE_APP_NAME": "Desktop"
+            ]
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(reply["ok"] as? Bool, true)
+            return reply
+        }
+
+        let start = try run("session", "start")
+        XCTAssertEqual(start["applied_logical_width"] as? Int, 1280)
+        XCTAssertEqual(start["applied_logical_height"] as? Int, 800)
+        let display = try XCTUnwrap(start["display_id"] as? Int)
+        XCTAssertEqual(try run("status")["active_display_id"] as? Int, display)
+        XCTAssertEqual(try run("session", "stop")["destroyed_display_id"] as? Int, display)
+        XCTAssertTrue(try run("session", "stop")["destroyed_display_id"] is NSNull)
+        XCTAssertTrue(try run("status")["active_display_id"] is NSNull)
+        XCTAssertEqual(driver.invalidateCount, 1)
+    }
+
     func testPersistentStandbyReusesDisplayIDInPlace() throws {
         let tempDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }

@@ -36,11 +36,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
-#ifdef StrictLicense
-OutputBaseFilename=SunDeck-Strict-Free-Setup-{#MyAppVersion}-x64
-#else
 OutputBaseFilename=SunDeck-Setup-{#MyAppVersion}-x64
-#endif
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -58,26 +54,19 @@ Name: "autostart"; Description: "登录 Windows 时自动启动 SunDeck"; GroupD
 
 [Files]
 Source: "{#BuildDir}\SunDeckWinCompanion.exe"; DestDir: "{app}"; Flags: ignoreversion
-#ifdef StrictLicense
-Source: "strict-license.enforced"; DestDir: "{app}"; Flags: ignoreversion
-#endif
 Source: "{#BuildDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\fmt.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libcrypto-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\libsodium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libssl-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\spdlog.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#UiDir}\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#VcpkgShare}\fmt\copyright"; DestDir: "{app}\licenses"; DestName: "fmt.txt"
-Source: "{#VcpkgShare}\libsodium\copyright"; DestDir: "{app}\licenses"; DestName: "libsodium.txt"
 Source: "{#VcpkgShare}\openssl\copyright"; DestDir: "{app}\licenses"; DestName: "openssl.txt"
 Source: "{#VcpkgShare}\spdlog\copyright"; DestDir: "{app}\licenses"; DestName: "spdlog.txt"
 Source: "{#VcpkgShare}\webview2\copyright"; DestDir: "{app}\licenses"; DestName: "webview2.txt"
 
-#ifndef StrictLicense
 [InstallDelete]
 Type: files; Name: "{app}\strict-license.enforced"
-#endif
 
 [Icons]
 Name: "{autoprograms}\SunDeck"; Filename: "{app}\SunDeckWinCompanion.exe"

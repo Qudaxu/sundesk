@@ -1,6 +1,7 @@
 #include "license/LicenseStore.hpp"
 
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -34,15 +35,46 @@ LicenseStore LicenseStore::ForDevice(std::string_view serverId) const {
                         (sync::Sha256::Hex(serverId) + ".dat"));
 }
 
-std::optional<StoredLicenseRecord> LicenseStore::Load() const {
-    std::ifstream input(filePath_, std::ios::binary | std::ios::ate);
-    if (!input) return std::nullopt;
-    const auto end = input.tellg();
-    if (end <= 0) return std::nullopt;
-    std::vector<char> encrypted(static_cast<std::size_t>(end));
-    input.seekg(0);
-    input.read(encrypted.data(), end);
-    if (!input) throw std::runtime_error("failed to read license store");
+namespace {
+
+using FileHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+
+FileHandle OpenStore(const std::filesystem::path& path, DWORD access) {
+    const HANDLE file = ::CreateFileW(path.c_str(), access, FILE_SHARE_READ,
+                                     nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file != INVALID_HANDLE_VALUE) return FileHandle(file, ::CloseHandle);
+    const DWORD error = ::GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        return FileHandle(nullptr, ::CloseHandle);
+    throw std::runtime_error("failed to open legacy license");
+}
+
+std::string ReadEncrypted(HANDLE file) {
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 65536)
+        throw std::runtime_error("invalid legacy license size");
+    std::string encrypted(static_cast<std::size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    const auto length = static_cast<DWORD>(encrypted.size());
+    if (!::ReadFile(file, encrypted.data(), length, &read, nullptr) || read != length)
+        throw std::runtime_error("failed to read legacy license");
+    return encrypted;
+}
+
+}  // namespace
+
+std::optional<std::string> LicenseStore::Revision() const {
+    const auto file = OpenStore(filePath_, GENERIC_READ);
+    if (!file) return std::nullopt;
+    return sync::Sha256::Hex(ReadEncrypted(file.get()));
+}
+
+std::optional<StoredLicenseRecord> LicenseStore::Load(std::string_view expectedRevision) const {
+    const auto file = OpenStore(filePath_, GENERIC_READ);
+    if (!file) return std::nullopt;
+    auto encrypted = ReadEncrypted(file.get());
+    if (!expectedRevision.empty() && sync::Sha256::Hex(encrypted) != expectedRevision)
+        return std::nullopt;
 
     DATA_BLOB encryptedBlob{static_cast<DWORD>(encrypted.size()),
                             reinterpret_cast<BYTE*>(encrypted.data())};
@@ -65,11 +97,24 @@ std::optional<StoredLicenseRecord> LicenseStore::Load() const {
 
     StoredLicenseRecord record;
     record.license_key = json.at("license_key").get<std::string>();
-    record.source = json.value("source", "manual");
+    const auto source = json.find("source");
+    record.source = source != json.end() && source->is_string() ? source->get<std::string>() : "manual";
     if (record.license_key.empty()) return std::nullopt;
     return record;
 }
 
+bool LicenseStore::ClearIfRevision(std::string_view expectedRevision) const {
+    if (expectedRevision.empty()) return false;
+    // Prevent replacement between reading the encrypted bytes and marking this handle for deletion.
+    const auto file = OpenStore(filePath_, GENERIC_READ | DELETE);
+    if (!file || sync::Sha256::Hex(ReadEncrypted(file.get())) != expectedRevision) return false;
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    if (!::SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition)))
+        throw std::runtime_error("failed to remove verified legacy license");
+    return true;
+}
+
+#ifdef SUNDECK_LEGACY_LICENSE_FIXTURES
 void LicenseStore::Save(const StoredLicenseRecord& record) const {
     if (record.license_key.empty()) {
         throw std::invalid_argument("cannot persist empty license key");
@@ -123,5 +168,7 @@ void LicenseStore::Clear() const {
         throw std::runtime_error("failed to remove encrypted license");
     }
 }
+
+#endif
 
 }  // namespace sundeck::license

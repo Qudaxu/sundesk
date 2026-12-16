@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/fs.schema.json",
+  "$defs": {
+    "Path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*//)(?!.*\\/$)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\\\u0000-\\u001f]+$"
+    },
+    "Roots": {
+      "type": "object",
+      "required": ["roots"],
+      "additionalProperties": false,
+      "properties": {
+        "roots": {
+          "type": "array",
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["root_id", "name"],
+            "additionalProperties": false,
+            "properties": {
+              "root_id": {"type": "string", "format": "uuid"},
+              "name": {"type": "string", "minLength": 1, "maxLength": 255}
+            }
+          }
+        }
+      }
+    },
+    "List": {
+      "type": "object",
+      "required": ["root_id", "path", "show_hidden"],
+      "additionalProperties": false,
+      "properties": {
+        "root_id": {"type": "string", "format": "uuid"},
+        "path": {"oneOf": [{"$ref": "#/$defs/Path"}, {"const": ""}]},
+        "show_hidden": {"type": "boolean"}
+      }
+    },
+    "Mkdir": {
+      "type": "object",
+      "required": ["root_id", "path"],
+      "additionalProperties": false,
+      "properties": {"root_id": {"type": "string", "format": "uuid"}, "path": {"$ref": "#/$defs/Path"}}
+    },
+    "StatBatch": {
+      "type": "object",
+      "required": ["root_id", "paths"],
+      "additionalProperties": false,
+      "properties": {
+        "root_id": {"type": "string", "format": "uuid"},
+        "paths": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {"$ref": "#/$defs/Path"}
+        }
+      }
+    },
+    "Download": {
+      "type": "object",
+      "required": ["root_id", "path", "revision"],
+      "additionalProperties": false,
+      "properties": {
+        "root_id": {"type": "string", "format": "uuid"},
+        "path": {"$ref": "#/$defs/Path"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "Upload": {
+      "type": "object",
+      "required": ["root_id", "path", "transfer_id", "size_bytes", "sha256", "conflict"],
+      "additionalProperties": false,
+      "properties": {
+        "root_id": {"type": "string", "format": "uuid"},
+        "path": {"$ref": "#/$defs/Path"},
+        "transfer_id": {"type": "string", "format": "uuid"},
+        "size_bytes": {"type": "integer", "minimum": 0, "maximum": 4294967296},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "conflict": {"enum": ["keep_both", "overwrite"]},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "if": {"properties": {"conflict": {"const": "overwrite"}}},
+      "then": {"required": ["revision"]},
+      "else": {"not": {"required": ["revision"]}}
+    },
+    "Entry": {
+      "type": "object",
+      "required": ["path", "kind", "size_bytes", "modified_at", "revision"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {"$ref": "#/$defs/Path"},
+        "kind": {"enum": ["directory", "file"]},
+        "size_bytes": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "modified_at": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "Entries": {
+      "type": "object",
+      "required": ["entries"],
+      "additionalProperties": false,
+      "properties": {"entries": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/Entry"}}}
+    },
+    "Receipt": {
+      "type": "object",
+      "required": ["transfer_id", "path", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "transfer_id": {"type": "string", "format": "uuid"},
+        "path": {"$ref": "#/$defs/Path"},
+        "status": {"enum": ["completed", "skipped"]}
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/Roots"},
+    {"$ref": "#/$defs/List"},
+    {"$ref": "#/$defs/Mkdir"},
+    {"$ref": "#/$defs/StatBatch"},
+    {"$ref": "#/$defs/Download"},
+    {"$ref": "#/$defs/Upload"},
+    {"$ref": "#/$defs/Entry"},
+    {"$ref": "#/$defs/Entries"},
+    {"$ref": "#/$defs/Receipt"}
+  ]
+}

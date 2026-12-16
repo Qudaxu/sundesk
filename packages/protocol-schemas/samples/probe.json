@@ -1,0 +1,8 @@
+[
+  {"name": "same generation", "schema": "g2/protocol.schema.json", "valid": true,
+   "payload": {"protocol_version": "v1", "generation": 2, "features": ["host_license", "session_owner", "fs"]}},
+  {"name": "missing fs", "schema": "g2/protocol.schema.json", "valid": false,
+   "payload": {"protocol_version": "v1", "generation": 2, "features": ["host_license", "session_owner"]}},
+  {"name": "old generation", "schema": "g2/protocol.schema.json", "valid": false,
+   "payload": {"protocol_version": "v1", "generation": 1, "features": ["host_license", "session_owner", "fs"]}}
+]

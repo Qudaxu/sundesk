@@ -48,7 +48,6 @@ public final class PairingManager: @unchecked Sendable {
     private let certSHA256: String
     private let logger: StructuredLogger?
     private let now: () -> Date
-    private let licenseKeyProvider: (@Sendable () -> String?)?
     private let licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)?
     private let remoteAccessIntentProvider: (@Sendable () -> Bool)?
 
@@ -75,7 +74,6 @@ public final class PairingManager: @unchecked Sendable {
         certSHA256: String,
         logger: StructuredLogger? = nil,
         now: @escaping () -> Date = { Date() },
-        licenseKeyProvider: (@Sendable () -> String?)? = nil,
         licenseInfoProvider: (@Sendable () -> SyncLicenseInfo)? = nil,
         remoteAccessIntentProvider: (@Sendable () -> Bool)? = nil
     ) {
@@ -85,7 +83,6 @@ public final class PairingManager: @unchecked Sendable {
         self.certSHA256 = certSHA256
         self.logger = logger
         self.now = now
-        self.licenseKeyProvider = licenseKeyProvider
         self.licenseInfoProvider = licenseInfoProvider
         self.remoteAccessIntentProvider = remoteAccessIntentProvider
         loadFromDisk()
@@ -132,6 +129,37 @@ public final class PairingManager: @unchecked Sendable {
         return clientsByTokenHash.values
             .map(\.summary)
             .sorted { $0.pairedAt > $1.pairedAt }
+    }
+
+    func fileSharingRevisions() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var revisions: [String: String] = [:]
+        for client in clientsByTokenHash.values {
+            revisions[client.clientId.lowercased()] = Self.fileSharingRevision(tokenHash: client.tokenHashSHA256)
+        }
+        return revisions
+    }
+
+    func withCurrentFileGrant<T>(_ grant: SharedFolderAccess.Grant, _ operation: () throws -> T) throws -> T {
+        try lock.withLock {
+            guard clientsByTokenHash.values.contains(where: {
+                $0.clientId.caseInsensitiveCompare(grant.clientId) == .orderedSame &&
+                Self.fileSharingRevision(tokenHash: $0.tokenHashSHA256) == grant.pairingRevision
+            }) else { throw SharedFolderAccessError.forbidden }
+            return try operation()
+        }
+    }
+
+    static func fileSharingRevision(authorizationHeader: String?) -> String? {
+        guard let header = authorizationHeader else { return nil }
+        let parts = header.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else { return nil }
+        return fileSharingRevision(tokenHash: sha256Hex(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
+
+    private static func fileSharingRevision(tokenHash: String) -> String {
+        sha256Hex("SunDeck shared folder grant " + tokenHash)
     }
 
     public func pair(
@@ -212,15 +240,14 @@ public final class PairingManager: @unchecked Sendable {
         }
 
         let licenseInfo = licenseInfoProvider?() ?? SyncLicenseInfo(
-            tier: "free",
-            licenseKey: licenseKeyProvider?(),
+            tier: "trial",
             capabilities: SyncCapabilities(),
             maxControllers: nil
         )
 
         if let maxControllers = licenseInfo.maxControllers {
-            let distinctOtherClients = Set(clientsByTokenHash.values.map(\.clientId))
-                .subtracting([request.clientId])
+            let distinctOtherClients = Set(clientsByTokenHash.values.map { $0.clientId.lowercased() })
+                .subtracting([request.clientId.lowercased()])
             if distinctOtherClients.count >= maxControllers {
                 logger?.warn("sync.pair_controller_limit", "Rejected pairing due to license max_controllers limit.", fields: [
                     "max_controllers": .int(maxControllers)
@@ -246,7 +273,7 @@ public final class PairingManager: @unchecked Sendable {
 
         // Replace any older token belonging to the same client_id.
         let existingKeys = clientsByTokenHash
-            .filter { $0.value.clientId == request.clientId }
+            .filter { $0.value.clientId.caseInsensitiveCompare(request.clientId) == .orderedSame }
             .map(\.key)
         for oldHash in existingKeys {
             clientsByTokenHash.removeValue(forKey: oldHash)
@@ -274,8 +301,7 @@ public final class PairingManager: @unchecked Sendable {
             serverId: serverId,
             serverName: serverName,
             certSHA256: certSHA256,
-            licenseKey: licenseInfo.licenseKey ?? licenseKeyProvider?(),
-            capabilities: licenseInfo.capabilities,
+            license: licenseInfo,
             networkProfile: NetworkAddressDiscovery.buildNetworkProfile(
                 remoteAccessIntent: remoteAccessIntentProvider?()
             )
@@ -364,7 +390,7 @@ public final class PairingManager: @unchecked Sendable {
         var didRevoke = false
         lock.lock()
         let matchingHashes = clientsByTokenHash
-            .filter { $0.value.clientId == clientId }
+            .filter { $0.value.clientId.caseInsensitiveCompare(clientId) == .orderedSame }
             .map(\.key)
         for hash in matchingHashes {
             clientsByTokenHash.removeValue(forKey: hash)

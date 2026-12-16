@@ -48,12 +48,12 @@ if [[ "$NOTARIZE_PREFLIGHT" -eq 1 ]]; then
   else
     echo "  [PENDING] APPLE_NOTARY_PROFILE not set (see docs/RELEASE_SIGNING_AND_LICENSING.md)."
   fi
-  python3 "$ROOT_DIR/scripts/verify-license-pubkey-sync.py"
+  python3 "$ROOT_DIR/scripts/verify-mac-license-pubkey.py"
   exit 0
 fi
 
-echo "==> Verifying cross-platform Ed25519 license public key consistency"
-python3 "$ROOT_DIR/scripts/verify-license-pubkey-sync.py"
+echo "==> Checking the Mac Host Ed25519 license public key"
+python3 "$ROOT_DIR/scripts/verify-mac-license-pubkey.py"
 
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
   echo "==> Running Swift XCTest suite (SunDeckMacCompanion)"

@@ -19,8 +19,7 @@ namespace sundeck::win {
 
 struct FloatingDockCallbacks {
     std::function<nlohmann::json()> buildState;
-    std::function<void(const nlohmann::json& message,
-                       const std::vector<std::wstring>& files)> onCommand;
+    std::function<void(const nlohmann::json& message)> onCommand;
     std::function<void(int newTopOffsetLogical, bool persist)> onTopOffsetChanged;
 };
 
@@ -36,8 +35,8 @@ public:
     void SetVisibleMode(DockMode mode, int logicalWidth = kDockCollapsedWidth,
                         int logicalHeight = kDockCollapsedHeight);
     void PushState(const nlohmann::json& state);
-    void PostDockEvent(const nlohmann::json& event);
     void Destroy();
+    void FocusForInput();
 
     [[nodiscard]] DockMode mode() const noexcept { return mode_; }
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }

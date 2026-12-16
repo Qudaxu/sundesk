@@ -49,8 +49,8 @@ void TrayController::UpdateTooltip(std::wstring text) {
     (void)::Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 
-void TrayController::ShowBalloon(std::wstring title, std::wstring text) {
-    if (!added_) return;
+bool TrayController::ShowBalloon(std::wstring title, std::wstring text) {
+    if (!added_) return false;
     NOTIFYICONDATAW balloon = nid_;
     balloon.uFlags = NIF_INFO;
     balloon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
@@ -58,7 +58,7 @@ void TrayController::ShowBalloon(std::wstring title, std::wstring text) {
     if (text.size() >= 256) text.resize(255);
     wcscpy_s(balloon.szInfoTitle, title.c_str());
     wcscpy_s(balloon.szInfo, text.c_str());
-    (void)::Shell_NotifyIconW(NIM_MODIFY, &balloon);
+    return ::Shell_NotifyIconW(NIM_MODIFY, &balloon) == TRUE;
 }
 
 void TrayController::HandleTaskbarRestart() {
@@ -78,9 +78,13 @@ int TrayController::ShowContextMenu(const TrayMenuData& data) {
                                  : i18n::W(L"Mac Sync Service Disconnected", L"Mac 同步服务未连接"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING | (data.moonlightRunning ? MF_ENABLED : MF_GRAYED),
-                  kTrayCmdReturnToRemote, i18n::W(L"Return to Mac Stream (&R)", L"返回远程桌面(&R)"));
+                  kTrayCmdReturnToRemote,
+                  data.dataPaused
+                      ? i18n::W(L"Check Moonlight Picture (&R)", L"核对 Moonlight 画面(&R)")
+                      : i18n::W(L"Return to Remote Stream (&R)", L"返回远程画面(&R)"));
     ::AppendMenuW(menu, MF_STRING, kTrayCmdSettings, i18n::W(L"Open Dashboard (&S)...", L"打开主控台(&S)..."));
-    ::AppendMenuW(menu, MF_STRING, kTrayCmdSendFiles, i18n::W(L"Send Files to Mac (&F)...", L"发送文件到 Mac(&F)..."));
+    if (data.fileTransfersReady)
+        ::AppendMenuW(menu, MF_STRING, kTrayCmdFileTransfers, i18n::W(L"File Transfers (&F)...", L"文件传输(&F)..."));
     ::AppendMenuW(menu, MF_STRING | (data.dockEnabled ? MF_CHECKED : MF_UNCHECKED),
                   kTrayCmdToggleDock, i18n::W(L"Show Floating Dock (&D)", L"显示悬浮控制坞(&D)"));
     ::AppendMenuW(menu, MF_STRING | (data.clipboardPaused ? MF_CHECKED : MF_UNCHECKED),

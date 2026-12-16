@@ -1,10 +1,21 @@
 #include "clipboard/ClipboardAntiLoop.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "sync/Sha256.hpp"
 
 namespace sundeck::clipboard {
+
+bool ContainsPairingOrLicense(std::string_view text) noexcept {
+    const auto contains = [text](std::string_view marker) {
+        const auto same = [](char a, char lower) {
+            return (a >= 'A' && a <= 'Z' ? static_cast<char>(a + ('a' - 'A')) : a) == lower;
+        };
+        return std::search(text.begin(), text.end(), marker.begin(), marker.end(), same) != text.end();
+    };
+    return contains("sundeck://pair") || contains("sundeck1.");
+}
 
 void ClipboardAntiLoop::BeginRemoteApply(std::string normalizedSha256) {
     if (!sundeck::sync::Sha256::IsLowerHexDigest(normalizedSha256)) {

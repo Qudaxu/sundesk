@@ -26,10 +26,14 @@ TEST_CASE("pairing messages round trip with schema fields") {
     response.server_id = kOtherId;
     response.server_name = "Mac-mini.local";
     response.cert_sha256 = kDigest;
-    response.license_key = std::nullopt;
+    response.license_tier = "pro";
     response.capabilities = Caps();
     const auto responseJson = ToJson(response);
-    REQUIRE(responseJson.at("license_key").is_null());
+    REQUIRE_FALSE(responseJson.contains("license_key"));
+    REQUIRE(responseJson.at("trial_expires_at").is_null());
+    auto invalid = responseJson;
+    invalid["license_key"] = nullptr;
+    REQUIRE_THROWS(PairResponseFromJson(invalid));
     REQUIRE(PairResponseFromJson(responseJson).capabilities.max_upload_file_bytes == 4294967296ULL);
 }
 
@@ -38,7 +42,8 @@ TEST_CASE("server status round trip includes nullable optional fields") {
     status.server_id = kOtherId;
     status.server_name = "Mac mini";
     status.server_version = "0.1.0";
-    status.license_tier = "free";
+    status.license_tier = "expired";
+    status.trial_expires_at = 1750000000;
     status.virtual_display_active = false;
     status.capabilities = Caps();
     const auto encoded = ToJson(status);
@@ -78,12 +83,9 @@ TEST_CASE("clipboard ack heartbeat and errors round trip") {
     REQUIRE(decoded.error.details->at("remaining_attempts") == 0);
 }
 
-TEST_CASE("blob and file upload responses round trip") {
+TEST_CASE("clipboard Blob upload responses round trip") {
     const BlobUploadResponse blob{kDigest, "/api/v1/blobs/" + kDigest, "image/jpeg", 100, 1732500300};
     REQUIRE(BlobUploadResponseFromJson(ToJson(blob)).mime == "image/jpeg");
-    const FileUploadResponse file{kId, "设计稿 v2.pdf", "~/Downloads/SunDeckInbox/设计稿 v2.pdf",
-                                  52428800, kDigest};
-    REQUIRE(FileUploadResponseFromJson(ToJson(file)).saved_name == "设计稿 v2.pdf");
 }
 
 TEST_CASE("unknown fields malformed UUIDs and invalid enums are rejected") {
@@ -101,7 +103,7 @@ TEST_CASE("unknown fields malformed UUIDs and invalid enums are rejected") {
     REQUIRE_THROWS(ErrorDetailFromJson(json{{"code", "MADE_UP"}, {"message", "bad"}, {"retryable", false}}));
 }
 
-TEST_CASE("v1.0 capabilities and network profile parse backward-compatibly and strictly") {
+TEST_CASE("G2 requires complete capabilities and consistent host trial state") {
     const json legacyCaps = {
         {"clipboard_text", true},
         {"clipboard_image", true},
@@ -137,12 +139,17 @@ TEST_CASE("v1.0 capabilities and network profile parse backward-compatibly and s
         {"license_key", nullptr},
         {"capabilities", legacyCaps}
     };
-    const auto parsedLegacy = PairResponseFromJson(pairLegacy);
-    REQUIRE(parsedLegacy.capabilities.file_download == true);
-    REQUIRE(parsedLegacy.capabilities.remote_control == true);
-    REQUIRE_FALSE(parsedLegacy.network_profile.has_value());
+    REQUIRE_THROWS(PairResponseFromJson(pairLegacy));
+
 
     json pairWithProfile = pairLegacy;
+    pairWithProfile.erase("license_key");
+    pairWithProfile["license_tier"] = "trial";
+    pairWithProfile["trial_expires_at"] = 1750000000;
+    pairWithProfile["trial_days_remaining"] = 0;
+    REQUIRE_THROWS(PairResponseFromJson(pairWithProfile));
+    pairWithProfile["trial_days_remaining"] = 7;
+    REQUIRE_THROWS(PairResponseFromJson(pairWithProfile));
     pairWithProfile["capabilities"] = fullCaps;
     pairWithProfile["network_profile"] = ToJson(profile);
     const auto parsedFull = PairResponseFromJson(pairWithProfile);
@@ -157,7 +164,7 @@ TEST_CASE("v1.0 capabilities and network profile parse backward-compatibly and s
     REQUIRE_THROWS(NetworkProfileFromJson(invalidProfile));
 }
 
-TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shapes") {
+TEST_CASE("remote_control_request and remote_state_sync enforce G2 shapes") {
     RemoteControlRequest queryReq;
     queryReq.request_id = kId;
     queryReq.action = "get_state";
@@ -169,13 +176,20 @@ TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shap
     RemoteControlRequest updateReq;
     updateReq.request_id = kId;
     updateReq.action = "update";
+    updateReq.session_id = kOtherId;
     RemoteControlChanges changes;
     changes.keymap_mode = "uu_office";
     changes.display_scale_mode = "hidpi_2x";
-    changes.prevent_sleep_enabled = true;
     updateReq.changes = changes;
     updateReq.timestamp = 1732500101;
     const auto updateDecoded = RemoteControlRequestFromJson(ToJson(updateReq));
+    CHECK(updateDecoded.session_id == kOtherId);
+    auto invalidUpdate = ToJson(updateReq);
+    invalidUpdate["changes"]["prevent_sleep_enabled"] = true;
+    CHECK_THROWS(RemoteControlRequestFromJson(invalidUpdate));
+    invalidUpdate = ToJson(updateReq);
+    invalidUpdate.erase("session_id");
+    CHECK_THROWS(RemoteControlRequestFromJson(invalidUpdate));
     REQUIRE(updateDecoded.changes->keymap_mode == "uu_office");
     REQUIRE(updateDecoded.changes->display_scale_mode == "hidpi_2x");
 
@@ -199,6 +213,8 @@ TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shap
     stateSync.status = "applied";
     stateSync.reason = "control_request";
     stateSync.timestamp = 1732500103;
+    stateSync.state.server_id = kOtherId;
+    stateSync.state.license_tier = "pro";
     stateSync.state.keymap_mode = "uu_office";
     stateSync.state.display_scale_mode = "hidpi_2x";
     stateSync.state.virtual_display.active = true;
@@ -213,6 +229,12 @@ TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shap
     stateSync.state.capabilities = Caps();
     const auto stateSyncJson = ToJson(stateSync);
     REQUIRE(RemoteStateSyncFromJson(stateSyncJson).state.virtual_display.refresh_rate == 120);
+    CHECK_FALSE(RemoteStateSyncFromJson(stateSyncJson).state.remote_data_paused);
+    auto reclaimed = stateSyncJson;
+    reclaimed["state"]["remote_data_paused"] = true;
+    CHECK(RemoteStateSyncFromJson(reclaimed).state.remote_data_paused);
+    reclaimed["state"]["remote_data_paused"] = "true";
+    CHECK_THROWS(RemoteStateSyncFromJson(reclaimed));
 
     json rejected = stateSyncJson;
     rejected["status"] = "rejected";
@@ -226,56 +248,7 @@ TEST_CASE("remote_control_request and remote_state_sync enforce strict v1.0 shap
     REQUIRE_THROWS(RemoteStateSyncFromJson(rejected));
 }
 
-TEST_CASE("file_offer file_transfer_ack and v1.0 error codes validate strictly") {
-    FileOffer offer;
-    offer.transfer_id = kId;
-    offer.file_name = "设计稿 v2.pdf";
-    offer.size_bytes = 52428800;
-    offer.sha256 = kDigest;
-    offer.mime = "application/pdf";
-    offer.download_url = "/api/v1/files/download/" + kId;
-    offer.expires_at = 1732500600;
-    offer.timestamp = 1732500000;
-    offer.auto_accept_hint = true;
-    const auto offerJson = ToJson(offer);
-    REQUIRE(FileOfferFromJson(offerJson).file_name == "设计稿 v2.pdf");
-
-    json externalUrl = offerJson;
-    externalUrl["download_url"] = "https://evil.example.com/payload.exe";
-    REQUIRE_THROWS(FileOfferFromJson(externalUrl));
-
-    json wrongUuidUrl = offerJson;
-    wrongUuidUrl["download_url"] = "/api/v1/files/download/" + kOtherId;
-    REQUIRE_THROWS(FileOfferFromJson(wrongUuidUrl));
-
-    json oversize = offerJson;
-    oversize["size_bytes"] = kMaxFileTransferBytes + 1ULL;
-    REQUIRE_THROWS(FileOfferFromJson(oversize));
-
-    FileTransferAck ack;
-    ack.transfer_id = kId;
-    ack.status = "downloading";
-    ack.transferred_bytes = 65536;
-    ack.total_bytes = 52428800;
-    ack.timestamp = 1732500002;
-    REQUIRE(FileTransferAckFromJson(ToJson(ack)).status == "downloading");
-
-    FileTransferAck completed;
-    completed.transfer_id = kId;
-    completed.status = "completed";
-    completed.transferred_bytes = 52428800;
-    completed.total_bytes = 52428800;
-    completed.saved_name = "设计稿 v2 (1).pdf";
-    completed.timestamp = 1732500005;
-    REQUIRE(FileTransferAckFromJson(ToJson(completed)).saved_name == "设计稿 v2 (1).pdf");
-
-    REQUIRE_THROWS(FileTransferAckFromJson(json{
-        {"type", "file_transfer_ack"},
-        {"transfer_id", kId},
-        {"status", "failed"},
-        {"timestamp", 1732500006}
-    }));
-
+TEST_CASE("retired file error codes still decode for compatibility") {
     const std::vector<std::string> v1Codes = {
         "FILE_OFFER_NOT_FOUND", "FILE_OFFER_EXPIRED", "FILE_OFFER_CANCELLED",
         "FILE_SOURCE_UNREADABLE", "LICENSE_PRO_REQUIRED",
@@ -326,4 +299,36 @@ TEST_CASE("SunshinePairRequest and SunshinePairResponse validate strictly") {
 
     REQUIRE_THROWS(SunshinePairRequestFromJson(json{{"pin", "12a4"}, {"client_name", "PC"}}));
     REQUIRE_THROWS(SunshinePairRequestFromJson(json{{"pin", "123456"}, {"client_name", "PC"}}));
+}
+
+TEST_CASE("only a complete G2 protocol probe allows business requests") {
+    json probe = {{"protocol_version", "v1"}, {"generation", 2},
+                  {"features", {"fs", "session_owner", "host_license"}}};
+    CHECK(SupportsGeneration2(probe));
+    SECTION("older generation") { probe["generation"] = 1; }
+    SECTION("future generation") { probe["generation"] = 3; }
+    SECTION("wrong version") { probe["protocol_version"] = "v2"; }
+    SECTION("missing feature") { probe["features"].erase(0); }
+    SECTION("duplicate feature") { probe["features"].push_back("fs"); }
+    SECTION("substituted feature") { probe["features"][0] = "unexpected"; }
+    SECTION("extra field") { probe["license_key"] = nullptr; }
+    SECTION("invalid JSON") { probe = json::parse("invalid", nullptr, false); }
+    CHECK_FALSE(SupportsGeneration2(probe));
+}
+
+TEST_CASE("session state applies only to the matching launch identity") {
+    const SessionIdentity launch{kOtherId, kId, "550e8400-e29b-41d4-a716-446655440009"};
+    const auto intent = SessionIntent(launch);
+    CHECK(intent.at("type") == "session_intent");
+    auto state = intent;
+    state["type"] = "session_state";
+    state["status"] = "unknown";
+    state["reason"] = "unknown";
+    CHECK(SessionStateFromJson(state).identity == launch);
+    state["session_id"] = kOtherId;
+    CHECK_FALSE(SessionStateFromJson(state).identity == launch);
+    state["status"] = "ended";
+    CHECK_THROWS(SessionStateFromJson(state));
+    state["reason"] = "host_reclaim";
+    CHECK(SessionStateFromJson(state).reason == "host_reclaim");
 }

@@ -7,6 +7,8 @@
 
 namespace sundeck::clipboard {
 
+[[nodiscard]] bool ContainsPairingOrLicense(std::string_view text) noexcept;
+
 class ClipboardAntiLoop {
 public:
     void BeginRemoteApply(std::string normalizedSha256);

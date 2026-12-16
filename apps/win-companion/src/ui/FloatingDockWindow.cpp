@@ -1,5 +1,5 @@
 #include "ui/FloatingDockWindow.hpp"
-#include "ui/WebViewFileDrop.hpp"
+#include "ui/WebViewNavigation.hpp"
 
 #include <dwmapi.h>
 
@@ -110,7 +110,6 @@ private:
 
 DockMode ParseDockMode(std::string_view value) {
     if (value == "collapsed") return DockMode::Collapsed;
-    if (value == "toast") return DockMode::ToastNotify;
     if (value == "expanded") return DockMode::ExpandedBar;
     if (value == "panel") return DockMode::PanelOpen;
     return DockMode::Hidden;
@@ -234,7 +233,7 @@ void FloatingDockWindow::OnControllerReady(HRESULT result, ICoreWebView2Controll
         &messageToken_);
     messageHooked_ = SUCCEEDED(hook);
 
-    PreventWebViewFileNavigation(webview_.get());
+    LimitWebViewNavigation(controller_.get(), webview_.get());
     NavigateToDockFrontend();
     ApplyWindowGeometry();
 }
@@ -340,11 +339,6 @@ void FloatingDockWindow::PushState(const nlohmann::json& state) {
     webview_->PostWebMessageAsJson(Utf8ToWide(envelope.dump()).c_str());
 }
 
-void FloatingDockWindow::PostDockEvent(const nlohmann::json& event) {
-    if (!webview_) return;
-    webview_->PostWebMessageAsJson(Utf8ToWide(event.dump()).c_str());
-}
-
 void FloatingDockWindow::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
     wil::unique_cotaskmem_string raw;
     if (args->get_WebMessageAsJson(&raw) != S_OK || raw == nullptr) return;
@@ -394,28 +388,14 @@ void FloatingDockWindow::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
         return;
     }
 
-    std::vector<std::wstring> files;
-    if (type == "upload_files") {
-        wil::com_ptr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
-        wil::com_ptr<ICoreWebView2ObjectCollectionView> objects;
-        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(args2.put()))) && args2 &&
-            SUCCEEDED(args2->get_AdditionalObjects(objects.put())) && objects) {
-            UINT count = 0;
-            if (SUCCEEDED(objects->get_Count(&count))) {
-                for (UINT i = 0; i < count; ++i) {
-                    wil::com_ptr<IUnknown> item;
-                    wil::com_ptr<ICoreWebView2File> file;
-                    wil::unique_cotaskmem_string path;
-                    if (SUCCEEDED(objects->GetValueAtIndex(i, item.put())) && item &&
-                        SUCCEEDED(item.try_query_to(file.put())) && file &&
-                        SUCCEEDED(file->get_Path(path.put())) && path) {
-                        files.emplace_back(path.get());
-                    }
-                }
-            }
-        }
+    if (callbacks_.onCommand) callbacks_.onCommand(msg);
+}
+
+void FloatingDockWindow::FocusForInput() {
+    if (!hwnd_ || !controller_ || mode_ == DockMode::Hidden) return;
+    if (::SetForegroundWindow(hwnd_)) {
+        (void)controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     }
-    if (callbacks_.onCommand) callbacks_.onCommand(msg, files);
 }
 
 void FloatingDockWindow::Destroy() {

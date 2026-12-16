@@ -1,11 +1,12 @@
 #pragma once
 
+#include <string_view>
+
 namespace sundeck::win {
 
 enum class DockMode {
     Hidden,
     Collapsed,
-    ToastNotify,
     ExpandedBar,
     PanelOpen
 };
@@ -39,5 +40,28 @@ inline constexpr int kDockRightMargin = 12;
     int logicalWidth,
     int logicalHeight,
     const DockMonitorMetrics& monitor) noexcept;
+
+struct DockVisibilityInput {
+    bool dockAvailable = false;
+    bool dockEnabled = false;
+    bool moonlightStreaming = false;
+    bool moonlightMinimized = false;
+    bool moonlightOrDockFocused = false;
+    bool hasActiveStreamRoute = false;
+    bool remoteDataPaused = false;
+    std::string_view companionSessionStatus;
+};
+
+[[nodiscard]] constexpr bool ShouldShowFloatingDock(const DockVisibilityInput& input) noexcept {
+    if (!input.dockAvailable || !input.dockEnabled || !input.moonlightStreaming ||
+        input.moonlightMinimized || !input.moonlightOrDockFocused ||
+        !input.hasActiveStreamRoute || input.remoteDataPaused) {
+        return false;
+    }
+    return input.companionSessionStatus == "confirmed" ||
+           input.companionSessionStatus == "unknown" ||
+           input.companionSessionStatus == "pending" ||
+           input.companionSessionStatus.empty();
+}
 
 }  // namespace sundeck::win

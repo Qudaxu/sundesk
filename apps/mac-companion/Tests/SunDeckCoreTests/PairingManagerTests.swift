@@ -93,7 +93,7 @@ final class PairingManagerTests: XCTestCase {
             return
         }
         XCTAssertEqual(pairResp.token.count, 64)
-        XCTAssertNil(pairResp.licenseKey)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(pairResp), as: UTF8.self).contains("license_key"))
 
         // Second use of same PIN must fail.
         if case .failure(let reuseErr) = manager.pair(request: okReq, remoteIP: "100.64.0.2") {

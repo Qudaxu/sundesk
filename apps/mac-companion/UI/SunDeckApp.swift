@@ -15,7 +15,7 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var ipcServerRunning = false
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
     @Published private(set) var lastError: String?
-    @Published var fileDropDockEnabled: Bool = UserDefaults.standard.object(forKey: "SunDeckMacFileDropDockEnabled") as? Bool ?? true
+    @Published var controllerUpdateNeeded = false
     @Published var appearancePreference: SunDeckAppearancePreference = SunDeckAppearancePreference.load()
     @Published var languagePreference: SunDeckLanguagePreference = SunDeckLanguagePreference.load()
     @Published var launchAtLoginEnabled: Bool = (SMAppService.mainApp.status == .enabled)
@@ -82,14 +82,15 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var sunshineConfigManager: SunshineConfigManager?
     private(set) var dependencyInstaller = DependencyInstaller()
     private(set) var sunshineAPIClient = SunshineAPIClient()
+    private let hostHelpWindow = HostHelpWindow()
+    private let remoteHotkeyHUD = RemoteHotkeyHUD()
     private var settingsWindowController: SettingsWindowController?
     private var onboardingWindowController: OnboardingWindowController?
     private var quickPinWindowController: SunshinePinApprovalWindowController?
-    private var fileDropDockController: MacFileDropDockController?
     private var signalSources: [DispatchSourceSignal] = []
     private var trialCheckTimer: DispatchSourceTimer?
     private var wakeObserver: NSObjectProtocol?
-    private var wasStreamingSession = false
+    private var hadActiveVirtualDisplay = false
 
     private var currentBundleCLIPath: String {
         let bundleURL = Bundle.main.bundleURL
@@ -143,43 +144,33 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         licenseMgr.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let wasExpired = self.model.licenseState.trialState.isExpired
                 self.model.updateLicenseState(state)
                 self.inputInterceptor?.setUUOfficeAllowed(state.entitlements.uuOfficeKeymap)
                 self.inputInterceptor?.setTrialSuspended(!state.entitlements.keymapEnabled)
-                self.fileDropDockController?.update(syncState: self.model.syncState, licenseState: state)
 
-                if !state.entitlements.virtualDisplayEnabled {
-                    let mgr = self.displayManager
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        _ = mgr?.destroyVirtualDisplay(reason: "trial_expired")
-                    }
-                } else if let mgr = self.displayManager,
-                          mgr.persistentStandby,
-                          mgr.currentState().activeDisplayId == nil {
+                // A running stream retains its display and session power assertion at expiry.
+                if state.entitlements.virtualDisplayEnabled,
+                   let mgr = self.displayManager, mgr.persistentStandby,
+                   mgr.currentState().activeDisplayId == nil {
                     DispatchQueue.global(qos: .userInitiated).async {
                         mgr.ensureStandbyDisplay()
                     }
                 }
+                self.syncServer?.broadcastHostState(reason: .licenseChanged)
 
-                if !state.entitlements.syncServiceEnabled {
-                    self.syncServer?.broadcastHostState(reason: .licenseChanged)
-                    self.syncServer?.stop()
-                    if let sync = self.syncServer {
-                        self.model.updateSyncState(sync.currentSnapshot())
-                    }
-                } else if let sync = self.syncServer {
-                    if !sync.currentSnapshot().isListening {
-                        try? sync.start()
-                        self.model.updateSyncState(sync.currentSnapshot())
-                    }
-                    sync.broadcastHostState(reason: .licenseChanged)
-                }
+            }
+        }
 
-                if !wasExpired && state.trialState.isExpired,
-                   ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
-                    self.openSettingsWindow(tab: .license)
-                }
+        interceptor.onRemoteHotkey = { [weak self, weak manager] hotkey in
+            guard let display = manager?.currentState(), !display.isStandby,
+                  let displayId = display.activeDisplayId else { return }
+            Task { @MainActor [weak self, weak manager] in
+                guard let self, let currentDisplay = manager?.currentState(),
+                      currentDisplay.activeDisplayId == displayId,
+                      !currentDisplay.isStandby else { return }
+                self.remoteHotkeyHUD.show(
+                    hotkey, displayId: displayId, language: self.model.languagePreference.resolve()
+                )
             }
         }
 
@@ -194,11 +185,14 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         manager.onStateChange = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let isStreamingNow = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
-                if self.wasStreamingSession && !isStreamingNow {
+                let hasActiveVirtualDisplay = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
+                if self.hadActiveVirtualDisplay && !hasActiveVirtualDisplay {
                     self.inputInterceptor?.flushSyntheticKeys(reason: "session_ended")
                 }
-                self.wasStreamingSession = isStreamingNow
+                if !hasActiveVirtualDisplay || snapshot.activeDisplayId != self.model.displayState.activeDisplayId {
+                    self.remoteHotkeyHUD.dismiss()
+                }
+                self.hadActiveVirtualDisplay = hasActiveVirtualDisplay
                 self.model.updateDisplayState(snapshot)
                 self.syncServer?.broadcastHostState(reason: .sessionChanged)
             }
@@ -219,19 +213,6 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.settingsWindowController = SettingsWindowController()
         self.onboardingWindowController = OnboardingWindowController()
         self.quickPinWindowController = SunshinePinApprovalWindowController()
-        self.fileDropDockController = MacFileDropDockController(
-            onSendFiles: { [weak self] urls in
-                self?.sendFilesToWindows(urls)
-            },
-            onChooseFiles: { [weak self] in
-                self?.chooseAndSendFilesToWindows()
-            },
-            onCancelTransfer: { [weak self] transferId in
-                self?.cancelOutgoingTransfer(transferId: transferId)
-            }
-        )
-        self.fileDropDockController?.setEnabled(model.fileDropDockEnabled)
-
         if initialLicense.entitlements.keymapEnabled {
             _ = interceptor.start()
         } else {
@@ -256,8 +237,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             interceptor: interceptor,
             powerManager: powerMgr,
             licenseManager: licenseMgr,
-            logger: logger,
-            startImmediately: initialLicense.entitlements.syncServiceEnabled
+            logger: logger
         )
 
         if manager.persistentStandby && initialLicense.entitlements.virtualDisplayEnabled {
@@ -270,11 +250,6 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         installTrialReevaluationObservers()
         refreshDiagnostics()
         maybeAutoPresentOnboarding()
-
-        if initialLicense.trialState.isExpired,
-           ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] != "1" {
-            openSettingsWindow(tab: .license)
-        }
 
         logger.info("app.launched", "SunDeck Mac Companion launched.", fields: [
             "version": .string(SunDeckVersion.current),
@@ -292,7 +267,6 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
-        fileDropDockController?.shutdown()
         syncServer?.stop()
         inputInterceptor?.stop()
         ipcServer?.stop()
@@ -304,8 +278,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         interceptor: MacInputInterceptor,
         powerManager: PowerAssertionManager,
         licenseManager: LicenseManager,
-        logger: StructuredLogger,
-        startImmediately: Bool
+        logger: StructuredLogger
     ) {
         let statusProvider = SyncDisplayStatusProvider(
             virtualDisplayActive: { [weak manager] in
@@ -327,12 +300,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 displayStatusProvider: statusProvider,
                 remoteControlBridge: remoteBridge,
                 logger: logger,
-                licenseKeyProvider: { [weak licenseManager] in
-                    licenseManager?.activeLicenseKeyForDistribution()
-                },
-                licenseInfoProvider: { [weak licenseManager] in
-                    licenseManager?.syncLicenseInfo() ?? SyncLicenseInfo()
-                },
+                licenseManager: licenseManager,
                 remoteAccessIntentProvider: {
                     SunDeckMacPreferences.remoteAccessIntent()
                 },
@@ -343,29 +311,30 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             )
+            sync.allowSingleActiveCompanionControl = true
+            sync.onGenerationMismatch = { [weak self] in
+                Task { @MainActor [weak self] in self?.model.controllerUpdateNeeded = true }
+            }
             sync.onSnapshotChange = { [weak self] snapshot in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.model.updateSyncState(snapshot)
-                    self.fileDropDockController?.update(
-                        syncState: snapshot,
-                        licenseState: self.model.licenseState
-                    )
                 }
             }
             self.syncServer = sync
-            if startImmediately {
-                try sync.start()
-            }
+            try sync.start()
             let initialSnap = sync.currentSnapshot()
             model.updateSyncState(initialSnap)
-            fileDropDockController?.update(syncState: initialSnap, licenseState: model.licenseState)
         } catch {
             logger.error("app.sync_start_failed", "Failed to start SyncServer: \(error.localizedDescription)")
             if let sync = self.syncServer {
                 model.updateSyncState(sync.currentSnapshot())
             }
         }
+    }
+
+    func openHostHelp(_ topic: HostHelpTopic) {
+        hostHelpWindow.show(topic, model: model)
     }
 
     func openSettingsWindow(tab: SettingsTab = .general) {
@@ -423,7 +392,14 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         guard let syncServer else { return }
         let snap = syncServer.currentSnapshot()
         model.updateSyncState(snap)
-        fileDropDockController?.update(syncState: snap, licenseState: model.licenseState)
+    }
+
+    func reclaimRemoteData() {
+        syncServer?.reclaimRemoteData()
+    }
+
+    func resumeRemoteData() {
+        syncServer?.resumeRemoteData()
     }
 
     func toggleClipboardSync() {
@@ -442,59 +418,22 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func sharedFolderStatus() -> SharedFolderStatus? {
+        syncServer?.sharedFolderStatus()
+    }
+
+    func selectSharedFolder(_ folder: URL?) throws {
+        guard let syncServer else { throw CocoaError(.fileWriteUnknown) }
+        try syncServer.setSharedFolder(folder, allowedClientIds: [])
+    }
+
+    func setSharedFolderGrants(_ ids: Set<String>) throws {
+        guard let syncServer else { throw CocoaError(.fileWriteUnknown) }
+        try syncServer.setSharedFolderGrants(ids)
+    }
+
     func revokePairedClient(clientId: String) {
         syncServer?.revokePairedClient(clientId: clientId)
-    }
-
-    func openInboxFolder() {
-        let url = URL(fileURLWithPath: model.syncState.inboxPath, isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(url)
-    }
-
-    func revealReceivedFile(_ record: ReceivedFileRecord) {
-        let fileURL = URL(fileURLWithPath: record.savedPath, isDirectory: false)
-        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-    }
-
-    func chooseAndSendFilesToWindows() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.title = SunDeckL10n.t(
-            "Choose Files to Send to Windows",
-            zh: "选择要发送到 Windows 的文件",
-            language: model.languagePreference.resolve()
-        )
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        if panel.runModal() == .OK, !panel.urls.isEmpty {
-            sendFilesToWindows(panel.urls)
-        }
-    }
-
-    func sendFilesToWindows(_ urls: [URL]) {
-        guard let syncServer else { return }
-        for url in urls {
-            syncServer.offerFileToConnectedClients(fileURL: url) { [weak self] result in
-                if case .failure(let err) = result {
-                    Task { @MainActor [weak self] in
-                        self?.fileDropDockController?.showNotice(err.error.message, isError: true)
-                    }
-                }
-            }
-        }
-    }
-
-    func cancelOutgoingTransfer(transferId: String) {
-        syncServer?.cancelOutgoingTransfer(transferId: transferId)
-    }
-
-    func toggleFileDropDock() {
-        let next = !model.fileDropDockEnabled
-        model.fileDropDockEnabled = next
-        UserDefaults.standard.set(next, forKey: "SunDeckMacFileDropDockEnabled")
-        fileDropDockController?.setEnabled(next)
     }
 
     func setKeymapMode(_ mode: MacKeymapMode) {
@@ -558,8 +497,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func openOnboardingWindow(initialStep: OnboardingStep = .intent) {
-        onboardingWindowController?.show(model: model, delegate: self, initialStep: initialStep)
+    func openOnboardingWindow(initialStep: OnboardingStep? = nil) {
+        onboardingWindowController?.show(
+            model: model, delegate: self, initialStep: initialStep ?? OnboardingWindowController.savedStep()
+        )
     }
 
     func openLicenseWindow() {
@@ -647,7 +588,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             disableAutoEnv: ProcessInfo.processInfo.environment["SUNDECK_DISABLE_ONBOARDING_AUTO"] == "1"
         )
         if shouldShow {
-            openOnboardingWindow(initialStep: .intent)
+            openOnboardingWindow()
         }
     }
 

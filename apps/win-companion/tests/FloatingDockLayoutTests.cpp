@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "ui/FloatingDockLayout.hpp"
+#include "ui/FileTransferWindowLayout.hpp"
 
 using namespace sundeck::win;
 
@@ -39,11 +40,11 @@ TEST_CASE("ComputeDockWindowRect positions collapsed, expanded, and panel modes 
     REQUIRE(scaledPanel.y == 180);
 
     const DockMonitorMetrics scale200{0, 0, 3840, 2160, 192};
-    const auto toast200 = ComputeDockWindowRect(DockMode::ToastNotify, 44, 288, 58, scale200);
-    REQUIRE(toast200.width == 600);
-    REQUIRE(toast200.height == 116);
-    REQUIRE(toast200.x == 3840 - 24 - 576);
-    REQUIRE(toast200.y == 88);
+    const auto expanded200 = ComputeDockWindowRect(DockMode::ExpandedBar, 44, 288, 58, scale200);
+    REQUIRE(expanded200.width == 600);
+    REQUIRE(expanded200.height == 116);
+    REQUIRE(expanded200.x == 3840 - 24 - 576);
+    REQUIRE(expanded200.y == 88);
 
     // Tall panel near max topOffset gets clamped upward so it never overflows monitor bottom.
     const auto bottomClamped = ComputeDockWindowRect(DockMode::PanelOpen, 648, 328, 420, hd100);
@@ -57,4 +58,71 @@ TEST_CASE("Expanding the dock keeps the edge trigger inside its new hit area") {
     REQUIRE(expanded.x + expanded.width == strip.x + strip.width);
     REQUIRE(expanded.y == strip.y);
     REQUIRE(expanded.height >= strip.height);
+}
+
+TEST_CASE("file window fits small and negative-coordinate monitor work areas") {
+    const auto ordinary = TransferWindowPlacement(0, 0, 1920, 1040, 96);
+    CHECK(ordinary.width == 920);
+    CHECK(ordinary.height == 620);
+    CHECK(ordinary.minimumWidth == 760);
+    CHECK(ordinary.minimumHeight == 500);
+    const auto small = TransferWindowPlacement(-1280, 24, 0, 750, 192);
+    CHECK(small.x == -1280);
+    CHECK(small.y == 24);
+    CHECK(small.width == 1280);
+    CHECK(small.height == 726);
+    CHECK(small.minimumWidth == 1280);
+    CHECK(small.minimumHeight == 726);
+    const auto mixed = TransferWindowPlacement(1920, 0, 4480, 1400, 144);
+    CHECK(mixed.width == 1380);
+    CHECK(mixed.height == 930);
+}
+
+TEST_CASE("file window returns focus only to the still-current origin") {
+    CHECK(CanReturnTransferFocus(true, true, true));
+    CHECK_FALSE(CanReturnTransferFocus(false, true, true));
+    CHECK_FALSE(CanReturnTransferFocus(true, false, true));
+    CHECK_FALSE(CanReturnTransferFocus(true, true, false));
+}
+
+TEST_CASE("floating dock shows for companion-launched streams even when ownership is unknown and hides on reclaim") {
+    DockVisibilityInput base{};
+    base.dockAvailable = true;
+    base.dockEnabled = true;
+    base.moonlightStreaming = true;
+    base.moonlightMinimized = false;
+    base.moonlightOrDockFocused = true;
+    base.hasActiveStreamRoute = true;
+    base.remoteDataPaused = false;
+    base.companionSessionStatus = "unknown";
+
+    CHECK(ShouldShowFloatingDock(base));
+
+    auto confirmed = base;
+    confirmed.companionSessionStatus = "confirmed";
+    CHECK(ShouldShowFloatingDock(confirmed));
+
+    auto pending = base;
+    pending.companionSessionStatus = "pending";
+    CHECK(ShouldShowFloatingDock(pending));
+
+    auto reclaimedStatus = base;
+    reclaimedStatus.companionSessionStatus = "host_reclaim";
+    CHECK_FALSE(ShouldShowFloatingDock(reclaimedStatus));
+
+    auto pausedData = base;
+    pausedData.remoteDataPaused = true;
+    CHECK_FALSE(ShouldShowFloatingDock(pausedData));
+
+    auto ended = base;
+    ended.companionSessionStatus = "ended";
+    CHECK_FALSE(ShouldShowFloatingDock(ended));
+
+    auto directMoonlight = base;
+    directMoonlight.hasActiveStreamRoute = false;
+    CHECK_FALSE(ShouldShowFloatingDock(directMoonlight));
+
+    auto unfocused = base;
+    unfocused.moonlightOrDockFocused = false;
+    CHECK_FALSE(ShouldShowFloatingDock(unfocused));
 }

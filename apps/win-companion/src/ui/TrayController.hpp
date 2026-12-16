@@ -14,6 +14,8 @@ struct TrayMenuData {
     bool clipboardPaused = false;
     bool dockEnabled = true;
     bool moonlightRunning = false;
+    bool fileTransfersReady = false;
+    bool dataPaused = false;
 };
 
 class TrayController {
@@ -26,7 +28,7 @@ public:
     [[nodiscard]] bool Create(HWND owner, HINSTANCE instance, UINT iconResId);
     void Remove();
     void UpdateTooltip(std::wstring text);
-    void ShowBalloon(std::wstring title, std::wstring text);
+    [[nodiscard]] bool ShowBalloon(std::wstring title, std::wstring text);
     void HandleTaskbarRestart();
     [[nodiscard]] int ShowContextMenu(const TrayMenuData& data);
 

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/protocol.schema.json",
+  "type": "object",
+  "required": ["protocol_version", "generation", "features"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol_version": {"const": "v1"},
+    "generation": {"const": 2},
+    "features": {
+      "type": "array",
+      "minItems": 3,
+      "uniqueItems": true,
+      "items": {"enum": ["host_license", "session_owner", "fs"]}
+    }
+  }
+}

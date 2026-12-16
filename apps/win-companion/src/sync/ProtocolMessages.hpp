@@ -11,6 +11,8 @@ namespace sundeck::sync {
 
 inline constexpr std::uint64_t kMaxFileTransferBytes = 4294967296ULL;
 
+[[nodiscard]] bool SupportsGeneration2(const nlohmann::json& probe);
+
 struct Capabilities {
     bool clipboard_text = false;
     bool clipboard_image = false;
@@ -39,25 +41,26 @@ struct PairRequest {
     std::string client_version;
 };
 
-struct PairResponse {
-    std::string token;
+struct HostEntitlement {
     std::string server_id;
+    std::string license_tier;
+    unsigned trial_days_remaining = 0;
+    std::optional<std::int64_t> trial_expires_at;
+    Capabilities capabilities;
+};
+
+struct PairResponse : HostEntitlement {
+    std::string token;
     std::string server_name;
     std::string cert_sha256;
-    std::optional<std::string> license_key;
-    Capabilities capabilities;
     std::optional<NetworkProfile> network_profile;
 };
 
-struct ServerStatusResponse {
-    std::string server_id;
+struct ServerStatusResponse : HostEntitlement {
     std::string server_name;
     std::string server_version;
-    std::string license_tier;
-    std::optional<std::string> license_key;
     bool virtual_display_active = false;
     std::optional<std::uint32_t> active_display_id;
-    Capabilities capabilities;
     std::optional<NetworkProfile> network_profile;
 };
 
@@ -120,14 +123,6 @@ struct BlobUploadResponse {
     std::int64_t expires_at = 0;
 };
 
-struct FileUploadResponse {
-    std::string file_id;
-    std::string saved_name;
-    std::string saved_path;
-    std::uint64_t size_bytes = 0;
-    std::string sha256;
-};
-
 struct RemoteControlChanges {
     std::optional<std::string> keymap_mode;
     std::optional<bool> keymap_paused;
@@ -145,10 +140,28 @@ struct RemoteControlChanges {
     }
 };
 
+struct SessionIdentity {
+    std::string server_id;
+    std::string client_id;
+    std::string session_id;
+
+    bool operator==(const SessionIdentity&) const = default;
+};
+
+struct CompanionSessionState {
+    SessionIdentity identity;
+    std::string status;
+    std::optional<std::string> reason;
+};
+
+[[nodiscard]] nlohmann::json SessionIntent(const SessionIdentity& identity);
+[[nodiscard]] CompanionSessionState SessionStateFromJson(const nlohmann::json& value);
+
 struct RemoteControlRequest {
     std::string request_id;
     std::string action;  // "get_state" | "update"
     std::optional<RemoteControlChanges> changes;
+    std::optional<std::string> session_id;
     std::int64_t timestamp = 0;
 };
 
@@ -166,7 +179,7 @@ struct VirtualDisplaySummary {
     std::optional<std::string> app_name;
 };
 
-struct RemoteHostState {
+struct RemoteHostState : HostEntitlement {
     std::string keymap_mode;
     bool keymap_paused = false;
     bool cursor_guard_enabled = true;
@@ -176,11 +189,10 @@ struct RemoteHostState {
     bool prevent_sleep_enabled = false;
     bool session_power_assertion_active = false;
     bool clipboard_sync_enabled = true;
+    bool remote_data_paused = false;
     std::string display_scale_mode;
     VirtualDisplaySummary virtual_display;
-    std::string license_tier = "free";
     bool strict_gate_enforced = false;
-    Capabilities capabilities;
 };
 
 struct RemoteStateSync {
@@ -190,29 +202,6 @@ struct RemoteStateSync {
     std::int64_t timestamp = 0;
     RemoteHostState state;
     std::vector<std::string> rejected_fields;
-    std::optional<ErrorDetail> error;
-};
-
-struct FileOffer {
-    std::string transfer_id;
-    std::string file_name;
-    std::uint64_t size_bytes = 0;
-    std::string sha256;
-    std::optional<std::string> mime;
-    std::string download_url;
-    std::int64_t expires_at = 0;
-    std::int64_t timestamp = 0;
-    std::optional<std::string> origin_device_id;
-    bool auto_accept_hint = true;
-};
-
-struct FileTransferAck {
-    std::string transfer_id;
-    std::string status;  // "accepted" | "downloading" | "completed" | "rejected" | "failed" | "cancelled"
-    std::optional<std::uint64_t> transferred_bytes;
-    std::optional<std::uint64_t> total_bytes;
-    std::optional<std::string> saved_name;
-    std::int64_t timestamp = 0;
     std::optional<ErrorDetail> error;
 };
 
@@ -226,13 +215,10 @@ struct FileTransferAck {
 [[nodiscard]] nlohmann::json ToJson(const ClipboardAck& value);
 [[nodiscard]] nlohmann::json ToJson(const PingPong& value);
 [[nodiscard]] nlohmann::json ToJson(const BlobUploadResponse& value);
-[[nodiscard]] nlohmann::json ToJson(const FileUploadResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const ErrorDetail& value);
 [[nodiscard]] nlohmann::json ToJson(const ErrorResponse& value);
 [[nodiscard]] nlohmann::json ToJson(const RemoteControlRequest& value);
 [[nodiscard]] nlohmann::json ToJson(const RemoteStateSync& value);
-[[nodiscard]] nlohmann::json ToJson(const FileOffer& value);
-[[nodiscard]] nlohmann::json ToJson(const FileTransferAck& value);
 
 [[nodiscard]] PairRequest PairRequestFromJson(const nlohmann::json& value);
 [[nodiscard]] PairResponse PairResponseFromJson(const nlohmann::json& value);
@@ -244,12 +230,9 @@ struct FileTransferAck {
 [[nodiscard]] ClipboardAck ClipboardAckFromJson(const nlohmann::json& value);
 [[nodiscard]] PingPong PingPongFromJson(const nlohmann::json& value);
 [[nodiscard]] BlobUploadResponse BlobUploadResponseFromJson(const nlohmann::json& value);
-[[nodiscard]] FileUploadResponse FileUploadResponseFromJson(const nlohmann::json& value);
 [[nodiscard]] ErrorDetail ErrorDetailFromJson(const nlohmann::json& value);
 [[nodiscard]] ErrorResponse ErrorResponseFromJson(const nlohmann::json& value);
 [[nodiscard]] RemoteControlRequest RemoteControlRequestFromJson(const nlohmann::json& value);
 [[nodiscard]] RemoteStateSync RemoteStateSyncFromJson(const nlohmann::json& value);
-[[nodiscard]] FileOffer FileOfferFromJson(const nlohmann::json& value);
-[[nodiscard]] FileTransferAck FileTransferAckFromJson(const nlohmann::json& value);
 
 }  // namespace sundeck::sync

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/session.schema.json",
+  "$defs": {
+    "Intent": {
+      "type": "object",
+      "required": ["server_id", "client_id", "session_id", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "server_id": {"type": "string", "format": "uuid"},
+        "client_id": {"type": "string", "format": "uuid"},
+        "session_id": {"type": "string", "format": "uuid"},
+        "type": {"const": "session_intent"}
+      }
+    },
+    "State": {
+      "type": "object",
+      "required": ["server_id", "client_id", "session_id", "type", "status", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "server_id": {"type": "string", "format": "uuid"},
+        "client_id": {"type": "string", "format": "uuid"},
+        "session_id": {"type": "string", "format": "uuid"},
+        "type": {"const": "session_state"},
+        "status": {"type": "string"},
+        "reason": {"type": ["string", "null"]}
+      },
+      "oneOf": [
+        {"properties": {"status": {"enum": ["pending", "confirmed"]}, "reason": {"enum": [null]}}},
+        {"properties": {"status": {"enum": ["unknown"]}, "reason": {"enum": ["unknown"]}}},
+        {"properties": {"status": {"enum": ["ended"]}, "reason": {"enum": ["normal", "host_reclaim"]}}}
+      ]
+    },
+    "Terminated": {
+      "type": "object",
+      "required": ["server_id", "client_id", "session_id", "type", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "server_id": {"type": "string", "format": "uuid"},
+        "client_id": {"type": "string", "format": "uuid"},
+        "session_id": {"type": "string", "format": "uuid"},
+        "type": {"const": "session_terminated_by_host"},
+        "timestamp": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807}
+      }
+    }
+  },
+  "oneOf": [{"$ref": "#/$defs/Intent"}, {"$ref": "#/$defs/State"}, {"$ref": "#/$defs/Terminated"}]
+}

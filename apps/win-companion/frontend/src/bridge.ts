@@ -1,39 +1,3 @@
-export interface HotkeyState {
-  enabled: boolean;
-  ctrl: boolean;
-  alt: boolean;
-  shift: boolean;
-  win: boolean;
-  key: string;
-  label: string;
-}
-
-export interface UploadItem {
-  id: string;
-  name: string;
-  saved_name?: string;
-  state: 'queued' | 'uploading' | 'complete' | 'error';
-  sent_bytes: number;
-  total_bytes: number;
-  sha256?: string | null;
-  code?: string;
-  error?: string;
-}
-
-export interface DownloadItem {
-  id: string;
-  name: string;
-  saved_name?: string;
-  saved_path?: string;
-  state: 'downloading' | 'complete' | 'error' | 'cancelled';
-  received_bytes: number;
-  total_bytes: number;
-  started_at?: number;
-  sha256?: string;
-  code?: string;
-  error?: string;
-}
-
 export interface ClipboardSummary {
   direction: 'sent' | 'received';
   mime: string;
@@ -50,15 +14,19 @@ export interface LicenseCapabilities {
 }
 
 export interface LicenseState {
-  status: 'unlicensed' | 'valid' | 'expired' | 'invalid_signature' | 'malformed';
-  tier: 'free' | 'pro';
+  status: 'unknown' | 'trial' | 'valid' | 'expired';
+  activating?: boolean;
+  trial_days_remaining?: number;
+  tier: 'unknown' | 'trial' | 'expired' | 'pro';
   perpetual: boolean;
   expires_at: number | null;
-  license_id: string | null;
-  source: 'none' | 'mac_sync' | 'manual';
-  strict_gate_enforced: boolean;
-  message: string;
+  connection_generation: number;
   capabilities: LicenseCapabilities;
+}
+
+export interface LegacyLicenseRecord {
+  slot: 'global' | 'device';
+  revision: string;
 }
 
 export interface LicenseFeedback {
@@ -112,9 +80,10 @@ export interface RemoteHostState {
   prevent_sleep_enabled: boolean;
   session_power_assertion_active: boolean;
   clipboard_sync_enabled: boolean;
+  remote_data_paused?: boolean;
   display_scale_mode: DisplayScaleMode;
   virtual_display: VirtualDisplaySummary;
-  license_tier: 'free' | 'pro';
+  license_tier: 'unknown' | 'trial' | 'expired' | 'pro';
   strict_gate_enforced: boolean;
   capabilities: RemoteCapabilities;
 }
@@ -122,11 +91,7 @@ export interface RemoteHostState {
 export interface RemoteControlChanges {
   keymap_mode?: KeymapMode;
   keymap_paused?: boolean;
-  cursor_guard_enabled?: boolean;
-  terminal_bypass_enabled?: boolean;
-  prevent_sleep_enabled?: boolean;
   display_scale_mode?: DisplayScaleMode;
-  clipboard_sync_enabled?: boolean;
 }
 
 export interface RemoteControlFeedback {
@@ -184,24 +149,34 @@ export interface SetupStatusSummary {
   tailscale_install_message: string;
   stream_launching: boolean;
   stream_status_message: string;
+  companion_session_status?: string;
   lan_return_available?: boolean;
+  picture_previously_confirmed?: boolean;
+  stream_target_hz?: number;
+  active_stream_target_hz?: number;
+  active_stream_route_tier?: RouteTier;
   active_stream_route?: 'lan' | 'remote' | '';
   packetsize?: number;
   discovered_lan_macs: DiscoveredLanMac[];
 }
 
-export type DockModeName = 'hidden' | 'collapsed' | 'toast' | 'expanded' | 'panel';
+export type DockModeName = 'hidden' | 'collapsed' | 'expanded' | 'panel';
 
 export interface SundeckState {
   paired_devices: { id: string; name: string }[];
   active_device_id: string;
+  device_generation: number;
+  device_changing?: boolean;
+  file_transfers_ready?: boolean;
+  file_transfer_task_count?: number;
+  shared_folder_name?: string | null;
   pairing_result?: 'pairing' | 'saved' | 'failed' | '';
-  legacy_license_available?: boolean;
+  legacy_licenses: LegacyLicenseRecord[];
   moonlight_streaming?: boolean;
   dock_monitor_width?: number;
   dock_monitor_height?: number;
   open_license_request?: number;
-  strict_license_forced?: boolean;
+  open_dashboard_request?: number;
   theme_preference?: 'system' | 'light' | 'dark' | null;
   paired: boolean;
   server_name: string;
@@ -221,14 +196,11 @@ export interface SundeckState {
   moonlight_optimized: boolean;
   clipboard_paused: boolean;
   last_clipboard: ClipboardSummary | null;
-  uploads: UploadItem[];
-  downloads: DownloadItem[];
-  inbox_path: string;
   dock_enabled: boolean;
+  dock_visible?: boolean;
   dock_top_offset: number;
   remote_state: RemoteHostState | null;
   remote_control_feedback: RemoteControlFeedback | null;
-  hotkey: HotkeyState;
   license: LicenseState;
   license_feedback: LicenseFeedback | null;
   onboarding_completed: boolean;
@@ -247,7 +219,6 @@ export interface SundeckState {
 
 interface WebView2Host {
   postMessage(message: unknown): void;
-  postMessageWithAdditionalObjects?(message: unknown, objects: object[]): void;
   addEventListener(event: 'message', handler: (e: { data: unknown }) => void): void;
   removeEventListener(event: 'message', handler: (e: { data: unknown }) => void): void;
 }
@@ -269,38 +240,36 @@ export const pairManual = (hostName: string, port: number, pin: string): void =>
   post({ type: 'pair_manual', host: hostName, port, pin });
 export const selectDevice = (id: string): void => post({ type: 'select_device', id });
 export const removeDevice = (id: string): void => post({ type: 'remove_device', id });
-export const bindLegacyLicense = (): void => post({ type: 'bind_legacy_license' });
 export const setClipboardPaused = (paused: boolean): void =>
   post({ type: 'set_clipboard_paused', paused });
-export const chooseFiles = (): void => post({ type: 'choose_files' });
+export const openFileTransfers = (): void => post({ type: 'open_file_transfers' });
+export const openMoonlight = (): void => post({ type: 'open_moonlight' });
 export const setDockEnabled = (enabled: boolean): void =>
   post({ type: 'set_dock_enabled', enabled });
 export const sendRemoteControlUpdate = (changes: RemoteControlChanges): void =>
   post({ type: 'remote_control_update', changes });
 export const refreshRemoteControlState = (): void =>
   post({ type: 'remote_control_refresh' });
+export const focusDock = (): void => post({ type: 'focus_dock' });
 export const switchToWindows = (): void => post({ type: 'switch_to_windows' });
 export const returnToRemote = (): void => post({ type: 'return_to_remote' });
+export const disconnectMoonlight = (): void => post({ type: 'disconnect_moonlight' });
 export const disconnectRemote = (): void => post({ type: 'disconnect_remote' });
 export const openSettingsWindow = (): void => post({ type: 'open_settings' });
-export const cancelDownload = (id: string): void =>
-  post({ type: 'cancel_download', id });
-export const openReceivedFile = (path: string): void =>
-  post({ type: 'open_received_file', path });
-export const openInboxFolder = (): void => post({ type: 'open_inbox_folder' });
 export const dockResize = (mode: DockModeName, width: number, height: number,
   areas: { right: number; top: number; width: number; height: number }[]): void =>
   post({ type: 'dock_resize', mode, width: Math.ceil(width), height: Math.ceil(height), areas });
 export const dockSetTopOffset = (offset: { top_offset?: number; delta_y?: number; persist?: boolean }): void =>
   post({ type: 'dock_set_top_offset', ...offset });
-export const setHotkey = (hotkey: Omit<HotkeyState, 'label'>): void =>
-  post({ type: 'set_hotkey', ...hotkey });
 export const chooseMoonlightPath = (): void => post({ type: 'choose_moonlight' });
 export const setMoonlightOptimized = (confirmed: boolean): void =>
   post({ type: 'set_moonlight_optimized', confirmed });
-export const importLicense = (key: string): void => post({ type: 'import_license', key });
-export const clearLicense = (): void => post({ type: 'clear_license' });
-export const setStrictLicense = (enabled: boolean): void => post({ type: 'set_strict_license', enabled });
+export const activateHost = (key: string, server_id: string, device_generation: number,
+  connection_generation: number): void =>
+  post({ type: 'activate_host', key, server_id, device_generation, connection_generation });
+export const migrateLegacyLicense = ({ slot, revision }: LegacyLicenseRecord, server_id: string,
+  device_generation: number, connection_generation: number): void =>
+  post({ type: 'migrate_legacy_license', slot, revision, server_id, device_generation, connection_generation });
 export const refreshStatus = (): void => post({ type: 'refresh_status' });
 export const startMoonlightInstall = (): void => post({ type: 'start_moonlight_install' });
 export const applyMoonlightPreset = (): void => post({ type: 'apply_moonlight_preset' });
@@ -321,13 +290,6 @@ export const skipOnboardingForNow = (): void => post({ type: 'skip_onboarding_fo
 export const reopenOnboarding = (): void => post({ type: 'reopen_onboarding' });
 export const openExternalUrl = (url: string): void => post({ type: 'open_external_url', url });
 
-export function sendDroppedFiles(files: File[]): boolean {
-  const current = host();
-  if (!current?.postMessageWithAdditionalObjects || files.length === 0) return false;
-  current.postMessageWithAdditionalObjects({ type: 'upload_files' }, files);
-  return true;
-}
-
 export function onState(callback: (state: SundeckState) => void): () => void {
   const handler = (event: { data: unknown }) => {
     const envelope = event.data as { type?: string; payload?: SundeckState };
@@ -338,22 +300,14 @@ export function onState(callback: (state: SundeckState) => void): () => void {
   return () => current?.removeEventListener('message', handler);
 }
 
-export function onDockFileToast(callback: (item: DownloadItem) => void): () => void {
-  const handler = (event: { data: unknown }) => {
-    const envelope = event.data as { type?: string; item?: DownloadItem };
-    if (envelope?.type === 'dock_file_toast' && envelope.item) {
-      callback(envelope.item);
-    }
-  };
-  const current = host();
-  current?.addEventListener('message', handler);
-  return () => current?.removeEventListener('message', handler);
-}
-
 export const browserPreviewState: SundeckState = {
   paired: true,
   paired_devices: [{ id: 'preview-mac', name: 'Mac mini' }],
   active_device_id: 'preview-mac',
+  file_transfers_ready: true,
+  file_transfer_task_count: 1,
+  shared_folder_name: 'Projects',
+  device_generation: 0,
   server_name: 'Mac mini',
   host: '100.100.1.2',
   port: 48100,
@@ -371,21 +325,6 @@ export const browserPreviewState: SundeckState = {
   moonlight_optimized: true,
   clipboard_paused: false,
   last_clipboard: { direction: 'received', mime: 'image/png', size_bytes: 420150, timestamp: 1732500005 },
-  uploads: [],
-  downloads: [
-    {
-      id: '550e8400-e29b-41d4-a716-446655440010',
-      name: 'Design Spec v2.pdf',
-      saved_name: 'Design Spec v2.pdf',
-      saved_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox\\Design Spec v2.pdf',
-      state: 'complete',
-      received_bytes: 5242880,
-      total_bytes: 5242880,
-      started_at: 1732500010,
-      sha256: 'b'.repeat(64),
-    },
-  ],
-  inbox_path: 'C:\\Users\\Demo\\Downloads\\SunDeckInbox',
   dock_enabled: true,
   dock_top_offset: 44,
   remote_state: {
@@ -428,16 +367,12 @@ export const browserPreviewState: SundeckState = {
     },
   },
   remote_control_feedback: null,
-  hotkey: { enabled: false, ctrl: true, alt: true, shift: false, win: false, key: 'U', label: 'Ctrl+Alt+U' },
   license: {
-    status: 'unlicensed',
-    tier: 'free',
+    status: 'unknown',
+    tier: 'unknown',
     perpetual: false,
     expires_at: null,
-    license_id: null,
-    source: 'none',
-    strict_gate_enforced: false,
-    message: '',
+    connection_generation: 0,
     capabilities: {
       dynamic_hidpi: true,
       uu_office_keymap: true,
@@ -447,6 +382,7 @@ export const browserPreviewState: SundeckState = {
     },
   },
   license_feedback: null,
+  legacy_licenses: [],
   onboarding_completed: true,
   quality_preset: 'office',
   refresh_policy: 'auto_high',

@@ -1,0 +1,18 @@
+[
+  {"name": "PROTO_UNSUPPORTED_VERSION", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "PROTO_UNSUPPORTED_VERSION", "retryable": false}}},
+  {"name": "LICENSE_KEY_INVALID", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "LICENSE_KEY_INVALID", "retryable": false}}},
+  {"name": "LICENSE_TARGET_MISMATCH", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "LICENSE_TARGET_MISMATCH", "retryable": false}}},
+  {"name": "LICENSE_STORAGE_FAILED", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "LICENSE_STORAGE_FAILED", "retryable": false}}},
+  {"name": "FS_PATH_FORBIDDEN", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "FS_PATH_FORBIDDEN", "retryable": false}}},
+  {"name": "FS_TCC_PERMISSION_REQUIRED", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "FS_TCC_PERMISSION_REQUIRED", "retryable": false}}},
+  {"name": "LICENSE_PRO_REQUIRED", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "LICENSE_PRO_REQUIRED", "retryable": false}}},
+  {"name": "unknown error", "schema": "g2/common-error.schema.json", "valid": false,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "ANY", "retryable": false}}}
+]

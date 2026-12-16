@@ -2,9 +2,10 @@
 // main STA thread; handlers are minimal ref-counted implementations.
 
 #include "ui/SettingsWindow.hpp"
+#include "ui/FileTransferWindowLayout.hpp"
 
 #include "ui/WinI18n.hpp"
-#include "ui/WebViewFileDrop.hpp"
+#include "ui/WebViewNavigation.hpp"
 
 #include <dwmapi.h>
 
@@ -22,8 +23,8 @@ constexpr wchar_t kWindowClassName[] = L"SunDeckSettingsWindow";
 constexpr wchar_t kWindowTitle[] = L"SunDeck";
 constexpr int kLogicalWindowWidth = 540;
 constexpr int kLogicalWindowHeight = 640;
-constexpr int kLogicalMinWidth = 480;
-constexpr int kLogicalMinHeight = 560;
+constexpr int kLogicalMinWidth = 540;
+constexpr int kLogicalMinHeight = 580;
 constexpr wchar_t kVirtualHost[] = L"app.sundeck.local";
 
 bool SystemPrefersDarkTheme() {
@@ -190,8 +191,8 @@ private:
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-SettingsWindow::SettingsWindow(SettingsWindowCallbacks callbacks)
-    : callbacks_(std::move(callbacks)) {}
+SettingsWindow::SettingsWindow(SettingsWindowCallbacks callbacks, Page page)
+    : callbacks_(std::move(callbacks)), page_(page) {}
 
 SettingsWindow::~SettingsWindow() {
     Destroy();
@@ -247,12 +248,12 @@ bool SettingsWindow::Create(HINSTANCE instance, const std::filesystem::path& use
     }
 
     const UINT sysDpi = ::GetDpiForSystem();
-    const int winW = ScaleForDpi(kLogicalWindowWidth, sysDpi);
-    const int winH = ScaleForDpi(kLogicalWindowHeight, sysDpi);
+    const int winW = ScaleForDpi(page_ == Page::FileTransfers ? 920 : kLogicalWindowWidth, sysDpi);
+    const int winH = ScaleForDpi(page_ == Page::FileTransfers ? 620 : kLogicalWindowHeight, sysDpi);
     const int x = (::GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     const int y = (::GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
     hwnd_ = ::CreateWindowExW(
-        0, kWindowClassName, kWindowTitle,
+        0, kWindowClassName, page_ == Page::FileTransfers ? L"SunDeck · File Transfers" : kWindowTitle,
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
         x > 0 ? x : 64, y > 0 ? y : 64, winW, winH, nullptr,
         nullptr, instance, this);
@@ -326,7 +327,7 @@ void SettingsWindow::OnControllerReady(HRESULT result,
         &messageToken_);
     messageHooked_ = SUCCEEDED(hook);
 
-    PreventWebViewFileNavigation(webview_.get());
+    LimitWebViewNavigation(controller_.get(), webview_.get());
     NavigateToBuiltFrontend();
     ResizeWebView();
     ::ShowWindow(hwnd_, SW_SHOW);
@@ -357,9 +358,8 @@ void SettingsWindow::NavigateToBuiltFrontend() {
             kVirtualHost, uiDir_.c_str(),
             COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
     }
-    webview_->Navigate((std::wstring(L"https://") + kVirtualHost +
-                        L"/index.html")
-                           .c_str());
+    const auto pagePath = page_ == Page::FileTransfers ? L"/index.html?view=transfer" : L"/index.html";
+    webview_->Navigate((std::wstring(L"https://") + kVirtualHost + pagePath).c_str());
 }
 
 void SettingsWindow::ResizeWebView() {
@@ -387,8 +387,51 @@ void SettingsWindow::Show() {
     }
 }
 
+void SettingsWindow::ShowTransfer(HWND origin, bool verifiedStream, std::function<bool()> originStillCurrent) {
+    if (!hwnd_ || page_ != Page::FileTransfers) return;
+    if (!::IsWindowVisible(hwnd_)) {
+        transferOrigin_ = origin == hwnd_ ? nullptr : origin;
+        transferOriginProcess_ = 0;
+        transferOriginThread_ = transferOrigin_ ? ::GetWindowThreadProcessId(transferOrigin_, &transferOriginProcess_) : 0;
+        transferOriginStillCurrent_ = std::move(originStillCurrent);
+        const auto monitor = ::MonitorFromWindow(transferOrigin_ ? transferOrigin_ : hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(MONITORINFO)};
+        if (monitor != transferMonitor_ && ::GetMonitorInfoW(monitor, &info)) {
+            const auto dpi = transferOrigin_ ? ::GetDpiForWindow(transferOrigin_) : ::GetDpiForWindow(hwnd_);
+            const auto bounds = TransferWindowPlacement(info.rcWork.left, info.rcWork.top, info.rcWork.right,
+                                                       info.rcWork.bottom, dpi ? dpi : 96);
+            ::SetWindowPos(hwnd_, verifiedStream ? HWND_TOPMOST : HWND_NOTOPMOST,
+                           bounds.x, bounds.y, bounds.width, bounds.height, SWP_NOACTIVATE);
+            transferMonitor_ = monitor;
+        } else {
+            ::SetWindowPos(hwnd_, verifiedStream ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    Show();
+}
+
+void SettingsWindow::HideTransfer() {
+    if (!hwnd_ || page_ != Page::FileTransfers) return;
+    DWORD actualProcess = 0;
+    const auto actualThread = transferOrigin_ ? ::GetWindowThreadProcessId(transferOrigin_, &actualProcess) : 0;
+    const bool sameOrigin = actualThread != 0 && actualThread == transferOriginThread_ &&
+        actualProcess == transferOriginProcess_ && ::IsWindowVisible(transferOrigin_) && !::IsIconic(transferOrigin_);
+    const bool restore = CanReturnTransferFocus(::GetForegroundWindow() == hwnd_, sameOrigin,
+        transferOriginStillCurrent_ && transferOriginStillCurrent_());
+    const auto origin = std::exchange(transferOrigin_, nullptr);
+    transferOriginStillCurrent_ = {};
+    ::SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    ::ShowWindow(hwnd_, SW_HIDE);
+    if (restore) ::SetForegroundWindow(origin);
+}
+
 void SettingsWindow::PushState(const nlohmann::json& state) {
     if (!webview_) {
+        return;
+    }
+    if (page_ == Page::FileTransfers) {
+        webview_->PostWebMessageAsJson(Utf8ToWide(state.dump()).c_str());
         return;
     }
     nlohmann::json envelope;
@@ -410,6 +453,16 @@ void SettingsWindow::OnWebMessage(
         return;
     }
     const auto type = msg["type"].get<std::string>();
+    if (page_ == Page::FileTransfers) {
+        wil::unique_cotaskmem_string source;
+        const auto allowed = std::wstring(L"https://") + kVirtualHost + L"/index.html?view=transfer";
+        if (args->get_Source(&source) != S_OK || !source || allowed != source.get()) return;
+        if (type == "hide_file_transfers") {
+            HideTransfer();
+            return;
+        }
+        if (type != "get_state" && type != "set_native_theme" && !type.starts_with("transfer_")) return;
+    }
     if (type == "get_state") {
         PushState(callbacks_.buildState());
         return;
@@ -420,32 +473,11 @@ void SettingsWindow::OnWebMessage(
             (*preference == "system" || *preference == "light" || *preference == "dark")) {
             themePreference_ = preference->get<std::string>();
             ApplyNativeTitleBarTheme(hwnd_, themePreference_);
-            if (callbacks_.onCommand) callbacks_.onCommand(msg, {});
+            if (callbacks_.onCommand) callbacks_.onCommand(msg);
         }
         return;
     }
-    std::vector<std::wstring> files;
-    if (type == "upload_files") {
-        wil::com_ptr<ICoreWebView2WebMessageReceivedEventArgs2> args2;
-        wil::com_ptr<ICoreWebView2ObjectCollectionView> objects;
-        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(args2.put()))) && args2 &&
-            SUCCEEDED(args2->get_AdditionalObjects(objects.put())) && objects) {
-            UINT count = 0;
-            if (SUCCEEDED(objects->get_Count(&count))) {
-                for (UINT i = 0; i < count; ++i) {
-                    wil::com_ptr<IUnknown> item;
-                    wil::com_ptr<ICoreWebView2File> file;
-                    wil::unique_cotaskmem_string path;
-                    if (SUCCEEDED(objects->GetValueAtIndex(i, item.put())) && item &&
-                        SUCCEEDED(item.try_query_to(file.put())) && file &&
-                        SUCCEEDED(file->get_Path(path.put())) && path) {
-                        files.emplace_back(path.get());
-                    }
-                }
-            }
-        }
-    }
-    if (callbacks_.onCommand) callbacks_.onCommand(msg, files);
+    if (callbacks_.onCommand) callbacks_.onCommand(msg);
 }
 
 void SettingsWindow::Destroy() {
@@ -501,16 +533,43 @@ LRESULT SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         case WM_SETTINGCHANGE:
             ApplyNativeTitleBarTheme(hwnd, themePreference_);
             return 0;
+        case WM_DPICHANGED:
+            if (page_ == Page::FileTransfers) {
+                const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+                MONITORINFO info{sizeof(MONITORINFO)};
+                const auto monitor = ::MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+                if (::GetMonitorInfoW(monitor, &info)) {
+                    const int width = std::min(suggested->right - suggested->left, info.rcWork.right - info.rcWork.left);
+                    const int height = std::min(suggested->bottom - suggested->top, info.rcWork.bottom - info.rcWork.top);
+                    const int x = std::clamp<int>(suggested->left, info.rcWork.left, info.rcWork.right - width);
+                    const int y = std::clamp<int>(suggested->top, info.rcWork.top, info.rcWork.bottom - height);
+                    ::SetWindowPos(hwnd, nullptr, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+                    transferMonitor_ = monitor;
+                }
+                return 0;
+            }
+            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             const UINT dpi = hwnd != nullptr ? ::GetDpiForWindow(hwnd) : ::GetDpiForSystem();
+            if (page_ == Page::FileTransfers) {
+                MONITORINFO info{sizeof(MONITORINFO)};
+                if (::GetMonitorInfoW(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) {
+                    const auto bounds = TransferWindowPlacement(info.rcWork.left, info.rcWork.top, info.rcWork.right,
+                                                               info.rcWork.bottom, dpi ? dpi : 96);
+                    mmi->ptMinTrackSize.x = bounds.minimumWidth;
+                    mmi->ptMinTrackSize.y = bounds.minimumHeight;
+                }
+                return 0;
+            }
             mmi->ptMinTrackSize.x = ScaleForDpi(kLogicalMinWidth, dpi);
             mmi->ptMinTrackSize.y = ScaleForDpi(kLogicalMinHeight, dpi);
             return 0;
         }
         case WM_CLOSE:
-            // Tray-app behavior: hide instead of destroying.
-            ::ShowWindow(hwnd, SW_HIDE);
+            // Windows are hidden so their state and work survive Close.
+            if (page_ == Page::FileTransfers) HideTransfer();
+            else ::ShowWindow(hwnd, SW_HIDE);
             return 0;
         case WM_DESTROY:
             hwnd_ = nullptr;

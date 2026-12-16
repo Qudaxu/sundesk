@@ -28,12 +28,594 @@ private final class TestPasteboard: PasteboardAccessing {
 }
 
 final class SyncServerIntegrationTests: XCTestCase {
-    func testEndToEndTLSPairingWSClipboardAnd5MBStreamingUpload() throws {
+    func testGrantedBinaryTransfersKeepBothAndDoNotCommitFailedUploads() throws {
+        let temp = FileManager.default.temporaryDirectory.path
+        let base = URL(fileURLWithPath: temp.hasPrefix("/var/") ? "/private" + temp : temp)
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let folder = base.appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent("报告.txt")
+        let original = Data("Local original".utf8)
+        try original.write(to: target)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Controller")
+        try server.setSharedFolder(folder, allowedClientIds: [id])
+        let observedTransfer = expectation(description: "Host publishes the controller identity during a G2 file transfer")
+        observedTransfer.assertForOverFulfill = false
+        server.onSnapshotChange = { snapshot in
+            if snapshot.fileTransferClientIds.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+                observedTransfer.fulfill()
+            }
+        }
+
+        func request(_ endpoint: String, body: Data = Data(), headers: [String: String] = [:],
+                     token: String? = nil) throws -> (Int, Data) {
+            var auth = headers
+            auth["Authorization"] = "Bearer " + (token ?? pair.token)
+            return try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+                method: endpoint == "roots" ? "GET" : "POST", path: "/api/v1/fs/" + endpoint,
+                headers: auth, body: body))
+        }
+        let roots = try JSONSerialization.jsonObject(with: request("roots").1) as? [String: [[String: String]]]
+        let root = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let statBody = try JSONSerialization.data(withJSONObject: ["root_id": root, "paths": ["报告.txt"]])
+        let statReply = try request("stat-batch", body: statBody)
+        let stat = try JSONSerialization.jsonObject(with: statReply.1) as? [String: [[String: Any]]]
+        let revision = try XCTUnwrap(stat?["entries"]?.first?["revision"] as? String)
+        let download = try JSONSerialization.data(withJSONObject: ["root_id": root, "path": "报告.txt", "revision": revision])
+        let fetched = try request("download", body: download)
+        XCTAssertEqual(fetched.0, 200)
+        XCTAssertEqual(fetched.1, original)
+        try Data("Changed".utf8).write(to: target, options: .atomic)
+        XCTAssertEqual(try request("download", body: download).0, 409)
+
+        let incoming = Data(repeating: 0xAB, count: 130_000)
+        func upload(_ data: Data, path: String = "报告.txt", match: Bool = true,
+                    requireAbsent: Bool = false, replaceRevision: String? = nil,
+                    token: String? = nil) throws -> (Int, Data) {
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            var fields: [String: Any] = ["root_id": root, "path": path, "transfer_id": UUID().uuidString,
+                "size_bytes": data.count, "sha256": match ? digest : String(repeating: "a", count: 64),
+                "conflict": replaceRevision == nil ? "keep_both" : "overwrite"]
+            if let replaceRevision { fields["revision"] = replaceRevision }
+            let metadata = Base64URLCodec.encodeUnpadded(try JSONSerialization.data(withJSONObject: fields))
+            var headers = ["X-SunDeck-Metadata": metadata]
+            if requireAbsent { headers["X-SunDeck-Require-Absent"] = "1" }
+            return try request("upload", body: data, headers: headers, token: token)
+        }
+        let ungranted = try pairSessionClient(server, id: UUID().uuidString)
+        XCTAssertEqual(try upload(Data(), replaceRevision: revision, token: ungranted).0, 403)
+        XCTAssertEqual(try upload(Data(), replaceRevision: revision).0, 409)
+        let refreshed = try JSONSerialization.jsonObject(with: request("stat-batch", body: statBody).1)
+            as? [String: [[String: Any]]]
+        let freshRevision = try XCTUnwrap(refreshed?["entries"]?.first?["revision"] as? String)
+        XCTAssertNotEqual(revision, freshRevision)
+        XCTAssertEqual(try upload(Data(), replaceRevision: freshRevision).0, 409)
+        XCTAssertEqual(try Data(contentsOf: target), Data("Changed".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["报告.txt"])
+        let conflict = try upload(incoming, requireAbsent: true)
+        XCTAssertEqual(conflict.0, 409)
+        XCTAssertTrue(String(decoding: conflict.1, as: UTF8.self).contains("FS_CONFLICT"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["报告.txt"])
+        let uploaded = try upload(incoming)
+        XCTAssertEqual(uploaded.0, 201)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("报告 (1).txt")), incoming)
+        XCTAssertEqual(try Data(contentsOf: target), Data("Changed".utf8))
+        XCTAssertEqual(try upload(Data(), path: "empty", requireAbsent: true).0, 201)
+        XCTAssertEqual(try upload(incoming, path: "failed", match: false).0, 422)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
+                       ["报告.txt", "报告 (1).txt", "empty"])
+        wait(for: [observedTransfer], timeout: 1.0)
+
+    }
+
+    func testReclaimCancelsAnAdmittedUploadAndPreservesPairing() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let physicalRoot = root.path.hasPrefix("/var/") ? "/private" + root.path : root.path
+        let folder = URL(fileURLWithPath: physicalRoot).appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased()
+        let token = try pairSessionClient(server, id: id)
+        try server.setSharedFolder(folder, allowedClientIds: [id])
+        let port = server.currentListeningPort(), fingerprint = server.identityBundle.certSHA256
+        let rootsResponse = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fingerprint,
+            rawRequest: buildHTTPRequest(method: "GET", path: "/api/v1/fs/roots",
+                headers: ["Authorization": "Bearer \(token)"], body: Data()))
+        let roots = try JSONSerialization.jsonObject(with: rootsResponse.body) as? [String: [[String: String]]]
+        let rootId = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let payload = Data(repeating: 0xAB, count: 256 * 1024)
+        let fields: [String: Any] = ["root_id": rootId, "path": "incomplete.bin",
+            "transfer_id": UUID().uuidString, "size_bytes": payload.count,
+            "sha256": ClipboardMonitor.sha256Hex(payload), "conflict": "keep_both"]
+        let metadata = Base64URLCodec.encodeUnpadded(try JSONSerialization.data(withJSONObject: fields))
+        let connection = NWConnection(host: "127.0.0.1", port: try XCTUnwrap(NWEndpoint.Port(rawValue: port)),
+            using: makePinnedTLSParameters(expectedCertSHA256: fingerprint))
+        let admitted = expectation(description: "Mac sees the authenticated upload")
+        let reclaimed = expectation(description: "Reclaim removes upload activity")
+        admitted.assertForOverFulfill = false
+        reclaimed.assertForOverFulfill = false
+        server.onSnapshotChange = { snapshot in
+            if snapshot.fileTransferClientIds.contains(id) { admitted.fulfill() }
+            if snapshot.remoteDataPaused && snapshot.fileTransferClientIds.isEmpty { reclaimed.fulfill() }
+        }
+        connection.start(queue: DispatchQueue(label: "com.sundeck.test.partial-upload"))
+        defer { connection.cancel() }
+        let head = "POST /api/v1/fs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SunDeck-Generation: 2\r\n" +
+            "Authorization: Bearer \(token)\r\nContent-Type: application/octet-stream\r\n" +
+            "Content-Length: \(payload.count)\r\nX-SunDeck-Metadata: \(metadata)\r\n\r\n"
+        connection.send(content: Data(head.utf8) + payload.prefix(4096), completion: .contentProcessed { _ in })
+        wait(for: [admitted], timeout: 5)
+        server.reclaimRemoteData()
+        wait(for: [reclaimed], timeout: 5)
+        let afterReclaim = try connectWebSocket(port: port, expectedCertSHA256: fingerprint, token: token, clientId: id)
+        defer { afterReclaim.close() }
+        let reconnected = try readObject(afterReclaim)
+        XCTAssertEqual((reconnected["state"] as? [String: Any])?["remote_data_paused"] as? Bool, true)
+        XCTAssertEqual(server.currentSnapshot().pairedClients.count, 1)
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, try !FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+    }
+
+    func testSharedFolderRequiresExplicitGrantAndNeverFollowsLinks() throws {
+        let tempPath = FileManager.default.temporaryDirectory.path
+        let physicalTemp = tempPath.hasPrefix("/var/") ? "/private" + tempPath : tempPath
+        let base = URL(fileURLWithPath: physicalTemp).appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let shared = base.appendingPathComponent("Projects")
+        let nested = shared.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("private".utf8).write(to: nested.appendingPathComponent("key"))
+        try Data("regular".utf8).write(to: shared.appendingPathComponent("notes.txt"))
+        let big = shared.appendingPathComponent("over-limit")
+        XCTAssertTrue(FileManager.default.createFile(atPath: big.path, contents: nil))
+        let sparse = try FileHandle(forWritingTo: big)
+        try sparse.truncate(atOffset: 4_294_967_297)
+        try sparse.close()
+        try FileManager.default.createSymbolicLink(at: shared.appendingPathComponent("alias"),
+            withDestinationURL: nested)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let a = UUID().uuidString, b = UUID().uuidString
+        let first = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: a, name: "Same")
+        let second = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: b, name: "Same")
+        func request(_ endpoint: String, _ token: String, _ fields: [String: Any]? = nil) throws -> (Int, Data) {
+            let body = try fields.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data()
+            return try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+                method: fields == nil ? "GET" : "POST", path: "/api/v1/fs/" + endpoint,
+                headers: ["Authorization": "Bearer " + token], body: body))
+        }
+        func roots(_ token: String) throws -> [[String: String]] {
+            let (status, data) = try request("roots", token)
+            XCTAssertEqual(status, 200)
+            return try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["roots"] as? [[String: String]])
+        }
+        XCTAssertTrue(try roots(first.token).isEmpty)
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: first.token, clientId: a)
+        defer { ws.close() }
+        let initial = try readObject(ws)
+        XCTAssertEqual(initial["type"] as? String, "remote_state_sync")
+        try server.setSharedFolder(shared, allowedClientIds: [a])
+        let changed = try readObject(ws)
+        XCTAssertEqual(changed["type"] as? String, "file_access_changed")
+        XCTAssertEqual(changed["server_id"] as? String, server.config.serverId)
+        server.broadcastHostState(reason: .sessionChanged)
+        let videoActivity = try readObject(ws)
+        XCTAssertEqual(videoActivity["type"] as? String, "remote_state_sync")
+        XCTAssertTrue(try roots(second.token).isEmpty)
+        let id = try XCTUnwrap(roots(first.token).first?["root_id"])
+        let requestFields: [String: Any] = ["root_id": id, "path": "", "show_hidden": true]
+        let result = try request("list", first.token, requestFields)
+        XCTAssertEqual(result.0, 200)
+        let text = String(decoding: result.1, as: UTF8.self)
+        XCTAssertTrue(text.contains("notes.txt"))
+        XCTAssertTrue(text.contains("4294967297"))
+        XCTAssertFalse(text.contains("alias"))
+        XCTAssertFalse(text.contains(".ssh"))
+        XCTAssertFalse(text.contains(base.path))
+        XCTAssertEqual(try request("list", second.token, requestFields).0, 403)
+        for path in ["../escape", ".ssh/key", "alias/key"] {
+            XCTAssertEqual(try request("stat-batch", first.token, ["root_id": id, "paths": [path]]).0, 403)
+        }
+        XCTAssertEqual(try request("mkdir", first.token, ["root_id": id, "path": "New"]).0, 201)
+        XCTAssertEqual(try request("mkdir", first.token, ["root_id": id, "path": ""]).0, 403)
+        XCTAssertEqual(try request("mkdir", first.token, ["root_id": id, "path": "New"]).0, 409)
+        let renewed = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: a, name: "Same")
+        XCTAssertTrue(try roots(renewed.token).isEmpty)
+        XCTAssertEqual(try request("list", first.token, requestFields).0, 401)
+        try server.setSharedFolder(shared, allowedClientIds: [a, b])
+        let smaller = shared.appendingPathComponent("New")
+        try server.setSharedFolder(smaller, allowedClientIds: [b])
+        XCTAssertTrue(try roots(renewed.token).isEmpty)
+        XCTAssertNotEqual(try roots(second.token).first?["root_id"], id)
+        XCTAssertEqual(try request("list", second.token, requestFields).0, 403)
+        try server.setSharedFolder(shared, allowedClientIds: [])
+        XCTAssertTrue(try roots(renewed.token).isEmpty)
+        XCTAssertEqual(try request("list", renewed.token, requestFields).0, 403)
+    }
+
+    func testWebSocketRejectsAnIdentityDifferentFromTheBearer() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let token = try pairSessionClient(server, id: UUID().uuidString)
+        let request = Data(("GET /api/v1/ws HTTP/1.1\r\nHost: localhost\r\nX-SunDeck-Generation: 2\r\n" +
+            "Authorization: Bearer \(token)\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+            "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Client-Id: \(UUID().uuidString)\r\n\r\n").utf8)
+        let response = try sendTLSHTTPRequestFull(port: server.currentListeningPort(),
+            expectedCertSHA256: server.identityBundle.certSHA256, rawRequest: request)
+        XCTAssertEqual(response.statusCode, 403)
+        XCTAssertTrue(String(decoding: response.body, as: UTF8.self).contains("SESSION_NOT_OWNER"))
+    }
+
+    func testSessionIntentWithoutEvidenceStaysUnknownAndOnlyItsBearerCanRequery() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let firstId = UUID().uuidString
+        let secondId = UUID().uuidString
+        let firstToken = try pairSessionClient(server, id: firstId)
+        let secondToken = try pairSessionClient(server, id: secondId)
+        let serverId = server.config.serverId
+        let sessionId = UUID().uuidString
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: firstToken, clientId: firstId)
+        defer { ws.close() }
+        _ = try ws.receiveNextTextMessage(timeout: 3)
+        XCTAssertFalse(server.currentSnapshot().videoStatusUnverified)
+        XCTAssertNil(server.currentSnapshot().viewingClientId)
+        XCTAssertNil(server.currentSnapshot().clipboardClientId)
+        try sendSessionIntent(ws, serverId: serverId, clientId: secondId, sessionId: sessionId)
+        XCTAssertEqual(try readObject(ws)["type"] as? String, "error")
+        try sendSessionIntent(ws, serverId: serverId, clientId: firstId, sessionId: sessionId)
+        let pending = try readObject(ws)
+        XCTAssertEqual(pending["status"] as? String, "pending")
+        XCTAssertTrue(pending["reason"] is NSNull)
+        let unknown = try readObject(ws)
+        XCTAssertEqual(unknown["status"] as? String, "unknown")
+        XCTAssertEqual(unknown["reason"] as? String, "unknown")
+        XCTAssertTrue(server.currentSnapshot().videoStatusUnverified)
+        XCTAssertNil(server.currentSnapshot().viewingClientId)
+        XCTAssertNil(server.currentSnapshot().clipboardClientId)
+
+        let update: [String: Any] = [
+            "type": "remote_control_request", "request_id": UUID().uuidString, "action": "update",
+            "timestamp": 25, "session_id": sessionId, "changes": ["keymap_paused": true]
+        ]
+        try ws.sendText(JSONSerialization.data(withJSONObject: update))
+        let rejected = try readObject(ws)
+        XCTAssertEqual(rejected["status"] as? String, "rejected")
+        XCTAssertEqual((rejected["error"] as? [String: Any])?["code"] as? String, "SESSION_NOT_OWNER")
+        XCTAssertEqual((rejected["state"] as? [String: Any])?["keymap_paused"] as? Bool, false)
+
+        let own = try querySession(server, token: firstToken, id: sessionId)
+        XCTAssertEqual(own.statusCode, 200)
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: own.body) as? [String: String])
+        XCTAssertEqual(state["type"], "session_state")
+        XCTAssertEqual(state["server_id"], serverId)
+        XCTAssertEqual(state["client_id"], firstId)
+        XCTAssertEqual(state["session_id"], sessionId)
+        XCTAssertEqual(state["status"], "unknown")
+        let other = try querySession(server, token: secondToken, id: sessionId)
+        XCTAssertEqual(other.statusCode, 403)
+        XCTAssertFalse(String(decoding: other.body, as: UTF8.self).contains(firstId.lowercased()))
+    }
+
+    func testLocalReclaimReportsUnknownAndPausesDataUntilLocalResume() throws {
+        let sessionId = UUID().uuidString.lowercased()
+        let newSessionId = UUID().uuidString.lowercased()
+        let (server, root) = try makeSessionServer(confirming: [sessionId, newSessionId])
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let clientId = UUID().uuidString
+        let token = try pairSessionClient(server, id: clientId)
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: token, clientId: clientId)
+        defer { ws.close() }
+        _ = try readObject(ws)
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+
+        server.reclaimRemoteData()
+        let recovered = try readObject(ws)
+        XCTAssertEqual(recovered["type"] as? String, "session_state")
+        XCTAssertEqual(recovered["status"] as? String, "unknown")
+        XCTAssertEqual(recovered["reason"] as? String, "unknown")
+        XCTAssertEqual(recovered["session_id"] as? String, sessionId)
+        let dataState = try readObject(ws)
+        XCTAssertEqual(dataState["type"] as? String, "remote_state_sync")
+        XCTAssertEqual((dataState["state"] as? [String: Any])?["remote_data_paused"] as? Bool, true)
+        XCTAssertTrue(server.currentSnapshot().remoteDataPaused)
+        XCTAssertEqual(server.currentSnapshot().connectedClientCount, 1)
+        XCTAssertTrue(server.currentSnapshot().videoStatusUnverified)
+        XCTAssertNil(server.currentSnapshot().viewingClientId)
+        XCTAssertNil(server.currentSnapshot().clipboardClientId)
+
+        let readback = try querySession(server, token: token, id: sessionId)
+        XCTAssertEqual(readback.statusCode, 200)
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: readback.body) as? [String: Any])?["status"] as? String,
+            "unknown")
+
+        let blocked = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+            method: "POST", path: "/api/v1/blobs", headers: [
+                "Authorization": "Bearer \(token)", "Content-Type": "image/png"
+            ], body: Data([0x01])))
+        XCTAssertEqual(blocked.statusCode, 403)
+        XCTAssertTrue(String(decoding: blocked.body, as: UTF8.self).contains("SESSION_NOT_OWNER"))
+
+        // Resuming data does not reactivate the old session.
+        server.resumeRemoteData()
+        let resumed = try readObject(ws)
+        XCTAssertEqual(resumed["type"] as? String, "remote_state_sync")
+        XCTAssertNil((resumed["state"] as? [String: Any])?["remote_data_paused"])
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+        let oldSession = try readObject(ws)
+        XCTAssertEqual(oldSession["status"] as? String, "unknown")
+        XCTAssertFalse(server.currentSnapshot().remoteDataPaused)
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: newSessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+    }
+
+    func testClipboardIsExchangedOnlyWithTheConfirmedSameNameCompanion() throws {
+        let sessionId = UUID().uuidString.lowercased()
+        let nextSessionId = UUID().uuidString.lowercased()
+        let pasteboard = TestPasteboard()
+        let monitor = ClipboardMonitor(pasteboard: pasteboard)
+        let (server, root) = try makeSessionServer(confirming: [sessionId, nextSessionId], clipboardMonitor: monitor)
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let a = UUID().uuidString
+        let b = UUID().uuidString
+        let tokenA = try pairSessionClient(server, id: a)
+        let tokenB = try pairSessionClient(server, id: b)
+        let port = server.currentListeningPort()
+        let fp = server.identityBundle.certSHA256
+        let wsA = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenA, clientId: a)
+        let wsB = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenB, clientId: b)
+        defer { wsA.close(); wsB.close() }
+        _ = try readObject(wsA)
+        _ = try readObject(wsB)
+
+        func confirm(_ ws: LoopbackWSClient, clientId: String, sessionId: String, status: String) throws {
+            try sendSessionIntent(ws, serverId: server.config.serverId, clientId: clientId, sessionId: sessionId)
+            XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+            XCTAssertEqual(try readObject(ws)["status"] as? String, status)
+        }
+        func sendText(_ text: String, from ws: LoopbackWSClient, origin: String) throws -> ClipboardAck {
+            let frame = ClipboardTextSync(sha256: ClipboardMonitor.normalizeTextAndHash(text).sha256,
+                payloadUTF8: text, originDeviceId: origin)
+            try ws.sendText(ClipboardWSMessage.textSync(frame).encode())
+            let data = try ws.receiveNextTextMessage(timeout: 3)
+            guard case .ack(let ack) = try ClipboardWSMessage.decodeStrict(from: data) else {
+                return try XCTUnwrap(nil as ClipboardAck?, "Expected clipboard_ack")
+            }
+            XCTAssertEqual(ack.id, frame.id)
+            return ack
+        }
+        func assertNoClipboard(_ ws: LoopbackWSClient, file: StaticString = #filePath, line: UInt = #line) throws {
+            try ws.sendText(ClipboardWSMessage.ping(WsPingFrame(timestamp: 1)).encode())
+            XCTAssertEqual(try readObject(ws)["type"] as? String, "pong", file: file, line: line)
+        }
+
+        XCTAssertEqual(try sendText("Standby", from: wsB, origin: b).error?.code, .sessionNotOwner)
+        XCTAssertNil(pasteboard.text)
+        try confirm(wsB, clientId: b, sessionId: UUID().uuidString, status: "unknown")
+        try confirm(wsA, clientId: a, sessionId: sessionId, status: "confirmed")
+        XCTAssertEqual(server.currentSnapshot().viewingClientId, a)
+        XCTAssertEqual(server.currentSnapshot().clipboardClientId, a)
+        XCTAssertEqual(try sendText("Spoofed identity", from: wsA, origin: b).error?.code, .sessionNotOwner)
+        XCTAssertEqual(try sendText("Unknown owner", from: wsB, origin: b).error?.code, .sessionNotOwner)
+        XCTAssertEqual(try sendText("A to Mac", from: wsA, origin: a).status, .applied)
+        XCTAssertEqual(pasteboard.text, "A to Mac")
+        monitor.pollOnce()
+        try assertNoClipboard(wsA)
+        try assertNoClipboard(wsB)
+
+        _ = pasteboard.writeText("Mac to A")
+        monitor.pollOnce()
+        XCTAssertEqual(try readObject(wsA)["payload_utf8"] as? String, "Mac to A")
+        try assertNoClipboard(wsB)
+
+        func blobRequest(_ method: String, _ path: String, token: String, body: Data = Data()) throws
+            -> (statusCode: Int, body: Data) {
+            try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: buildHTTPRequest(
+                method: method, path: path,
+                headers: ["Authorization": "Bearer \(token)", "Content-Type": "image/png"], body: body))
+        }
+        func sendImage(_ data: Data, from ws: LoopbackWSClient, origin: String) throws -> ClipboardAckStatus {
+            let hash = ClipboardMonitor.sha256Hex(data)
+            let frame = ClipboardImageRefSync(mime: "image/png", sha256: hash,
+                fileURL: "/api/v1/blobs/\(hash)", sizeBytes: data.count, originDeviceId: origin)
+            try ws.sendText(ClipboardWSMessage.imageSync(frame).encode())
+            let ack = try readObject(ws)
+            XCTAssertEqual(ack["id"] as? String, frame.id)
+            return try XCTUnwrap(ClipboardAckStatus(rawValue: ack["status"] as? String ?? ""))
+        }
+
+        let remoteImage = Data([1, 2, 3, 4])
+        XCTAssertEqual(try blobRequest("POST", "/api/v1/blobs", token: tokenB, body: remoteImage).statusCode, 403)
+        XCTAssertEqual(try blobRequest("POST", "/api/v1/blobs", token: tokenA, body: remoteImage).statusCode, 201)
+        XCTAssertEqual(try sendImage(remoteImage, from: wsB, origin: b), .rejected)
+        XCTAssertNil(pasteboard.png)
+        XCTAssertEqual(try sendImage(remoteImage, from: wsA, origin: a), .applied)
+        XCTAssertEqual(pasteboard.png, remoteImage)
+        monitor.pollOnce()
+        try assertNoClipboard(wsA)
+        try assertNoClipboard(wsB)
+
+        let localImage = Data([4, 3, 2, 1])
+        _ = pasteboard.writeImage(localImage, mime: "image/png")
+        monitor.pollOnce()
+        let path = try XCTUnwrap(try readObject(wsA)["file_url"] as? String)
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenB).statusCode, 403)
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenA).body, localImage)
+        try assertNoClipboard(wsB)
+
+        for secret in ["sundeck://pair?host=mac&pin=123456", "Activation: SUNDECK1.payload.signature"] {
+            let priorText = pasteboard.text
+            XCTAssertEqual(try sendText(secret, from: wsA, origin: a).status, .rejected)
+            XCTAssertEqual(pasteboard.text, priorText)
+            _ = pasteboard.writeText(secret)
+            monitor.pollOnce()
+            try assertNoClipboard(wsA)
+            try assertNoClipboard(wsB)
+        }
+
+        server.setClipboardSyncEnabled(false)
+        XCTAssertEqual(try readObject(wsA)["type"] as? String, "remote_state_sync")
+        XCTAssertEqual(try readObject(wsB)["type"] as? String, "remote_state_sync")
+        XCTAssertEqual(try sendText("Paused remote copy", from: wsA, origin: a).error?.code, .sessionNotOwner)
+        _ = pasteboard.writeText("Paused local copy")
+        server.setClipboardSyncEnabled(true)
+        XCTAssertEqual(try readObject(wsA)["type"] as? String, "remote_state_sync")
+        XCTAssertEqual(try readObject(wsB)["type"] as? String, "remote_state_sync")
+        monitor.pollOnce()
+        try assertNoClipboard(wsA)
+        try assertNoClipboard(wsB)
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenA).statusCode, 404)
+
+        _ = pasteboard.writeImage(localImage, mime: "image/png")
+        monitor.pollOnce()
+        XCTAssertEqual(try readObject(wsA)["file_url"] as? String, path)
+
+        let revoked = expectation(description: "Only A's file authorization is notified of revocation")
+        server.onRemoteClientRevoked = { clientId in
+            XCTAssertEqual(clientId, a)
+            revoked.fulfill()
+        }
+        server.revokePairedClient(clientId: a)
+        wait(for: [revoked], timeout: 3)
+        let rejected = try blobRequest("GET", path, token: tokenA)
+        XCTAssertEqual(rejected.statusCode, 401)
+        XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: rejected.body).error.code, .authTokenRevoked)
+        XCTAssertEqual(server.currentSnapshot().pairedClients.map(\.id), [b])
+        XCTAssertEqual(server.currentSnapshot().connectedClientIds, [b])
+        try confirm(wsB, clientId: b, sessionId: nextSessionId, status: "confirmed")
+        XCTAssertEqual(try blobRequest("GET", path, token: tokenB).statusCode, 404)
+        monitor.pollOnce()
+        try assertNoClipboard(wsB)
+        XCTAssertEqual(try sendText("B to Mac", from: wsB, origin: b).status, .applied)
+    }
+
+    private func sendSessionIntent(_ ws: LoopbackWSClient, serverId: String, clientId: String, sessionId: String) throws {
+        try ws.sendText(JSONSerialization.data(withJSONObject: [
+            "type": "session_intent", "server_id": serverId, "client_id": clientId, "session_id": sessionId
+        ]))
+    }
+
+    private func readObject(_ ws: LoopbackWSClient) throws -> [String: Any] {
+        let data = try ws.receiveNextTextMessage(timeout: 3)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func querySession(_ server: SyncServer, token: String, id: String) throws -> (statusCode: Int, body: Data) {
+        try sendTLSHTTPRequest(port: server.currentListeningPort(),
+            expectedCertSHA256: server.identityBundle.certSHA256, rawRequest: buildHTTPRequest(
+                method: "GET", path: "/api/v1/session/\(id)", headers: ["Authorization": "Bearer \(token)"],
+                body: Data()))
+    }
+
+    private func makeSessionServer(
+        confirming sessionIds: Set<String> = [], clipboardMonitor: ClipboardMonitor? = nil
+    ) throws -> (SyncServer, URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: root.path),
+            configURL: root.appendingPathComponent("config.json"),
+            tlsDirectoryURL: root.appendingPathComponent("tls"),
+            pairingStorageURL: root.appendingPathComponent("pair.json"),
+            clipboardMonitor: clipboardMonitor ?? ClipboardMonitor(pasteboard: TestPasteboard()), advertiseBonjour: false)
+        if !sessionIds.isEmpty {
+            server.sessionOwnershipEvidence = { identity, _ in sessionIds.contains(identity.sessionId) }
+        }
+        try server.start()
+        return (server, root)
+    }
+
+    private func pairSessionClient(_ server: SyncServer, id: String) throws -> String {
+        let request = PairRequest(pin: server.refreshPairingPin().pin, clientId: id, clientName: "Shared name",
+            clientOS: .windows, clientVersion: "1.0")
+        let response = try sendTLSHTTPRequest(port: server.currentListeningPort(),
+            expectedCertSHA256: server.identityBundle.certSHA256, rawRequest: buildHTTPRequest(
+                method: "POST", path: "/api/v1/pair", headers: ["Content-Type": "application/json"],
+                body: JSONEncoder().encode(request)))
+        XCTAssertEqual(response.statusCode, 200)
+        return try JSONDecoder().decode(PairResponse.self, from: response.body).token
+    }
+
+    func testNegotiationRejectsOldClientsBeforeBusinessParsing() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = try SyncServer(
+            config: SyncServerConfig(listenPort: 0, inboxPath: root.path),
+            configURL: root.appendingPathComponent("config.json"),
+            tlsDirectoryURL: root.appendingPathComponent("tls"),
+            pairingStorageURL: root.appendingPathComponent("pair.json"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        func request(_ path: String, _ header: String = "") throws -> (Int, Data) {
+            let method = path == "pair" ? "POST" : "GET"
+            return try sendTLSHTTPRequest(port: server.currentListeningPort(),
+                expectedCertSHA256: server.identityBundle.certSHA256,
+                rawRequest: Data("\(method) /api/v1/\(path) HTTP/1.1\r\nHost: localhost\r\n\(header)\r\n".utf8))
+        }
+        let (code, data) = try request("protocol")
+        XCTAssertEqual(code, 200)
+        let probe = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(probe["generation"] as? Int, 2)
+        XCTAssertEqual(probe["features"] as? [String], ["host_license", "session_owner", "fs"])
+        for path in ["ws", "status", "pair"] {
+            for header in ["", "X-SunDeck-Generation: 1\r\n", "X-SunDeck-Generation: 2\r\nx-sundeck-generation: 2\r\n"] {
+                let (status, error) = try request(path, header)
+                XCTAssertEqual(status, 400)
+                XCTAssertTrue(String(decoding: error, as: UTF8.self).contains("PROTO_UNSUPPORTED_VERSION"))
+            }
+        }
+        XCTAssertEqual(try request("status", "X-SunDeck-Generation: 2\r\n").0, 401)
+    }
+
+    func testPairedClipboardSurvivesFileCutoverAndLegacyInboxIsUntouched() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sync-it-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
 
         let inboxDir = tmpRoot.appendingPathComponent("SunDeckInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let existing = inboxDir.appendingPathComponent("old-receipt.txt")
+        let existingContents = Data("Preserve legacy inbox".utf8)
+        try existingContents.write(to: existing)
         let config = SyncServerConfig(
             listenPort: 0, // Ephemeral loopback port
             clipboardSyncEnabled: true,
@@ -52,6 +634,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             pairingStorageURL: tmpRoot.appendingPathComponent("paired_clients.json"),
             clipboardMonitor: clipboardMonitor
         )
+        let sessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == sessionId }
         try server.start()
         defer { server.stop() }
 
@@ -83,7 +667,12 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(pairHTTP.statusCode, 200)
         let pairResp = try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
         XCTAssertEqual(pairResp.certSHA256, expectedFP)
-        XCTAssertNil(pairResp.licenseKey)
+        XCTAssertFalse(String(decoding: pairHTTP.body, as: UTF8.self).contains("license_key"))
+
+        // A rolled-back controller must not invalidate the existing pairing.
+        let mixed = try sendTLSHTTPRequest(port: port, expectedCertSHA256: expectedFP,
+            rawRequest: Data("DELETE /api/v1/pair HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(pairResp.token)\r\n\r\n".utf8))
+        XCTAssertEqual(mixed.statusCode, 400)
 
         // 2) Authenticated GET /api/v1/status
         let statusHTTP = try sendTLSHTTPRequest(
@@ -98,8 +687,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(statusHTTP.statusCode, 200)
         let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
-        XCTAssertEqual(statusResp.licenseTier, "free")
-        XCTAssertNil(statusResp.licenseKey)
+        XCTAssertEqual(statusResp.licenseTier, "trial")
+        XCTAssertFalse(String(decoding: statusHTTP.body, as: UTF8.self).contains("license_key"))
 
         // 3) Connect WSS /api/v1/ws, push Chinese text & image blob from Win -> Mac, and receive Mac -> Win text.
         let wsClient = try connectWebSocket(
@@ -118,6 +707,18 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(initialSync.status, .sync)
         XCTAssertEqual(initialSync.reason, .initialSync)
         XCTAssertNil(initialSync.requestId)
+        for data in [pairHTTP.body, statusHTTP.body, initialSyncData] {
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let snapshot = obj["state"] as? [String: Any] ?? obj
+            XCTAssertEqual(snapshot["server_id"] as? String, config.serverId)
+            XCTAssertEqual(snapshot["license_tier"] as? String, "trial")
+            XCTAssertEqual(snapshot["trial_days_remaining"] as? Int, 7)
+            XCTAssertNotNil(snapshot["trial_expires_at"] as? Int)
+        }
+
+        try sendSessionIntent(wsClient, serverId: config.serverId, clientId: clientId, sessionId: sessionId)
+        XCTAssertEqual(try readObject(wsClient)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsClient)["status"] as? String, "confirmed")
 
         let (normText, textSha) = ClipboardMonitor.normalizeTextAndHash("跨端同步测试 🚀")
         let textMsg = ClipboardTextSync(
@@ -181,14 +782,14 @@ final class SyncServerIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(macPushed.payloadUTF8, "Mac回传中文")
 
-        // 4) 5 MiB streaming multipart upload over TLS.
-        let fiveMB = Data((0..<(5 * 1024 * 1024)).map { UInt8(($0 * 31) & 0xFF) })
-        let fileSha = ClipboardMonitor.sha256Hex(fiveMB)
+        // A formerly valid multipart upload must never write into the old inbox.
+        let legacyBytes = Data(repeating: 0x61, count: 256)
+        let fileSha = ClipboardMonitor.sha256Hex(legacyBytes)
         let boundary = "----SunDeckIntegrationBoundary"
         var multipart = Data("--\(boundary)\r\n".utf8)
         multipart.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"sample.bin\"\r\n".utf8))
         multipart.append(Data("Content-Type: application/octet-stream\r\n\r\n".utf8))
-        multipart.append(fiveMB)
+        multipart.append(legacyBytes)
         multipart.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
         let uploadHTTP = try sendTLSHTTPRequest(
@@ -200,18 +801,31 @@ final class SyncServerIntegrationTests: XCTestCase {
                 headers: [
                     "Authorization": "Bearer \(pairResp.token)",
                     "Content-Type": "multipart/form-data; boundary=\(boundary)",
-                    "X-File-Name": "%E6%B5%8B%E8%AF%955MB.bin",
+                    "X-File-Name": "legacy.bin",
                     "X-File-SHA256": fileSha,
-                    "X-File-Size": String(fiveMB.count)
+                    "X-File-Size": String(legacyBytes.count)
                 ],
                 body: multipart
             )
         )
-        XCTAssertEqual(uploadHTTP.statusCode, 201)
-        let uploadResp = try JSONDecoder().decode(FileUploadResponse.self, from: uploadHTTP.body)
-        XCTAssertEqual(uploadResp.savedName, "测试5MB.bin")
-        XCTAssertEqual(uploadResp.sha256, fileSha)
-        XCTAssertEqual(uploadResp.sizeBytes, UInt64(fiveMB.count))
+        XCTAssertEqual(uploadHTTP.statusCode, 404)
+        XCTAssertEqual(try Data(contentsOf: existing), existingContents)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: inboxDir.path), ["old-receipt.txt"])
+
+        let retiredDownload = try sendTLSHTTPRequest(port: port, expectedCertSHA256: expectedFP,
+            rawRequest: buildHTTPRequest(method: "GET",
+                path: "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999",
+                headers: ["Authorization": "Bearer \(pairResp.token)"], body: Data()))
+        XCTAssertEqual(retiredDownload.statusCode, 404)
+
+        let retiredOffer = #"{"type":"file_offer","transfer_id":"550e8400-e29b-41d4-a716-446655440999","file_name":"a.bin","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","download_url":"/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999","expires_at":1733100300,"timestamp":1733100000}"#
+        let retiredAck = #"{"type":"file_transfer_ack","transfer_id":"550e8400-e29b-41d4-a716-446655440999","status":"accepted","timestamp":1733100000}"#
+        for retired in [retiredOffer, retiredAck] {
+            try wsClient.sendText(Data(retired.utf8))
+            let rejection = try readObject(wsClient)
+            XCTAssertEqual(rejection["type"] as? String, "error")
+            XCTAssertEqual((rejection["error"] as? [String: Any])?["code"] as? String, "PROTO_BAD_REQUEST")
+        }
 
         // 5) DELETE /api/v1/pair revokes token and subsequent GET /api/v1/status returns 401 AUTH_TOKEN_REVOKED.
         let delHTTP = try sendTLSHTTPRequest(
@@ -241,7 +855,99 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(revokeErr.error.code, .authTokenRevoked)
     }
 
-    func testSyncServerDistributesSignedLicenseOverPairAndStatusEndpoints() throws {
+    func testDayEightColdStartActivationAndReadbackOverTLS() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let signing = Curve25519.Signing.PrivateKey()
+        let verifier = try Ed25519LicenseVerifier(publicKeyRaw: signing.publicKey.rawRepresentation)
+        func key(_ tier: String = "pro", expiry: String = "null") throws -> String {
+            let payload = """
+            {"license_id":"\(UUID().uuidString)","tier":"\(tier)","issued_at":1700000000,"expires_at":\(expiry),"max_mac_hosts":1,"max_controllers":null}
+            """
+            let prefix = "SUNDECK1." + Base64URLCodec.encodeUnpadded(Data(payload.utf8))
+            return prefix + "." + Base64URLCodec.encodeUnpadded(try signing.signature(for: Data(prefix.utf8)))
+        }
+        let dir = root.appendingPathComponent("keys")
+        let file = dir.appendingPathComponent("license.key")
+        let authority = LicenseManager(storageURL: file, verifier: verifier,
+            trialKeychainStore: InMemoryTrialAnchorStore(initialTimestamp: 1_750_000_000),
+            trialDefaultsStore: InMemoryTrialAnchorStore(),
+            now: { Date(timeIntervalSince1970: 1_750_604_800) })
+        let config = SyncServerConfig(listenPort: 0, inboxPath: root.path)
+        let server = try SyncServer(config: config, configURL: root.appendingPathComponent("config"),
+            tlsDirectoryURL: root.appendingPathComponent("tls"), pairingStorageURL: root.appendingPathComponent("pair"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()), licenseManager: authority)
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Day 8")
+        XCTAssertEqual(pair.licenseTier, "expired")
+        XCTAssertEqual(pair.trialExpiresAt, 1_750_604_800)
+        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pair.token, clientId: id)
+        defer { ws.close() }
+        func nextState() throws -> RemoteStateSync {
+            let data = try ws.receiveNextTextMessage(timeout: 3)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("SUNDECK1."))
+            guard case .remoteStateSync(let msg) = try ClipboardWSMessage.decodeStrict(from: data)
+            else { throw CocoaError(.coderInvalidValue) }
+            return msg
+        }
+        XCTAssertEqual(try nextState().state.licenseTier, "expired")
+        @discardableResult
+        func request(_ method: String, _ path: String, key: String? = nil, target: String? = nil,
+                     authenticated: Bool = true, status: Int = 200, error: String? = nil) throws -> Data {
+            let body = try key.map { try JSONEncoder().encode(["server_id": target ?? pair.serverId, "license_key": $0]) }
+            var headers = ["Content-Type": "application/json"]
+            if authenticated { headers["Authorization"] = "Bearer " + pair.token }
+            let res = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest:
+                buildHTTPRequest(method: method, path: "/api/v1/" + path, headers: headers, body: body ?? Data()))
+            XCTAssertEqual(res.statusCode, status)
+            let text = String(decoding: res.body, as: UTF8.self)
+            XCTAssertFalse(text.contains("SUNDECK1."))
+            if let error { XCTAssertTrue(text.contains(error)) }
+            return res.body
+        }
+        try ws.sendText(ClipboardWSMessage.remoteControlRequest(RemoteControlRequest(
+            requestId: UUID().uuidString, action: .update,
+            changes: RemoteControlChanges(keymapPaused: true), sessionId: UUID().uuidString)).encode())
+        let rejected = try nextState()
+        XCTAssertEqual(rejected.status, .rejected)
+        XCTAssertEqual(rejected.error?.code, .licenseProRequired)
+        XCTAssertFalse(rejected.state.keymapPaused)
+        try request("POST", "fs/upload", status: 403, error: "LICENSE_PRO_REQUIRED")
+        let endpoint = "license/activate", valid = try key()
+        try request("POST", endpoint, key: valid, authenticated: false, status: 401)
+        try request("POST", endpoint, key: valid, target: UUID().uuidString, status: 409, error: "LICENSE_TARGET_MISMATCH")
+        try request("POST", endpoint, key: valid + "x", status: 422, error: "LICENSE_KEY_INVALID")
+        try request("POST", endpoint, key: key(expiry: "1700000001"), status: 422, error: "LICENSE_KEY_INVALID")
+        try Data().write(to: dir)
+        try request("POST", endpoint, key: valid, status: 500, error: "LICENSE_STORAGE_FAILED")
+        try FileManager.default.removeItem(at: dir)
+        func status() throws -> ServerStatusResponse {
+            try JSONDecoder().decode(ServerStatusResponse.self, from: request("GET", "status"))
+        }
+        XCTAssertEqual(try status().licenseTier, "expired")
+        // Treat the first successful reply as lost. Recover from the durable state.
+        try request("POST", endpoint, key: valid)
+        let changed = try nextState()
+        XCTAssertEqual(changed.reason, .licenseChanged)
+        XCTAssertEqual(changed.state.licenseTier, "pro")
+        XCTAssertTrue(LicenseManager(storageURL: file, verifier: verifier).currentSnapshot().isPro)
+        XCTAssertEqual(try status().licenseTier, "pro")
+        let replay = try request("POST", endpoint, key: valid)
+        XCTAssertTrue(try XCTUnwrap(JSONSerialization.jsonObject(with: replay) as? [String: Any])["trial_expires_at"] is NSNull)
+        try request("POST", endpoint, key: key("free"), status: 422, error: "LICENSE_KEY_INVALID")
+        try request("POST", endpoint, key: key(expiry: "4102444800"), status: 422, error: "LICENSE_KEY_INVALID")
+        XCTAssertEqual(try status().licenseTier, "pro")
+        try ws.sendText(ClipboardWSMessage.remoteControlRequest(RemoteControlRequest(
+            requestId: UUID().uuidString, action: .getState)).encode())
+        XCTAssertEqual(try nextState().reason, .query)
+        try request("DELETE", "pair")
+        try request("GET", "status", status: 401)
+    }
+
+    func testPairAndStatusNeverExposeSignedLicense() throws {
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sundeck-sync-lic-it-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
@@ -280,7 +986,7 @@ final class SyncServerIntegrationTests: XCTestCase {
             tlsDirectoryURL: tmpRoot.appendingPathComponent("tls", isDirectory: true),
             pairingStorageURL: tmpRoot.appendingPathComponent("paired_clients.json"),
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
-            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+            licenseManager: licenseManager
         )
         try server.start()
         defer { server.stop() }
@@ -308,7 +1014,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(pairHTTP.statusCode, 200)
         let pairResp = try JSONDecoder().decode(PairResponse.self, from: pairHTTP.body)
-        XCTAssertEqual(pairResp.licenseKey, testVectorPro)
+        XCTAssertFalse(String(decoding: pairHTTP.body, as: UTF8.self).contains("license_key"))
         XCTAssertTrue(pairResp.capabilities.clipboardImage)
         XCTAssertTrue(pairResp.capabilities.fileUpload)
 
@@ -325,7 +1031,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(statusHTTP.statusCode, 200)
         let statusResp = try JSONDecoder().decode(ServerStatusResponse.self, from: statusHTTP.body)
         XCTAssertEqual(statusResp.licenseTier, "pro")
-        XCTAssertEqual(statusResp.licenseKey, testVectorPro)
+        XCTAssertFalse(String(decoding: statusHTTP.body, as: UTF8.self).contains("license_key"))
         XCTAssertTrue(statusResp.capabilities.fileDownload)
         XCTAssertTrue(statusResp.capabilities.remoteControl)
     }
@@ -369,6 +1075,8 @@ final class SyncServerIntegrationTests: XCTestCase {
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
             remoteControlBridge: bridge
         )
+        let testSessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == testSessionId }
         try server.start()
         defer { server.stop() }
 
@@ -404,6 +1112,20 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertTrue(querySync.state.virtualDisplay.active)
         XCTAssertEqual(querySync.state.virtualDisplay.logicalWidth, 1280)
 
+        try sendSessionIntent(wsA, serverId: server.config.serverId,
+            clientId: "550e8400-e29b-41d4-a716-446655440010", sessionId: testSessionId)
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "confirmed")
+
+        // Local Mac settings are outside the G2 write whitelist even for a confirmed owner.
+        let hostOnlyUpdate = RemoteControlRequest(action: .update,
+            changes: RemoteControlChanges(clipboardSyncEnabled: false), sessionId: testSessionId)
+        try wsA.sendText(ClipboardWSMessage.remoteControlRequest(hostOnlyUpdate).encode())
+        let hostOnlyRejection = try readObject(wsA)
+        XCTAssertEqual((hostOnlyRejection["error"] as? [String: Any])?["code"] as? String,
+            "CONTROL_UNSUPPORTED_FIELD")
+        XCTAssertTrue(server.currentSnapshot().clipboardSyncEnabled)
+
         // 2) update multiple fields from WinA -> applied to WinA + host_changed broadcast to WinB
         let updReqId = "550e8400-e29b-41d4-a716-446655440101"
         let updReq = RemoteControlRequest(
@@ -412,11 +1134,9 @@ final class SyncServerIntegrationTests: XCTestCase {
             changes: RemoteControlChanges(
                 keymapMode: .macPhysical,
                 keymapPaused: true,
-                cursorGuardEnabled: false,
-                preventSleepEnabled: true,
-                displayScaleMode: .hidpi1_5x,
-                clipboardSyncEnabled: false
-            )
+                displayScaleMode: .hidpi1_5x
+            ),
+            sessionId: testSessionId
         )
         try wsA.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
 
@@ -429,11 +1149,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(appliedA.reason, .controlRequest)
         XCTAssertEqual(appliedA.state.keymapMode, .macPhysical)
         XCTAssertTrue(appliedA.state.keymapPaused)
-        XCTAssertFalse(appliedA.state.cursorGuardEnabled)
-        XCTAssertTrue(appliedA.state.preventSleepEnabled)
         XCTAssertEqual(appliedA.state.displayScaleMode, .hidpi1_5x)
         XCTAssertEqual(appliedA.state.virtualDisplay.logicalWidth, 1706)
-        XCTAssertFalse(appliedA.state.clipboardSyncEnabled)
 
         let pushBData = try wsB.receiveNextTextMessage(timeout: 3.0)
         guard case .remoteStateSync(let hostChangedB) = try ClipboardWSMessage.decodeStrict(from: pushBData) else {
@@ -445,6 +1162,11 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(hostChangedB.state.displayScaleMode, .hidpi1_5x)
         XCTAssertEqual(hostChangedB.state.keymapMode, .macPhysical)
 
+        // A standby companion cannot update even when it knows the owner's session ID.
+        try wsB.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
+        let standbyRejection = try readObject(wsB)
+        XCTAssertEqual((standbyRejection["error"] as? [String: Any])?["code"] as? String, "SESSION_NOT_OWNER")
+
         // 3) Host-initiated change on Mac -> proactively broadcast to both WinA and WinB
         inputInterceptor.setMode(.bypass)
         server.broadcastHostState(reason: .hostChanged)
@@ -453,6 +1175,19 @@ final class SyncServerIntegrationTests: XCTestCase {
             return XCTFail("Expected proactive host_changed on WinA")
         }
         XCTAssertEqual(syncA.state.keymapMode, .bypass)
+
+        // Replacing the WebSocket voids the former connection's confirmed session.
+        let replacement = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairA.token,
+            clientId: "550e8400-e29b-41d4-a716-446655440010")
+        defer { replacement.close() }
+        let replacementInitial = try readObject(replacement)
+        XCTAssertEqual((replacementInitial["state"] as? [String: Any])?["keymap_paused"] as? Bool, false)
+        try sendSessionIntent(replacement, serverId: server.config.serverId,
+            clientId: "550e8400-e29b-41d4-a716-446655440010", sessionId: testSessionId)
+        XCTAssertEqual(try readObject(replacement)["status"] as? String, "unknown")
+        try replacement.sendText(ClipboardWSMessage.remoteControlRequest(updReq).encode())
+        let staleRejection = try readObject(replacement)
+        XCTAssertEqual((staleRejection["error"] as? [String: Any])?["code"] as? String, "SESSION_NOT_OWNER")
     }
 
     func testRemoteControlAtomicPreValidationAndStrictLicenseGate() throws {
@@ -492,8 +1227,10 @@ final class SyncServerIntegrationTests: XCTestCase {
             pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
             remoteControlBridge: bridge,
-            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+            licenseManager: licenseManager
         )
+        let testSessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == testSessionId }
         try server.start()
         defer { server.stop() }
 
@@ -506,13 +1243,17 @@ final class SyncServerIntegrationTests: XCTestCase {
         defer { ws.close() }
         _ = try ws.receiveNextTextMessage(timeout: 3.0)
 
-        // 1) Atomic All-or-Nothing rejection: {keymap_mode: "uu_office", prevent_sleep_enabled: true}
-        // Must reject entire request with LICENSE_PRO_REQUIRED AND NOT mutate prevent_sleep_enabled.
+        try sendSessionIntent(ws, serverId: server.config.serverId,
+            clientId: "550e8400-e29b-41d4-a716-446655440020", sessionId: testSessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+
+        // A license rejection must leave pause unchanged.
         let reqId1 = "550e8400-e29b-41d4-a716-446655440201"
         let req1 = RemoteControlRequest(
             requestId: reqId1,
             action: .update,
-            changes: RemoteControlChanges(keymapMode: .uuOffice, preventSleepEnabled: true)
+            changes: RemoteControlChanges(keymapMode: .uuOffice, keymapPaused: true), sessionId: testSessionId
         )
         try ws.sendText(ClipboardWSMessage.remoteControlRequest(req1).encode())
         let resp1Data = try ws.receiveNextTextMessage(timeout: 3.0)
@@ -523,15 +1264,14 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(rej1.status, .rejected)
         XCTAssertEqual(rej1.error?.code, .licenseProRequired)
         XCTAssertEqual(rej1.rejectedFields, [.keymapMode])
-        XCTAssertFalse(rej1.state.preventSleepEnabled)
-        XCTAssertFalse(powerMgr.isIdleKeepAwakeEnabled)
+        XCTAssertFalse(rej1.state.keymapPaused)
 
         // 2) Display scale change while standby -> CONTROL_DISPLAY_NOT_ACTIVE
         let reqId2 = "550e8400-e29b-41d4-a716-446655440202"
         let req2 = RemoteControlRequest(
             requestId: reqId2,
             action: .update,
-            changes: RemoteControlChanges(displayScaleMode: .native1x)
+            changes: RemoteControlChanges(displayScaleMode: .native1x), sessionId: testSessionId
         )
         try ws.sendText(ClipboardWSMessage.remoteControlRequest(req2).encode())
         let resp2Data = try ws.receiveNextTextMessage(timeout: 3.0)
@@ -541,130 +1281,6 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(rej2.status, .rejected)
         XCTAssertEqual(rej2.error?.code, .controlDisplayNotActive)
         XCTAssertEqual(rej2.rejectedFields, [.displayScaleMode])
-    }
-
-    func testMacToWinFileOfferStreamingDownloadAndOneTimeTokenCleanup() throws {
-        let tmpRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sundeck-file-dl-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpRoot) }
-
-        let sourceFile = tmpRoot.appendingPathComponent("项目方案 v2.bin")
-        var rawBytes = [UInt8](repeating: 0, count: 5 * 1024 * 1024)
-        for i in 0..<rawBytes.count {
-            rawBytes[i] = UInt8((i * 17 + 3) & 0xFF)
-        }
-        let payload = Data(rawBytes)
-        try payload.write(to: sourceFile)
-        let expectedSha = ClipboardMonitor.sha256Hex(payload)
-
-        let server = try SyncServer(
-            config: SyncServerConfig(listenPort: 0, inboxPath: tmpRoot.appendingPathComponent("Inbox").path),
-            configURL: tmpRoot.appendingPathComponent("sync_config.json"),
-            tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
-            pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
-            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard())
-        )
-        try server.start()
-        defer { server.stop() }
-
-        let port = server.currentListeningPort()
-        let fp = server.identityBundle.certSHA256
-        let clientId = "550e8400-e29b-41d4-a716-446655440030"
-        let (pin, _) = server.refreshPairingPin()
-        let pairResp = try performPair(port: port, fp: fp, pin: pin, clientId: clientId, name: "WinDL")
-
-        let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: clientId)
-        defer { ws.close() }
-        _ = try ws.receiveNextTextMessage(timeout: 3.0) // initial_sync
-
-        let offeredSem = DispatchSemaphore(value: 0)
-        final class OfferResultBox: @unchecked Sendable {
-            var result: Result<FileOffer, IPCErrorResponse>?
-        }
-        let offeredBox = OfferResultBox()
-        server.offerFileToConnectedClients(fileURL: sourceFile) { res in
-            offeredBox.result = res
-            offeredSem.signal()
-        }
-        XCTAssertEqual(offeredSem.wait(timeout: .now() + 5.0), .success)
-        guard case .success(let preparedOffer) = offeredBox.result else {
-            return XCTFail("Expected file offer preparation to succeed")
-        }
-
-        let wsFrameData = try ws.receiveNextTextMessage(timeout: 3.0)
-        guard case .fileOffer(let offer) = try ClipboardWSMessage.decodeStrict(from: wsFrameData) else {
-            return XCTFail("Expected file_offer frame over WebSocket")
-        }
-        XCTAssertEqual(offer.transferId, preparedOffer.transferId)
-        XCTAssertEqual(offer.fileName, "项目方案 v2.bin")
-        XCTAssertEqual(offer.sizeBytes, UInt64(payload.count))
-        XCTAssertEqual(offer.sha256, expectedSha)
-        XCTAssertEqual(offer.downloadURL, "/api/v1/files/download/\(offer.transferId)")
-
-        // Send accepted + downloading acks
-        try ws.sendText(ClipboardWSMessage.fileTransferAck(FileTransferAck(
-            transferId: offer.transferId,
-            status: .accepted
-        )).encode())
-
-        // Stream download over TLS with Bearer token
-        let dlHTTP = try sendTLSHTTPRequestFull(
-            port: port,
-            expectedCertSHA256: fp,
-            rawRequest: buildHTTPRequest(
-                method: "GET",
-                path: offer.downloadURL,
-                headers: ["Authorization": "Bearer \(pairResp.token)"],
-                body: Data()
-            )
-        )
-        XCTAssertEqual(dlHTTP.statusCode, 200)
-        XCTAssertEqual(dlHTTP.headers["content-type"], "application/octet-stream")
-        XCTAssertEqual(dlHTTP.headers["content-length"], String(payload.count))
-        XCTAssertNotNil(dlHTTP.headers["content-disposition"])
-        XCTAssertEqual(dlHTTP.headers["x-transfer-id"], offer.transferId)
-        XCTAssertNotNil(dlHTTP.headers["x-file-name"])
-        XCTAssertEqual(dlHTTP.headers["x-file-sha256"], expectedSha)
-        XCTAssertEqual(dlHTTP.headers["x-file-size"], String(payload.count))
-        XCTAssertEqual(dlHTTP.headers["cache-control"], "no-store")
-        XCTAssertEqual(dlHTTP.headers["x-content-type-options"], "nosniff")
-        XCTAssertEqual(dlHTTP.body, payload)
-
-        // Second download of same transfer_id must return 404 FILE_OFFER_NOT_FOUND
-        let secondHTTP = try sendTLSHTTPRequestFull(
-            port: port,
-            expectedCertSHA256: fp,
-            rawRequest: buildHTTPRequest(
-                method: "GET",
-                path: offer.downloadURL,
-                headers: ["Authorization": "Bearer \(pairResp.token)"],
-                body: Data()
-            )
-        )
-        XCTAssertEqual(secondHTTP.statusCode, 404)
-        let notFoundErr = try JSONDecoder().decode(IPCErrorResponse.self, from: secondHTTP.body)
-        XCTAssertEqual(notFoundErr.error.code, .fileOfferNotFound)
-
-        // Completed ack updates outgoing record
-        try ws.sendText(ClipboardWSMessage.fileTransferAck(FileTransferAck(
-            transferId: offer.transferId,
-            status: .completed,
-            transferredBytes: UInt64(payload.count),
-            totalBytes: UInt64(payload.count),
-            savedName: "项目方案 v2 (1).bin"
-        )).encode())
-
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
-            if let rec = server.currentSnapshot().outgoingFiles.first(where: { $0.id == offer.transferId }),
-               rec.phase == .completed,
-               rec.savedName == "项目方案 v2 (1).bin" {
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        XCTFail("Expected outgoing file record to reach completed state with savedName")
     }
 
     func testStrictLicenseGateReturnsLicenseProRequiredAcrossAllPaths() throws {
@@ -682,8 +1298,10 @@ final class SyncServerIntegrationTests: XCTestCase {
             tlsDirectoryURL: tmpRoot.appendingPathComponent("tls"),
             pairingStorageURL: tmpRoot.appendingPathComponent("paired.json"),
             clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()),
-            licenseInfoProvider: { licenseManager.syncLicenseInfo() }
+            licenseManager: licenseManager
         )
+        let sessionId = UUID().uuidString.lowercased()
+        server.sessionOwnershipEvidence = { identity, _ in identity.sessionId == sessionId }
         try server.start()
         defer { server.stop() }
 
@@ -728,13 +1346,13 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(blobHTTP.statusCode, 403)
         XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: blobHTTP.body).error.code, .licenseProRequired)
 
-        // POST /api/v1/files/upload -> 403 LICENSE_PRO_REQUIRED
+        // POST /api/v1/fs/upload -> 403 LICENSE_PRO_REQUIRED
         let uploadHTTP = try sendTLSHTTPRequestFull(
             port: port,
             expectedCertSHA256: fp,
             rawRequest: buildHTTPRequest(
                 method: "POST",
-                path: "/api/v1/files/upload",
+                path: "/api/v1/fs/upload",
                 headers: ["Authorization": "Bearer \(pairResp.token)", "Content-Type": "multipart/form-data; boundary=abc"],
                 body: Data("--abc--\r\n".utf8)
             )
@@ -742,13 +1360,13 @@ final class SyncServerIntegrationTests: XCTestCase {
         XCTAssertEqual(uploadHTTP.statusCode, 403)
         XCTAssertEqual(try JSONDecoder().decode(IPCErrorResponse.self, from: uploadHTTP.body).error.code, .licenseProRequired)
 
-        // GET /api/v1/files/download/<id> -> 403 LICENSE_PRO_REQUIRED
+        // POST /api/v1/fs/download -> 403 LICENSE_PRO_REQUIRED
         let dlHTTP = try sendTLSHTTPRequestFull(
             port: port,
             expectedCertSHA256: fp,
             rawRequest: buildHTTPRequest(
-                method: "GET",
-                path: "/api/v1/files/download/550e8400-e29b-41d4-a716-446655440999",
+                method: "POST",
+                path: "/api/v1/fs/download",
                 headers: ["Authorization": "Bearer \(pairResp.token)"],
                 body: Data()
             )
@@ -760,6 +1378,17 @@ final class SyncServerIntegrationTests: XCTestCase {
         let ws = try connectWebSocket(port: port, expectedCertSHA256: fp, token: pairResp.token, clientId: "550e8400-e29b-41d4-a716-446655440040")
         defer { ws.close() }
         _ = try ws.receiveNextTextMessage(timeout: 3.0)
+        try sendSessionIntent(ws, serverId: server.config.serverId, clientId: "550e8400-e29b-41d4-a716-446655440040",
+            sessionId: sessionId)
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(ws)["status"] as? String, "confirmed")
+
+        let text = "Clipboard after expiry"
+        let textFrame = ClipboardTextSync(sha256: ClipboardMonitor.normalizeTextAndHash(text).sha256, payloadUTF8: text)
+        try ws.sendText(ClipboardWSMessage.textSync(textFrame).encode())
+        let textAck = try readObject(ws)
+        XCTAssertEqual(textAck["status"] as? String, "rejected")
+        XCTAssertEqual((textAck["error"] as? [String: Any])?["code"] as? String, "LICENSE_PRO_REQUIRED")
         let dummySha = String(repeating: "a", count: 64)
         try ws.sendText(ClipboardWSMessage.imageSync(ClipboardImageRefSync(
             mime: "image/png",
@@ -828,7 +1457,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         headers: [String: String],
         body: Data
     ) -> Data {
-        var text = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        var text = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SunDeck-Generation: 2\r\nConnection: close\r\n"
         text += "Content-Length: \(body.count)\r\n"
         for (k, v) in headers {
             text += "\(k): \(v)\r\n"
@@ -1013,7 +1642,7 @@ final class SyncServerIntegrationTests: XCTestCase {
         let upgradeReq =
             "GET /api/v1/ws HTTP/1.1\r\n" +
             "Host: 127.0.0.1:\(port)\r\n" +
-            "Upgrade: websocket\r\n" +
+            "Upgrade: websocket\r\nX-SunDeck-Generation: 2\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: \(key)\r\n" +
             "Sec-WebSocket-Version: 13\r\n" +
@@ -1212,4 +1841,91 @@ private final class IntegrationMockDisplayDriver: VirtualDisplayDriver, @uncheck
         excludingVirtualDisplayID: CGDirectDisplayID?,
         waitForVirtualDisplayOffline: Bool
     ) -> Bool { true }
+}
+
+extension SyncServerIntegrationTests {
+    func testSingleActiveCompanionControlConfirmsAloneAndBlocksMultiClientOrReclaim() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        server.allowSingleActiveCompanionControl = true
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+
+        let clientA = UUID().uuidString.lowercased()
+        let tokenA = try pairSessionClient(server, id: clientA)
+        let wsA = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenA, clientId: clientA)
+        defer { wsA.close() }
+        _ = try readObject(wsA) // initial remote_state_sync
+
+        // Single active authenticated companion confirms session control without Sunshine evidence
+        let sid1 = UUID().uuidString.lowercased()
+        try sendSessionIntent(wsA, serverId: server.config.serverId, clientId: clientA, sessionId: sid1)
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "confirmed")
+
+        // Host reclaim immediately revokes session control and blocks new confirmation until resumed
+        server.reclaimRemoteData()
+        _ = try readObject(wsA) // session_state unknown
+        _ = try readObject(wsA) // remote_state_sync paused
+        let sid2 = UUID().uuidString.lowercased()
+        try sendSessionIntent(wsA, serverId: server.config.serverId, clientId: clientA, sessionId: sid2)
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsA)["status"] as? String, "unknown")
+
+        // After resume, if a second distinct companion is simultaneously connected, ambiguous takeover stays unknown
+        server.resumeRemoteData()
+        _ = try readObject(wsA) // remote_state_sync resumed
+        let clientB = UUID().uuidString.lowercased()
+        let tokenB = try pairSessionClient(server, id: clientB)
+        let wsB = try connectWebSocket(port: port, expectedCertSHA256: fp, token: tokenB, clientId: clientB)
+        defer { wsB.close() }
+        _ = try readObject(wsB) // initial remote_state_sync
+
+        let sid3 = UUID().uuidString.lowercased()
+        try sendSessionIntent(wsB, serverId: server.config.serverId, clientId: clientB, sessionId: sid3)
+        XCTAssertEqual(try readObject(wsB)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(wsB)["status"] as? String, "unknown")
+    }
+
+    func testLoopbackTransfersExactlyFourGiB() throws {
+        guard let script = ProcessInfo.processInfo.environment["SUNDECK_G2_SOAK_CLIENT"], !script.isEmpty else {
+            throw XCTSkip("Set SUNDECK_G2_SOAK_CLIENT to the absolute path of scripts/test-g2-4gib-client.py.")
+        }
+        let temp = FileManager.default.temporaryDirectory.path
+        let base = URL(fileURLWithPath: temp.hasPrefix("/var/") ? "/private" + temp : temp)
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let shared = base.appendingPathComponent("Shared")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let server = try SyncServer(config: SyncServerConfig(listenPort: 0, inboxPath: base.path),
+            configURL: base.appendingPathComponent("config"), tlsDirectoryURL: base.appendingPathComponent("tls"),
+            pairingStorageURL: base.appendingPathComponent("paired"),
+            clipboardMonitor: ClipboardMonitor(pasteboard: TestPasteboard()))
+        try server.start()
+        defer { server.stop() }
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let id = UUID().uuidString
+        let pair = try performPair(port: port, fp: fp, pin: server.refreshPairingPin().0, clientId: id, name: "Loopback")
+        try server.setSharedFolder(shared, allowedClientIds: [id])
+        let request = buildHTTPRequest(method: "GET", path: "/api/v1/fs/roots",
+                                       headers: ["Authorization": "Bearer " + pair.token], body: Data())
+        let response = try sendTLSHTTPRequest(port: port, expectedCertSHA256: fp, rawRequest: request)
+        XCTAssertEqual(response.statusCode, 200)
+        let roots = try JSONSerialization.jsonObject(with: response.body) as? [String: [[String: String]]]
+        let root = try XCTUnwrap(roots?["roots"]?.first?["root_id"])
+        let input = Pipe()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        child.arguments = ["python3", "-E", script]
+        child.standardInput = input
+        try child.run()
+        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: [
+            "root": root, "token": pair.token, "fingerprint": fp, "port": port, "server_id": server.config.serverId
+        ]))
+        try input.fileHandleForWriting.close()
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationStatus, 0)
+    }
 }

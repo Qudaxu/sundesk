@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/common-error.schema.json",
+  "$defs": {
+    "ErrorCode": {
+      "oneOf": [
+        {"$ref": "../common-error.schema.json#/$defs/ErrorCode"},
+        {
+          "enum": [
+            "LICENSE_KEY_INVALID",
+            "LICENSE_TARGET_MISMATCH",
+            "LICENSE_STORAGE_FAILED",
+            "FS_PATH_FORBIDDEN",
+            "FS_TCC_PERMISSION_REQUIRED",
+            "FS_SOURCE_CHANGED",
+            "FS_CONFLICT",
+            "SESSION_NOT_OWNER"
+          ]
+        }
+      ]
+    },
+    "ErrorDetail": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {"$ref": "#/$defs/ErrorCode"},
+        "message": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "retryable": {"type": "boolean"},
+        "details": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "remaining_attempts": {"type": "integer", "minimum": 0, "maximum": 5},
+            "retry_after_seconds": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807}
+          }
+        }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "required": ["ok", "error"],
+      "additionalProperties": false,
+      "properties": {"ok": {"const": false}, "error": {"$ref": "#/$defs/ErrorDetail"}}
+    }
+  },
+  "$ref": "#/$defs/ErrorResponse"
+}

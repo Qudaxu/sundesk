@@ -1,0 +1,16 @@
+[
+  {"name": "Mac first, missing generation", "schema": "g2/generation.schema.json", "valid": false,
+   "payload": {}},
+  {"name": "Mac first, upgrade controller", "schema": "g2/common-error.schema.json", "valid": true,
+   "payload": {"ok": false, "error": {"message": "Request rejected", "code": "PROTO_UNSUPPORTED_VERSION", "retryable": false}}},
+  {"name": "Windows first, beta status cannot be a probe", "schema": "g2/protocol.schema.json", "valid": false,
+   "payload": {"ok": true, "server_id": "d10bff28-9978-4da3-adeb-345456abcd00", "server_name": "Mac", "protocol_version": "v1", "capabilities": {"clipboard_text": false, "clipboard_image": false, "file_upload": false, "file_download": false, "remote_control": false, "dynamic_hidpi": false, "uu_office_keymap": false, "max_clipboard_image_bytes": 10485760, "max_upload_file_bytes": 4294967296, "max_download_file_bytes": 4294967296}, "server_version": "2", "virtual_display_active": false, "license_tier": "free", "license_key": null}},
+  {"name": "both updated", "schema": "g2/generation.schema.json", "valid": true,
+   "payload": {"X-SunDeck-Generation": "2"}},
+  {"name": "unsupported", "schema": "g2/generation.schema.json", "valid": false,
+   "payload": {"X-SunDeck-Generation": "1"}},
+  {"name": "incomplete capability", "schema": "g2/pairing.schema.json#/$defs/ServerStatusResponse", "valid": false,
+   "payload": {"ok": true, "server_id": "d10bff28-9978-4da3-adeb-345456abcd00", "server_name": "Mac", "protocol_version": "v1", "capabilities": {"clipboard_text": false, "clipboard_image": false, "file_upload": false, "remote_control": false, "dynamic_hidpi": false, "uu_office_keymap": false, "max_clipboard_image_bytes": 10485760, "max_upload_file_bytes": 4294967296, "max_download_file_bytes": 4294967296}, "server_version": "2", "virtual_display_active": false, "license_tier": "trial", "trial_days_remaining": 1, "trial_expires_at": 1760000000}},
+  {"name": "legacy status", "schema": "pairing.schema.json#/$defs/ServerStatusResponse", "valid": true,
+   "payload": {"ok": true, "server_id": "d10bff28-9978-4da3-adeb-345456abcd00", "server_name": "Mac", "protocol_version": "v1", "capabilities": {"clipboard_text": false, "clipboard_image": false, "file_upload": false, "file_download": false, "remote_control": false, "dynamic_hidpi": false, "uu_office_keymap": false, "max_clipboard_image_bytes": 10485760, "max_upload_file_bytes": 4294967296, "max_download_file_bytes": 4294967296}, "server_version": "2", "virtual_display_active": false, "license_tier": "free", "license_key": null}}
+]

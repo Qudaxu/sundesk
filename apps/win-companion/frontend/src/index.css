@@ -182,3 +182,33 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+:root {
+  --sd-accent-action: #1D4ED8;
+  --sd-accent-hover-action: #1E40AF;
+}
+
+:is(button, summary, input, select, a):focus-visible {
+  outline: 2px solid var(--sd-accent);
+  outline-offset: 2px;
+}
+
+.sd-transfer-window {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  padding: 4px;
+}
+.sd-transfer-queue {
+  max-height: 168px;
+  min-height: 100px;
+  overflow: auto;
+}
+.sd-transfer-window button {
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+.sd-transfer-window button:focus-visible {
+  outline: 2px solid var(--sd-accent);
+  outline-offset: 2px;
+}

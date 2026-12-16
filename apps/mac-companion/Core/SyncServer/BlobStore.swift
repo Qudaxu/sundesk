@@ -137,6 +137,13 @@ public final class BlobStore: @unchecked Sendable {
         return .success((entry.data, entry.mime))
     }
 
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll()
+        totalBytes = 0
+    }
+
     public func count() -> Int {
         lock.lock()
         defer { lock.unlock() }
