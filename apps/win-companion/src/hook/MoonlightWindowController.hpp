@@ -23,9 +23,9 @@ struct MoonlightWindowInfo {
 [[nodiscard]] std::optional<MoonlightWindowInfo> FindMoonlightWindow();
 [[nodiscard]] bool HasMoonlightStream();
 bool SwitchToWindowsDesktop();
-bool ReturnToMoonlight();
-bool DisconnectMoonlight();
+[[nodiscard]] HWND UniqueStreamWindow(DWORD processId);
+bool ReturnToMoonlight(HWND stream);
 
-void RevealFileInExplorer(const std::filesystem::path& filePath);
+[[nodiscard]] bool RevealFileInExplorer(const std::filesystem::path& filePath);
 
 }  // namespace sundeck::win

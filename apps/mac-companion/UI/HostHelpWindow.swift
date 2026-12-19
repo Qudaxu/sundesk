@@ -44,8 +44,10 @@ private struct HostHelpContent: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(topic.title(language: language)).font(.title2.weight(.semibold))
+            VStack(alignment: .leading, spacing: 14) {
+                Text(topic.title(language: language))
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
                 switch topic {
                 case .guide:
                     DirectConnectionGuide(language: language)
@@ -57,11 +59,14 @@ private struct HostHelpContent: View {
                         zh: "在正在播放这台 Mac 桌面的设备上，在 Moonlight 断开该会话并确认画面已关闭。",
                         language: language
                     ))
+                    .font(.system(size: 13))
+                    .foregroundStyle(SDTheme.inkSecondary)
                 }
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(SDTheme.canvas)
     }
 }
 

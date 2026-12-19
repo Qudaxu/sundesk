@@ -14,8 +14,8 @@ struct RemoteShortcutHint: View {
             ),
             systemImage: "keyboard"
         )
-        .font(.callout)
-        .foregroundStyle(.secondary)
+        .font(.system(size: 12.5))
+        .foregroundStyle(SDTheme.inkSecondary)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -44,11 +44,15 @@ final class RemoteHotkeyHUD {
         dismiss()
 
         let content = NSHostingView(rootView: Label(text, systemImage: "keyboard")
-            .font(.headline)
-            .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 12)))
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(SDTheme.ink)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                    .stroke(SDTheme.borderSubtle, lineWidth: 1)
+            ))
         let size = content.fittingSize
         let visibleFrame = screen.visibleFrame
         let rect = NSRect(

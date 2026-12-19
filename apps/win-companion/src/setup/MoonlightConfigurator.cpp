@@ -617,7 +617,7 @@ bool MoonlightConfigurator::LaunchMoonlightStream(
     const std::string& host,
     const std::string& appName,
     const MoonlightTargetSettings& settings,
-    std::string* errorMessage) {
+    std::string* errorMessage, unsigned long* processId) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(moonlightExe, ec)) {
         if (errorMessage) *errorMessage = "未找到 Moonlight.exe";
@@ -640,6 +640,7 @@ bool MoonlightConfigurator::LaunchMoonlightStream(
         if (errorMessage) *errorMessage = "启动 Moonlight 失败（CreateProcessW）。";
         return false;
     }
+    if (processId) *processId = pi.dwProcessId;
     ::CloseHandle(pi.hThread);
     ::CloseHandle(pi.hProcess);
     return true;

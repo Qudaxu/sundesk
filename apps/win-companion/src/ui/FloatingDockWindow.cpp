@@ -2,6 +2,7 @@
 #include "ui/WebViewNavigation.hpp"
 
 #include <dwmapi.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <atomic>
@@ -108,6 +109,35 @@ private:
     Fn fn_;
 };
 
+bool MenuOpen(DockMode mode) {
+    return mode == DockMode::ExpandedBar || mode == DockMode::PanelOpen;
+}
+
+// The dock does not activate on click, so the stream may retain focus throughout.
+// Observe mouse presses only while open, without capturing or suppressing input.
+void WatchOutsidePress(HWND hwnd, bool watch) {
+    RAWINPUTDEVICE mouse{0x01, 0x02, watch ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
+                         watch ? hwnd : nullptr};
+    if (!::RegisterRawInputDevices(&mouse, 1, sizeof(mouse))) {
+        sundeck::log::Log()->warn("Dock mouse registration failed: {}", ::GetLastError());
+    }
+}
+
+bool OutsideMousePress(HWND hwnd, LPARAM lParam) {
+    RAWINPUT input{};
+    UINT size = sizeof(input);
+    if (::GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &input, &size,
+                          sizeof(RAWINPUTHEADER)) == UINT(-1) || input.header.dwType != RIM_TYPEMOUSE) {
+        return false;
+    }
+    constexpr USHORT buttons = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+                               RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN;
+    if (!(input.data.mouse.usButtonFlags & buttons)) return false;
+    const DWORD pos = ::GetMessagePos();
+    const HWND target = ::WindowFromPoint({GET_X_LPARAM(pos), GET_Y_LPARAM(pos)});
+    return target != hwnd && !::IsChild(hwnd, target);
+}
+
 DockMode ParseDockMode(std::string_view value) {
     if (value == "collapsed") return DockMode::Collapsed;
     if (value == "expanded") return DockMode::ExpandedBar;
@@ -150,11 +180,11 @@ bool FloatingDockWindow::Create(HINSTANCE instance, const std::filesystem::path&
     if (!classRegistered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = 0;
         wc.lpfnWndProc = &FloatingDockWindow::WndProcThunk;
         wc.hInstance = instance;
         wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH));
+        wc.hbrBackground = nullptr;
         wc.lpszClassName = kDockClassName;
         if (::RegisterClassExW(&wc) == 0) {
             return false;
@@ -269,6 +299,7 @@ void FloatingDockWindow::SetMonitorAndTopOffset(const DockMonitorMetrics& monito
 }
 
 void FloatingDockWindow::SetVisibleMode(DockMode mode, int logicalWidth, int logicalHeight) {
+    if (hwnd_ && MenuOpen(mode_) != MenuOpen(mode)) WatchOutsidePress(hwnd_, MenuOpen(mode));
     mode_ = mode;
     if (mode != DockMode::Hidden) {
         logicalWidth_ = logicalWidth;
@@ -287,7 +318,6 @@ void FloatingDockWindow::ApplyWindowGeometry() {
 
     const auto rect = ComputeDockWindowRect(
         mode_, topOffsetLogical_, logicalWidth_, logicalHeight_, monitor_);
-    ApplyHitRegion(rect.width, rect.height);
     const RECT bounds{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
     RECT current{};
     if (!::IsWindowVisible(hwnd_) || !::GetWindowRect(hwnd_, &current) || !::EqualRect(&bounds, &current)) {
@@ -304,22 +334,30 @@ void FloatingDockWindow::ApplyWindowGeometry() {
             (void)controller_->put_IsVisible(TRUE);
         }
     }
+    ApplyHitRegion(rect.width, rect.height);
 }
 
 void FloatingDockWindow::ApplyHitRegion(int width, int height) {
     if (hitAreas_.empty()) {
-        (void)::SetWindowRgn(hwnd_, nullptr, TRUE);
+        HRGN existing = ::CreateRectRgn(0, 0, 0, 0);
+        const bool hadRegion = existing != nullptr && ::GetWindowRgn(hwnd_, existing) != ERROR;
+        if (existing) ::DeleteObject(existing);
+        if (hadRegion) {
+            (void)::SetWindowRgn(hwnd_, nullptr, TRUE);
+        }
         return;
     }
     const double scale = std::max(96, monitor_.dpi) / 96.0;
+    const int shadowPad = static_cast<int>(std::lround(10 * scale));
+    const int corner = static_cast<int>(std::lround(32 * scale));
     const HRGN region = ::CreateRectRgn(0, 0, 0, 0);
     if (!region) return;
     for (const auto& area : hitAreas_) {
-        const auto right = std::clamp(width - static_cast<int>(std::floor(area.right * scale)), 0, width);
-        const auto left = std::clamp(width - static_cast<int>(std::ceil((area.right + area.width) * scale)), 0, width);
-        const auto top = std::clamp(static_cast<int>(std::floor(area.top * scale)), 0, height);
-        const auto bottom = std::clamp(static_cast<int>(std::ceil((area.top + area.height) * scale)), 0, height);
-        const int corner = static_cast<int>(std::lround(18 * scale));
+        const int pad = area.width < 16 ? 0 : shadowPad;
+        const auto right = std::clamp(width - static_cast<int>(std::floor((area.right - pad) * scale)), 0, width);
+        const auto left = std::clamp(width - static_cast<int>(std::ceil((area.right + area.width + pad) * scale)), 0, width);
+        const auto top = std::clamp(static_cast<int>(std::floor((area.top - pad) * scale)), 0, height);
+        const auto bottom = std::clamp(static_cast<int>(std::ceil((area.top + area.height + pad) * scale)), 0, height);
         const HRGN part = area.width < 16
             ? ::CreateRectRgn(left, top, right, bottom)
             : ::CreateRoundRectRgn(left, top, right + 1, bottom + 1, corner, corner);
@@ -328,6 +366,13 @@ void FloatingDockWindow::ApplyHitRegion(int width, int height) {
             ::DeleteObject(part);
         }
     }
+    HRGN existing = ::CreateRectRgn(0, 0, 0, 0);
+    if (existing != nullptr && ::GetWindowRgn(hwnd_, existing) != ERROR && ::EqualRgn(existing, region) != FALSE) {
+        ::DeleteObject(existing);
+        ::DeleteObject(region);
+        return;
+    }
+    if (existing) ::DeleteObject(existing);
     if (!::SetWindowRgn(hwnd_, region, TRUE)) ::DeleteObject(region);
 }
 
@@ -427,6 +472,11 @@ LRESULT CALLBACK FloatingDockWindow::WndProcThunk(HWND hwnd, UINT msg, WPARAM wP
 
 LRESULT FloatingDockWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_INPUT:
+            if (MenuOpen(mode_) && webview_ && OutsideMousePress(hwnd, lParam)) {
+                (void)webview_->PostWebMessageAsJson(LR"({"type":"dock_dismiss"})");
+            }
+            return ::DefWindowProcW(hwnd, msg, wParam, lParam);
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_ERASEBKGND:
@@ -440,6 +490,7 @@ LRESULT FloatingDockWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
             return 0;
         case WM_DESTROY:
+            if (MenuOpen(mode_)) WatchOutsidePress(hwnd, false);
             hwnd_ = nullptr;
             return 0;
         default:

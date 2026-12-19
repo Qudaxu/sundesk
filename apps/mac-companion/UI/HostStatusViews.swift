@@ -27,7 +27,11 @@ extension SunDeckCompanionModel {
         case .expired:
             return SunDeckL10n.t("Trial expired", zh: "试用已到期", language: language)
         case .active(let days, _), .reminder(let days, _):
-            return SunDeckL10n.t(days == 1 ? "Trial · 1 day left" : "Trial · \(days) days left", zh: "试用剩余 \(days) 天", language: language)
+            return SunDeckL10n.t(
+                days == 1 ? "Trial · 1 day left" : "Trial · \(days) days left",
+                zh: "试用剩余 \(days) 天",
+                language: language
+            )
         }
     }
 
@@ -79,6 +83,7 @@ extension SunDeckCompanionModel {
     }
 }
 
+/// Prototype A Sidebar bottom activity & reclaim card (.brief).
 struct HostActivityView: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
@@ -89,32 +94,51 @@ struct HostActivityView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Divider()
-            Text(model.activityHeadline)
-                .font(.callout.weight(.semibold))
-                .lineLimit(2)
-                .help(model.activityHeadline)
-            VStack(alignment: .leading, spacing: 5) {
-                Label(videoStatus, systemImage: "display").help(videoStatus)
-                Label(fileStatus, systemImage: "folder").help(fileStatus)
-                Label(clipboardStatus, systemImage: "list.clipboard").help(clipboardStatus)
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    SDStatusDot(color: statusDotColor)
+                    Text(model.activityHeadline)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SDTheme.ink)
+                        .lineLimit(2)
+                }
+                Text(activityDetails)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SDTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(.secondary)
-            .font(.callout)
-            .lineLimit(2)
-            Button(model.showsVideoActivity
-                ? t("Reclaim Mac", zh: "收回本机")
-                : t("Stop remote data access", zh: "停止数据访问")) {
-                delegate.reclaimRemoteData()
+            .help("\(model.activityHeadline)\n\(videoStatus)\n\(fileStatus)\n\(clipboardStatus)")
+
+            if model.syncState.remoteDataPaused {
+                Button(t("Resume remote data", zh: "恢复远程数据")) {
+                    delegate.resumeRemoteData()
+                }
+                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true, fullWidth: true))
+            } else if model.canReclaim {
+                Button(model.showsVideoActivity
+                    ? t("Reclaim Mac", zh: "收回本机")
+                    : t("Stop remote data access", zh: "停止数据访问")) {
+                    delegate.reclaimRemoteData()
+                }
+                .buttonStyle(SDToneButtonStyle(role: .destructive, compact: true, fullWidth: true))
             }
-            .disabled(!model.canReclaim)
 
             if model.shouldCheckVideo {
-                Button(t("Check video status", zh: "核对画面")) { verifyVideo = true }
+                Button(t("Check video status", zh: "核对画面")) {
+                    verifyVideo = true
+                }
+                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true, fullWidth: true))
             }
         }
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SDTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous)
+                .stroke(SDTheme.borderSubtle, lineWidth: 1)
+        )
         .alert(t("Check the video in Moonlight", zh: "在 Moonlight 中核对画面"), isPresented: $verifyVideo) {
             Button(t("OK", zh: "好"), role: .cancel) {}
         } message: {
@@ -123,6 +147,28 @@ struct HostActivityView: View {
                 zh: "在正在播放这台 Mac 桌面的设备上打开 Moonlight，手动断开该会话并确认画面已停止。"
             ))
         }
+    }
+
+    private var statusDotColor: Color {
+        if model.syncState.remoteDataPaused || (model.shouldCheckVideo && !model.showsVideoActivity) {
+            return SDTheme.warning
+        }
+        if !model.syncState.isListening {
+            return SDTheme.danger
+        }
+        return SDTheme.success
+    }
+
+    private var activityDetails: String {
+        if model.syncState.remoteDataPaused { return t("Verify video in Moonlight", zh: "请在 Moonlight 核对画面") }
+        if model.shouldCheckVideo || model.hasFileActivity || model.syncState.clipboardClientId != nil {
+            return [fileStatus, clipboardStatus].joined(separator: "\n")
+        }
+        let pairedCount = model.syncState.pairedClients.count
+        if pairedCount > 0 {
+            return t("\(pairedCount) paired device(s)", zh: "已配对 \(pairedCount) 台设备")
+        }
+        return t("Add your first device", zh: "添加首台设备")
     }
 
     private var videoStatus: String {
@@ -154,6 +200,7 @@ struct HostActivityView: View {
     }
 }
 
+/// Prototype A Engine Overview panel.
 struct EngineOverviewView: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
@@ -167,70 +214,146 @@ struct EngineOverviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if model.licenseState.trialState.isExpired {
-                Text(t(
-                    "Trial expired. Activate this Mac to start new enhanced sessions.",
-                    zh: "试用已到期。激活这台 Mac 即可开始新的增强会话。"
-                ))
-                Button(t("Activate this Mac", zh: "激活这台 Mac")) { select(.license) }
+            if model.syncState.remoteDataPaused || (model.shouldCheckVideo && !model.showsVideoActivity) {
+                SDAlertBanner(
+                    message: !model.syncState.remoteDataPaused
+                        ? t("Video status is unknown. Check Moonlight separately.", zh: "画面状态待确认，请在 Moonlight 中核对。")
+                        : t(
+                        "Files and clipboard are stopped. Confirm that video has disconnected in Moonlight.",
+                        zh: "文件与剪贴板已停止，尚未确认画面已断开。"
+                    ),
+                    tone: .warning
+                )
+            } else if model.licenseState.trialState.isExpired {
+                HStack(spacing: 12) {
+                    SDAlertBanner(
+                        message: t(
+                            "Trial expired. Pairings are preserved — activate here or from Windows.",
+                            zh: "试用已到期。配对已保留，可在这里或 Windows 上激活。"
+                        ),
+                        tone: .warning
+                    )
+                    Button(t("Activate this Mac", zh: "激活这台 Mac")) {
+                        select(.license)
+                    }
+                    .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
+                }
+            } else if model.controllerUpdateNeeded {
+                SDAlertBanner(
+                    message: t(
+                        "Update the Windows controller to use this Mac’s companion service.",
+                        zh: "请更新 Windows 控制伴侣以使用这台 Mac 的伴侣服务。"
+                    ),
+                    tone: .warning
+                )
+            } else if model.syncState.pairedClients.isEmpty && model.diagnostics.configAudit.recognizedDevices.isEmpty {
+                HStack {
+                    Text(t("Connect your first Windows, iPad, or MacBook client.", zh: "连接第一台 Windows、iPad 或 MacBook 设备。"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(SDTheme.inkSecondary)
+                    Spacer()
+                    Button(t("Add device", zh: "添加设备")) { select(.pairing) }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                }
+            } else {
+                Text(overviewSubtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(SDTheme.inkSecondary)
             }
-            if model.controllerUpdateNeeded {
-                Text(t("Update the Windows controller to use this Mac’s companion service.", zh: "请更新 Windows 控制伴侣以使用这台 Mac 的伴侣服务。"))
-            }
-            if model.syncState.pairedClients.isEmpty && model.diagnostics.configAudit.recognizedDevices.isEmpty {
-                Button(t("Add a device", zh: "添加设备")) { select(.pairing) }
-            }
+
             SDSurfaceGroup {
-                row(t("Remote display", zh: "远程显示"), icon: "display", result: displayResult) {
+                row(t("Remote display", zh: "远程显示"), icon: "display", result: displayResult, pill: displayPill) {
                     if !model.diagnostics.permissions.screenRecordingGranted {
                         Button(t("Fix permission…", zh: "修复权限…")) {
                             delegate.openOnboardingWindow(initialStep: .permissions)
                         }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     } else if !model.diagnostics.sunshine.isRunning || !model.diagnostics.configAudit.hasSunDeckPrepCommand {
                         Button(t("Open setup…", zh: "打开配置向导…")) {
                             delegate.openOnboardingWindow(initialStep: .autoSetup)
                         }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     }
                 }
                 SDDivider()
-                row(t("Keyboard & pointer", zh: "键盘与指针"), icon: "keyboard", result: inputResult) {
+                row(t("Keyboard & pointer", zh: "键盘与指针"), icon: "keyboard", result: inputResult, pill: inputPill) {
                     if !model.diagnostics.permissions.accessibilityGranted {
                         Button(t("Fix permission…", zh: "修复权限…")) {
                             delegate.openOnboardingWindow(initialStep: .permissions)
                         }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     } else if model.inputState.lastError != nil && model.licenseState.entitlements.keymapEnabled {
                         Button(t("Retry", zh: "重试")) { delegate.retryInputInterceptor() }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     }
                 }
                 SDDivider()
-                row(t("Files & clipboard", zh: "文件与剪贴板"), icon: "folder", result: dataResult) {
-                    Button(t("Manage access", zh: "管理访问")) { select(.pairing) }
+                row(t("Files & clipboard", zh: "文件与剪贴板"), icon: "folder", result: dataResult, pill: dataPill) {
+                    Button(t("Manage access", zh: "管理")) { select(.pairing) }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                 }
                 SDDivider()
-                row(t("Sleep prevention", zh: "防止休眠"), icon: "power", result: powerResult) {
+                row(t("Sleep prevention", zh: "防止休眠"), icon: "power", result: powerResult, pill: powerPill) {
                     if model.powerState.lastError != nil {
                         Button(t("Check preferences", zh: "检查偏好")) { select(.preferences) }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     }
                 }
             }
-            RemoteShortcutHint(language: lang)
+
+            Button {
+                delegate.openHostHelp(.guide)
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 13))
+                    Text(t(
+                        "Ctrl+Alt+K switches keymap · Ctrl+Alt+P pauses",
+                        zh: "Ctrl+Alt+K 切换模式 · Ctrl+Alt+P 暂停"
+                    ))
+                    .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundStyle(SDTheme.ink)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
         }
     }
 
+    private var overviewSubtitle: String {
+        if let viewer = model.syncState.viewingClientId {
+            let name = model.activityDeviceName(viewer)
+            return t("Adapting the remote desktop for \(name).", zh: "正在为 \(name) 适配远程桌面。")
+        }
+        return t("Automatically adapts display scaling when a device connects.", zh: "下次连接时会自动适配设备屏幕。")
+    }
+
     private func row<Action: View>(
-        _ title: String, icon: String, result: String, @ViewBuilder action: () -> Action
+        _ title: String,
+        icon: String,
+        result: String,
+        pill: (String, SDStatusPillTone)? = nil,
+        @ViewBuilder action: () -> Action
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon).frame(width: 20).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.callout.weight(.semibold))
-                Text(result).font(.callout).foregroundStyle(.secondary)
+        HStack(alignment: .center, spacing: 12) {
+            SDIconBadge(systemImage: icon)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
+                Text(result)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(SDTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            action().controlSize(.small)
+            action()
+            if let pill {
+                SDStatusPill(text: pill.0, tone: pill.1)
+            }
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -247,13 +370,31 @@ struct EngineOverviewView: View {
         if !model.diagnostics.sunshine.isRunning || !model.diagnostics.configAudit.hasSunDeckPrepCommand {
             return t("Needs Sunshine display setup", zh: "需要配置 Sunshine 画面")
         }
-        return t("Standby · matches the client display during setup", zh: "待命 · 连接时适配客户端屏幕")
+        return t("Matches the client display automatically", zh: "自动匹配屏幕")
+    }
+
+    private var displayPill: (String, SDStatusPillTone)? {
+        if !model.diagnostics.permissions.screenRecordingGranted
+            || !model.diagnostics.sunshine.isRunning
+            || !model.diagnostics.configAudit.hasSunDeckPrepCommand {
+            return nil
+        }
+        if model.shouldCheckVideo && !model.showsVideoActivity {
+            return (t("Verify", zh: "待确认"), .warning)
+        }
+        if !model.licenseState.entitlements.virtualDisplayEnabled {
+            return (t("Paused", zh: "已暂停"), .warning)
+        }
+        if model.hasSessionDisplay {
+            return (t("In use", zh: "使用中"), .good)
+        }
+        return (t("Standby", zh: "待命"), .good)
     }
 
     private var inputResult: String {
         let input = model.inputState
         if !model.licenseState.entitlements.keymapEnabled || input.isPaused {
-            return t("Paused · direct input", zh: "已暂停 · 原样输入")
+            return t("Direct passthrough", zh: "按键保持原样")
         }
         if !model.diagnostics.permissions.accessibilityGranted {
             return t("Needs Accessibility permission", zh: "需要辅助功能权限")
@@ -261,7 +402,20 @@ struct EngineOverviewView: View {
         if !input.tapRunning {
             return t("Keymap engine inactive", zh: "键位引擎未运行")
         }
-        return input.activeMode.hostLabel(language: lang)
+        let suffix = input.terminalBypassEnabled ? t(" · Ctrl kept in terminals", zh: " · 终端保留 Ctrl") : ""
+        return input.activeMode.hostLabel(language: lang) + suffix
+    }
+
+    private var inputPill: (String, SDStatusPillTone)? {
+        if !model.diagnostics.permissions.accessibilityGranted
+            || (model.inputState.lastError != nil && model.licenseState.entitlements.keymapEnabled) {
+            return nil
+        }
+        if !model.licenseState.entitlements.keymapEnabled || model.inputState.isPaused {
+            return (t("Paused", zh: "已暂停"), .warning)
+        }
+        if !model.inputState.tapRunning { return (t("Inactive", zh: "未运行"), .warning) }
+        return (t("Ready", zh: "就绪"), .good)
     }
 
     private var dataResult: String {
@@ -274,17 +428,32 @@ struct EngineOverviewView: View {
         if model.licenseState.trialState.isExpired {
             return t("New file and clipboard access paused", zh: "已暂停新的文件和剪贴板访问")
         }
-        if model.hasFileActivity {
-            return t("File transfer active", zh: "正在传输文件")
+        let folderName = delegate.sharedFolderStatus()?.name
+        let folderText = folderName.map { t("Shared: \($0)", zh: "共享：\($0)") } ?? t("No folder shared", zh: "未共享目录")
+        let clipText = model.syncState.clipboardSyncEnabled ? (model.syncState.clipboardClientId == nil ? t("Clipboard on standby", zh: "剪贴板待命") : t("Clipboard enabled for controller", zh: "已允许当前控制端同步剪贴板")) : t("Clipboard paused", zh: "剪贴板暂停")
+        return "\(folderText) · \(clipText)"
+    }
+
+    private var dataPill: (String, SDStatusPillTone)? {
+        if model.licenseState.trialState.isExpired || model.syncState.remoteDataPaused {
+            return (t("Paused", zh: "已暂停"), .warning)
         }
-        return t("Standby · access requires authorization", zh: "待命 · 访问需要单独授权")
+        return nil
     }
 
     private var powerResult: String {
         let power = model.powerState
         if power.lastError != nil { return t("Sleep prevention needs attention", zh: "防止休眠发生异常") }
-        if power.sessionAssertionActive { return t("Keeping this Mac awake for the session", zh: "会话期间保持这台 Mac 唤醒") }
-        if power.idleKeepAwakeEnabled { return t("Keeping this Mac awake when idle", zh: "空闲时保持这台 Mac 唤醒") }
-        return t("Standby · follows macOS sleep settings", zh: "待命 · 遵循 macOS 休眠设置")
+        if power.sessionAssertionActive { return t("Keeping this Mac awake for the session", zh: "串流期间保持唤醒") }
+        if power.idleKeepAwakeEnabled { return t("Keeping this Mac awake when idle", zh: "空闲时保持唤醒") }
+        return t("Follows macOS sleep settings", zh: "遵循系统设置")
+    }
+
+    private var powerPill: (String, SDStatusPillTone)? {
+        if model.powerState.lastError != nil { return nil }
+        if model.powerState.sessionAssertionActive || model.powerState.idleKeepAwakeEnabled {
+            return (t("On", zh: "开启"), .good)
+        }
+        return (t("Standby", zh: "待命"), .good)
     }
 }

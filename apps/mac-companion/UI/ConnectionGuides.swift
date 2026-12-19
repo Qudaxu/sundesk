@@ -24,19 +24,17 @@ struct ConnectionDevicePicker: View {
     let language: SunDeckResolvedLanguage
 
     var body: some View {
-        Picker(SunDeckL10n.t("Connecting device", zh: "连接设备", language: language), selection: $device) {
-            ForEach(ConnectionDevice.allCases) { item in
-                Text(item.title(language)).tag(item)
-            }
+        SDToneSegmentedPicker(selection: $device, options: ConnectionDevice.allCases) { item in
+            item.title(language)
         }
-        .labelsHidden()
-        .pickerStyle(.segmented)
     }
 }
 
 struct WindowsPairingCodeView: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
+    var centered: Bool = false
+
     @State private var now = Date()
     @State private var copied = false
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -67,44 +65,64 @@ struct WindowsPairingCodeView: View {
 
     var body: some View {
         SDSurfaceGroup {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(t("Enter the six-digit code in SunDeck for Windows", zh: "在 Windows 的 SunDeck 中输入六位配对码"))
-                    .font(.headline)
+            VStack(alignment: centered ? .center : .leading, spacing: 10) {
+                Text(t("Enter the six-digit code in SunDeck for Windows", zh: "在 Windows 的 SunDeck 中输入"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SDTheme.inkSecondary)
+
                 if let currentPin, let expiry = model.syncState.pinExpiresAt {
                     Text("\(currentPin.prefix(3)) \(currentPin.suffix(3))")
-                        .font(.system(size: 30, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 32, weight: .semibold, design: .monospaced))
+                        .tracking(2)
+                        .foregroundStyle(SDTheme.ink)
                         .accessibilityLabel(currentPin.map(String.init).joined(separator: " "))
                     let remaining = max(0, Int(ceil(expiry.timeIntervalSince(now))))
                     Text(t("Expires in \(remaining)s", zh: "\(remaining) 秒后到期"))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SDTheme.inkMuted)
                         .monospacedDigit()
                 } else if let lockedUntil = model.syncState.pairingLockedUntil, lockedUntil > now {
                     Text(t("Too many attempts. Try again when the timer ends.", zh: "尝试次数过多，请在倒计时结束后重试。"))
-                    Text(lockedUntil, style: .relative).monospacedDigit()
+                        .font(.system(size: 13))
+                        .foregroundStyle(SDTheme.warningInk)
+                    Text(lockedUntil, style: .relative)
+                        .font(.system(size: 12.5))
+                        .monospacedDigit()
                 } else if !model.syncState.isListening {
                     Text(t("Companion service is offline. Check the port in Diagnostics.", zh: "伴侣服务未上线，请在诊断中检查端口。"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(SDTheme.warningInk)
                 }
+
                 if let preferredAddress, currentPin != nil {
                     Text(t("Pairing link address", zh: "配对链接地址") + " · " + preferredAddress.kind.displayLabel)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SDTheme.inkMuted)
                 }
+
                 if model.syncState.isListening {
-                    HStack {
+                    HStack(spacing: 10) {
                         Button(t("Refresh code", zh: "刷新配对码")) { delegate.refreshPairingPin() }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                             .disabled(model.syncState.pairingLockedUntil.map { $0 > now } ?? false)
                         if let pairingURI {
-                            Button(copied ? t("Copied", zh: "已复制") : t("Copy pairing link", zh: "复制配对链接")) {
+                            Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(pairingURI, forType: .string)
                                 copied = true
+                            } label: {
+                                Label(
+                                    copied ? t("Copied", zh: "已复制") : t("Copy pairing link", zh: "复制配对链接"),
+                                    systemImage: copied ? "checkmark" : "doc.on.doc"
+                                )
                             }
+                            .buttonStyle(SDToneButtonStyle(role: .ghost, compact: true))
                         }
                     }
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
         }
         .onAppear {
             delegate.refreshSyncState()
@@ -132,9 +150,11 @@ struct DirectConnectionGuide: View {
     private func t(_ en: String, zh: String) -> String { SunDeckL10n.t(en, zh: zh, language: language) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             if device == nil || device == .iPad {
-                Text(t("iPad · Moonlight", zh: "iPad · Moonlight")).font(.headline)
+                Text(t("iPad · Moonlight", zh: "iPad · Moonlight"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
                 Text(t(
                     "Touch: use Trackpad to move the pointer by swiping, or Touchscreen to tap the target directly.",
                     zh: "触控：触控板模式可滑动移动指针，触屏模式可直接轻点目标。"
@@ -144,9 +164,13 @@ struct DirectConnectionGuide: View {
                 Text(t("External keyboard: connect it in iPadOS and test typing in a text field before trying modifier shortcuts.", zh: "外接键盘：在 iPadOS 中连接键盘，先在文本框试打，再验证组合键。"))
                 Link(t("Moonlight input guide", zh: "Moonlight 输入指南"),
                      destination: URL(string: "https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide#keyboardmousegamepad-input-options")!)
+                    .foregroundStyle(SDTheme.ink)
+                    .underline()
             }
             if device == nil || device == .macBook {
-                Text(t("MacBook · local network or Moonlight", zh: "MacBook · 局域网或 Moonlight")).font(.headline)
+                Text(t("MacBook · local network or Moonlight", zh: "MacBook · 局域网或 Moonlight"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
                 Text(t(
                     "On the same network, enable Screen Sharing on this Mac for your user, then connect using the MacBook’s Screen Sharing app.",
                     zh: "同一网络内，在这台 Mac 上为你的用户开启屏幕共享，再从 MacBook 的「屏幕共享」应用连接。"
@@ -157,10 +181,13 @@ struct DirectConnectionGuide: View {
                 ))
                 Link(t("Apple Screen Sharing guide", zh: "Apple 屏幕共享指南"),
                      destination: URL(string: "https://support.apple.com/guide/mac-help/mh14066/mac")!)
+                    .foregroundStyle(SDTheme.ink)
+                    .underline()
             }
             RemoteShortcutHint(language: language)
         }
-        .font(.callout)
+        .font(.system(size: 13))
+        .foregroundStyle(SDTheme.inkSecondary)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

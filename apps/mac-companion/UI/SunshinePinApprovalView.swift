@@ -33,27 +33,27 @@ struct SunshinePinApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 10 : 12) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(t(
                     "Approve Moonlight 4-Digit PIN",
                     zh: "审批 Moonlight 4 位配对码"
                 ))
-                .font(.system(size: compact ? 13 : 13.5, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(SDTheme.ink)
 
                 Text(t(
                     "Open this Mac in Moonlight, then enter the four-digit code and the requesting device’s name here.",
                     zh: "在 Moonlight 中选择这台 Mac，在此输入所显示的四位码以及发起请求的设备名。"
                 ))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-
+                .font(.system(size: 12.5))
+                .foregroundStyle(SDTheme.inkSecondary)
             }
 
             HStack(spacing: 10) {
-                TextField(t("4-digit PIN", zh: "4 位数字 PIN"), text: $pinInput)
+                TextField(t("4-digit PIN", zh: "4 位数字"), text: $pinInput)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                    .frame(width: 100)
+                    .frame(width: 104)
                     .focused($pinFocused)
                     .onChange(of: pinInput) { newValue in
                         let filtered = SunshinePinValidator.sanitizedDigits(newValue)
@@ -68,11 +68,11 @@ struct SunshinePinApprovalCard: View {
                     }
 
                 TextField(
-                    t("Device name (e.g. iPad Pro)", zh: "设备名（如 iPad Pro）"),
+                    t("Device name (e.g. iPad Pro)", zh: "请求设备名（如 iPad Pro）"),
                     text: $deviceName
                 )
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
+                .font(.system(size: 13))
                 .onSubmit {
                     if SunshinePinValidator.isValidPin(sanitizedPin) && !isSubmitting {
                         submitPin()
@@ -87,27 +87,24 @@ struct SunshinePinApprovalCard: View {
                             .controlSize(.small)
                             .frame(width: 64)
                     } else {
-                        Text(t("Approve", zh: "一键审批"))
-                            .font(.system(size: 12, weight: .medium))
+                        Text(t("Approve", zh: "批准"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(SDTheme.accent)
-                .controlSize(.small)
+                .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                 .disabled(!SunshinePinValidator.isValidPin(sanitizedPin) || isSubmitting)
             }
 
             if !model.diagnostics.sunshine.isRunning {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(SDTheme.warning)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SDTheme.warningInk)
                     Text(t(
                         "Sunshine is not currently running on this Mac.",
                         zh: "当前未检测到 Sunshine 正在运行。"
                     ))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SDTheme.inkSecondary)
                     Spacer()
                     Button(t("Start Sunshine", zh: "启动 Sunshine")) {
                         Task { @MainActor in
@@ -117,28 +114,28 @@ struct SunshinePinApprovalCard: View {
                             delegate.refreshDiagnostics()
                         }
                     }
-                    .controlSize(.mini)
+                    .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                 }
             }
 
             if let feedbackMessage {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(isError ? SDTheme.danger : SDTheme.success)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(isError ? SDTheme.dangerInk : SDTheme.successInk)
                     Text(feedbackMessage)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(isError ? SDTheme.danger : SDTheme.success)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(isError ? SDTheme.dangerInk : SDTheme.successInk)
                 }
             }
         }
         .onAppear { if focusesPIN { pinFocused = true } }
-        .padding(compact ? 12 : 14)
+        .padding(compact ? 14 : 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(SDTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
                 .stroke(SDTheme.borderSubtle, lineWidth: 1)
         )
     }
@@ -206,7 +203,7 @@ final class SunshinePinApprovalWindowController {
         let win = NSWindow(contentViewController: hosting)
         win.title = title
         win.styleMask = [.titled, .closable]
-        win.setContentSize(NSSize(width: 440, height: 220))
+        win.setContentSize(NSSize(width: 460, height: 240))
         win.center()
         win.isReleasedWhenClosed = false
         self.window = win
@@ -238,18 +235,19 @@ private struct SunshineQuickPinWindowView: View {
 
             HStack {
                 Text(VirtualDisplayStatusFormatter.menuBarStatusLine(for: model.displayState, language: lang))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SDTheme.inkMuted)
                     .lineLimit(1)
                 Spacer()
                 Button(t("Done", zh: "完成")) {
                     onClose()
                 }
+                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                 .keyboardShortcut(.cancelAction)
-                .controlSize(.small)
             }
         }
         .padding(18)
-        .frame(width: 440)
+        .frame(width: 460)
+        .background(SDTheme.canvas)
     }
 }

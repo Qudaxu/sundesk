@@ -175,6 +175,7 @@ private struct OnboardingWindowView: View {
             footerBar
         }
         .frame(width: 540, height: 590)
+        .background(SDTheme.canvas)
         .onAppear {
             if autoSetupStatusText.isEmpty {
                 autoSetupStatusText = t("Preparing to check your Mac streaming environment…", zh: "准备检查本机远程环境…")
@@ -227,13 +228,14 @@ private struct OnboardingWindowView: View {
             HStack {
                 Text(t("Set Up This Mac", zh: "配置这台 Mac"))
                     .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
                 Spacer()
                 Text(t(
                     "Step \(stepState.step.rawValue + 1) of \(OnboardingStep.allCases.count)",
-                    zh: "第 \(stepState.step.rawValue + 1) / \(OnboardingStep.allCases.count) 步"
+                    zh: "\(stepState.step.rawValue + 1) / \(OnboardingStep.allCases.count)"
                 ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(SDTheme.inkMuted)
                 .monospacedDigit()
             }
 
@@ -241,8 +243,8 @@ private struct OnboardingWindowView: View {
                 ForEach(OnboardingStep.allCases) { item in
                     let isCurrent = item == stepState.step
                     let isPassed = item.rawValue < stepState.step.rawValue
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(isCurrent || isPassed ? Color.accentColor : Color.primary.opacity(0.12))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(isCurrent || isPassed ? SDTheme.primary : SDTheme.borderSubtle)
                         .frame(height: 4)
                 }
             }
@@ -250,6 +252,7 @@ private struct OnboardingWindowView: View {
         .padding(.horizontal, 24)
         .padding(.top, 20)
         .padding(.bottom, 14)
+        .background(SDTheme.subtle)
     }
 
     @ViewBuilder
@@ -279,6 +282,13 @@ private struct OnboardingWindowView: View {
                 Text(t("How do you plan to stream from this Mac?", zh: "你主要怎么使用远程桌面？"))
                     .font(.headline)
                 Text(t("Choose the display preset and how this Mac should be reachable.", zh: "选择画面预设以及连接这台 Mac 的方式。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let start = model.licenseState.trialState.firstLaunchAt, !model.licenseState.trialState.isExpired {
+                let end = start.addingTimeInterval(Double(TrialState.trialDurationDays) * TrialState.secondsPerDay).formatted()
+                Text(t("7-day trial on this Mac ends \(end). Windows is free.", zh: "本机 7 天试用至 \(end)，Windows 控制伴侣免费。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -370,8 +380,12 @@ private struct OnboardingWindowView: View {
                 }
             }
             .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .cornerRadius(10)
+            .background(SDTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                    .stroke(SDTheme.borderSubtle, lineWidth: 1)
+            )
 
             autoSetupChecklist
 
@@ -385,7 +399,7 @@ private struct OnboardingWindowView: View {
                         Button(t("Open Official Download Page", zh: "在浏览器打开官方下载页")) {
                             NSWorkspace.shared.open(url)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                         Button(t("Re-check", zh: "重新检测")) {
                             if model.diagnostics.sunshine.installed {
                                 continueAfterSunshineReady()
@@ -403,7 +417,7 @@ private struct OnboardingWindowView: View {
                         Button(t("Open Tailscale", zh: "打开 Tailscale")) {
                             NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Tailscale.app"))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                         Button(t("Download Official Tailscale", zh: "下载官方 Tailscale")) {
                             NSWorkspace.shared.open(DependencyInstaller.tailscaleMacDownloadWeb)
                         }
@@ -423,7 +437,7 @@ private struct OnboardingWindowView: View {
                         Button(t("Save & Continue", zh: "保存并继续")) {
                             Task { await saveExistingCredsAndContinue() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                         .disabled(existingUser.isEmpty || existingPass.isEmpty)
                         Button(t("Skip for Now", zh: "暂时跳过")) {
                             finishAutoSetup(t(
@@ -431,11 +445,16 @@ private struct OnboardingWindowView: View {
                                 zh: "本机画面配置已写入，远程服务凭据可稍后补充。"
                             ))
                         }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     }
                 }
-                .padding(12)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .cornerRadius(10)
+                .padding(14)
+                .background(SDTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                        .stroke(SDTheme.borderSubtle, lineWidth: 1)
+                )
 
             case .needsManualRestart:
                 VStack(alignment: .leading, spacing: 8) {
@@ -446,7 +465,7 @@ private struct OnboardingWindowView: View {
                         Button(t("Restart Sunshine", zh: "重新启动远程画面服务")) {
                             Task { await retryRestartSunshine() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                         Button(t("Already Restarted", zh: "已重启，继续下一步")) {
                             finishAutoSetup(t("Sunshine configuration verified.", zh: "远程画面配置已通过检查。"))
                         }
@@ -464,14 +483,14 @@ private struct OnboardingWindowView: View {
                     Button(t("Retry Auto Setup", zh: "重试自动准备")) {
                         startAutoSetupPipeline()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                 }
 
             case .idle:
                 Button(t("Run Auto Setup Again", zh: "重新自动准备")) {
                     startAutoSetupPipeline()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
 
             default:
                 EmptyView()
@@ -495,8 +514,8 @@ private struct OnboardingWindowView: View {
                         }
                     if let rollbackFeedback {
                         Text(rollbackFeedback)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(SDTheme.inkMuted)
                     }
                 }
                 .padding(.top, 6)
@@ -516,10 +535,14 @@ private struct OnboardingWindowView: View {
             }
             statusLine(label: t("HiDPI Virtual Display & Low-Latency Preset", zh: "超清低延迟画面与分辨率联动"), ready: presetDone)
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
+        .background(SDTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                .stroke(SDTheme.borderSubtle, lineWidth: 1)
+        )
     }
 
     // MARK: - Step 3: System Permissions (1.5s Silent Polling)
@@ -568,31 +591,35 @@ private struct OnboardingWindowView: View {
                     Text(t("Already enabled but still showing not granted?", zh: "已开启但仍显示未授权？"))
                         .font(.caption.weight(.medium))
                     Text(t("Screen Recording requires a quick relaunch. If a toggle is already on but stays orange, macOS may have cached an older signature — reset the entry below and re-enable it.", zh: "屏幕录制需点击重启生效；若「录屏与系统录音」或「辅助功能」开关已开却未亮绿灯，通常是系统缓存了旧版签名，请先点下方对应清理按钮后重开开关。"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SDTheme.inkSecondary)
                     HStack(spacing: 8) {
                         if !perms.screenRecordingGranted {
                             Button(t("Reset Screen Recording Entry", zh: "清理录屏旧记录")) {
                                 delegate.resetAndOpenScreenRecordingSettings()
                             }
-                            .controlSize(.small)
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                         }
                         if !perms.accessibilityGranted {
                             Button(t("Reset Accessibility Entry", zh: "清理辅助功能旧记录")) {
                                 delegate.resetAndOpenAccessibilitySettings()
                             }
-                            .controlSize(.small)
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                         }
                         Button(t("Relaunch SunDeck", zh: "重启 SunDeck 刷新权限")) {
                             delegate.relaunchApplication()
                         }
-                        .controlSize(.small)
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                         Spacer()
                     }
                 }
-                .padding(12)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .cornerRadius(10)
+                .padding(14)
+                .background(SDTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                        .stroke(SDTheme.borderSubtle, lineWidth: 1)
+                )
             }
 
             if perms.allGranted {
@@ -610,31 +637,40 @@ private struct OnboardingWindowView: View {
     // MARK: - Step 4: Connect your device
 
     private var pairingStepView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(t("Which device are you connecting from?", zh: "从哪里连接这台 Mac？")).font(.headline)
-            ConnectionDevicePicker(device: $connectionDevice, language: lang)
-                .onChange(of: connectionDevice) { _ in
-                    pictureStep = .pair
-                    pictureTestFailed = false
-                    offNetworkVerified = false
-                    useAppleScreenSharing = false
-                    ensurePairingStepReady()
-                }
-
-            if connectionDevice == .macBook && pictureStep == .pair {
-                Button(t("Use Apple Screen Sharing on the same network", zh: "在同一网络使用 Apple 屏幕共享")) {
-                    useAppleScreenSharing = true
-                    pictureStep = .test
-                }
-            }
-
+        VStack(alignment: .center, spacing: 14) {
             if pictureStep == .pair {
+                SDIconBadge(systemImage: "ipad.and.iphone", size: 64)
+                    .padding(.top, 4)
+
+                VStack(spacing: 4) {
+                    Text(t("Which device are you connecting from?", zh: "从哪里连接这台 Mac？"))
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(SDTheme.ink)
+                    Text(t(
+                        "Choose the device in front of you and follow its pairing step.",
+                        zh: "选择手边的设备，使用对应的配对方式。"
+                    ))
+                    .font(.system(size: 13))
+                    .foregroundStyle(SDTheme.inkSecondary)
+                }
+                .multilineTextAlignment(.center)
+
+                ConnectionDevicePicker(device: $connectionDevice, language: lang)
+                    .onChange(of: connectionDevice) { _ in
+                        pictureStep = .pair
+                        pictureTestFailed = false
+                        offNetworkVerified = false
+                        useAppleScreenSharing = false
+                        ensurePairingStepReady()
+                    }
+
                 if connectionDevice == .windows {
-                    WindowsPairingCodeView(model: model, delegate: delegate)
+                    WindowsPairingCodeView(model: model, delegate: delegate, centered: true)
                     if !model.syncState.pairedClients.isEmpty {
                         Button(t("This Windows controller is already paired", zh: "这台 Windows 控制伴侣已配对")) {
                             pictureStep = .test
                         }
+                        .buttonStyle(SDToneButtonStyle(role: .primary, fullWidth: true))
                     }
                 } else {
                     SunshinePinApprovalCard(model: model, delegate: delegate, compact: true, focusesPIN: true) {
@@ -643,32 +679,62 @@ private struct OnboardingWindowView: View {
                     Button(t("This Moonlight device is already paired", zh: "这台 Moonlight 设备已配对")) {
                         pictureStep = .test
                     }
+                    .buttonStyle(SDToneButtonStyle(role: .secondary, fullWidth: true))
                 }
+
+                if connectionDevice == .macBook {
+                    Button(t("Use Apple Screen Sharing on the same network", zh: "在同一网络使用 Apple 屏幕共享")) {
+                        useAppleScreenSharing = true
+                        pictureStep = .test
+                    }
+                    .buttonStyle(SDToneButtonStyle(role: .ghost, compact: true))
+                }
+
+                Text(t(
+                    "Test on your local network first. Test on a phone hotspot before relying on access away from home.",
+                    zh: "请先在局域网内测试画面。外出前，建议用手机热点试连一次。"
+                ))
+                .font(.system(size: 12))
+                .foregroundStyle(SDTheme.inkMuted)
+                .multilineTextAlignment(.center)
             } else if pictureStep == .test {
                 firstPictureTest
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Label(t("Picture checked by you", zh: "你已确认画面"), systemImage: "checkmark.circle")
-                if !useAppleScreenSharing {
-                    Toggle(t(
-                        "I also checked the picture on another network",
-                        zh: "我已在另一网络验证画面"
-                    ), isOn: $offNetworkVerified)
-                    Text(t(
-                        "Try connecting through a phone hotspot before relying on this Mac away from home.",
-                        zh: "外出使用前，请先用手机热点试连一次。"
-                    ))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    Label(t("Picture checked by you", zh: "你已确认画面"), systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(SDTheme.successInk)
+                    if !useAppleScreenSharing {
+                        Toggle(t(
+                            "I also checked the picture on another network",
+                            zh: "我已在另一网络验证画面"
+                        ), isOn: $offNetworkVerified)
+                        .font(.system(size: 13))
+                        Text(t(
+                            "Try connecting through a phone hotspot before relying on this Mac away from home.",
+                            zh: "外出使用前，请先用手机热点试连一次。"
+                        ))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SDTheme.inkSecondary)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if connectionDevice != .windows {
-                DisclosureGroup(t("Direct connection guide", zh: "直连指南")) {
-                    DirectConnectionGuide(language: lang, device: connectionDevice)
-                        .padding(.top, 7)
+                SDSurfaceGroup {
+                    DisclosureGroup(t("Direct connection guide", zh: "直连指南")) {
+                        DirectConnectionGuide(language: lang, device: connectionDevice)
+                            .padding(.top, 8)
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SDTheme.ink)
+                    .padding(12)
                 }
             }
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var firstPictureTest: some View {
@@ -712,11 +778,12 @@ private struct OnboardingWindowView: View {
         Button(t("Picture is clear and responsive", zh: "画面清晰且可以操作")) {
             pictureStep = .confirmed
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(SDToneButtonStyle(role: .primary))
         Button(t("Troubleshoot picture", zh: "排查画面问题")) {
             delegate.refreshDiagnostics()
             pictureTestFailed = true
         }
+        .buttonStyle(SDToneButtonStyle(role: .secondary))
     }
 
     // MARK: - Footer
@@ -725,10 +792,17 @@ private struct OnboardingWindowView: View {
         HStack {
             if stepState.step != .intent {
                 Button(t("Back", zh: "上一步")) {
-                    if let prev = OnboardingStep(rawValue: stepState.step.rawValue - 1) {
+                    if stepState.step == .pairing && pictureStep != .pair {
+                        companionPairingBaseline = Set(model.syncState.pairedClients.map(\.id))
+                        pictureStep = .pair
+                        pictureTestFailed = false
+                        useAppleScreenSharing = false
+                        ensurePairingStepReady()
+                    } else if let prev = OnboardingStep(rawValue: stepState.step.rawValue - 1) {
                         stepState.step = prev
                     }
                 }
+                .buttonStyle(SDToneButtonStyle(role: .ghost))
             }
 
             if stepState.step == .permissions || stepState.step == .pairing {
@@ -736,11 +810,13 @@ private struct OnboardingWindowView: View {
                     OnboardingWindowController.saveStep(stepState.step)
                     onCloseWindow()
                 }
+                .buttonStyle(SDToneButtonStyle(role: .ghost))
             } else if stepState.step != .pairing {
                 Button(t("Skip Setup", zh: "跳过向导")) {
                     delegate.skipOnboarding()
                     onCloseWindow()
                 }
+                .buttonStyle(SDToneButtonStyle(role: .ghost))
             }
 
             Spacer()
@@ -750,7 +826,7 @@ private struct OnboardingWindowView: View {
                     delegate.markOnboardingCompleted()
                     onCloseWindow()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(SDToneButtonStyle(role: .primary))
                 .disabled(pictureStep != .confirmed)
             } else {
                 Button(t("Next", zh: "下一步")) {
@@ -758,13 +834,14 @@ private struct OnboardingWindowView: View {
                         stepState.step = next
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(SDToneButtonStyle(role: .primary))
                 .disabled(stepState.step == .autoSetup &&
                     (autoSetupPhase != .ready || !model.diagnostics.configAudit.isOfficePresetComplete))
             }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 14)
+        .background(SDTheme.subtle)
     }
 
     // MARK: - Automation Pipeline & Polling
@@ -1053,24 +1130,26 @@ private struct OnboardingWindowView: View {
         Button(action: onSelect) {
             HStack(spacing: 12) {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.system(size: 16))
+                    .foregroundStyle(selected ? SDTheme.ink : SDTheme.inkMuted)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(SDTheme.ink)
                     Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SDTheme.inkSecondary)
                 }
                 Spacer()
             }
-            .padding(10)
-            .background(selected ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+            .padding(12)
+            .background(selected ? SDTheme.surface : SDTheme.subtle)
+            .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous)
+                    .stroke(selected ? SDTheme.primary : SDTheme.borderSubtle, lineWidth: selected ? 1.5 : 1)
             )
-            .cornerRadius(8)
+            .shadow(color: selected ? SDTheme.shadowCard : .clear, radius: 4, y: 1)
         }
         .buttonStyle(.plain)
     }
@@ -1078,13 +1157,15 @@ private struct OnboardingWindowView: View {
     private func statusLine(label: String, ready: Bool) -> some View {
         HStack(spacing: 8) {
             Image(systemName: ready ? "checkmark.circle.fill" : "circle.dotted")
-                .foregroundStyle(ready ? .green : .secondary)
+                .font(.system(size: 13))
+                .foregroundStyle(ready ? SDTheme.successInk : SDTheme.inkMuted)
             Text(label)
-                .font(.caption)
+                .font(.system(size: 12.5))
+                .foregroundStyle(SDTheme.ink)
             Spacer()
             Text(ready ? t("Ready", zh: "已就绪") : t("Waiting", zh: "等待中"))
-                .font(.caption2)
-                .foregroundStyle(ready ? .green : .secondary)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ready ? SDTheme.successInk : SDTheme.inkMuted)
         }
     }
 
@@ -1097,28 +1178,31 @@ private struct OnboardingWindowView: View {
     ) -> some View {
         HStack(spacing: 12) {
             Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .font(.title3)
-                .foregroundStyle(granted ? .green : .orange)
+                .font(.system(size: 18))
+                .foregroundStyle(granted ? SDTheme.successInk : SDTheme.warningInk)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(SDTheme.ink)
                 Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SDTheme.inkSecondary)
             }
             Spacer()
             if granted {
-                Text(t("Granted", zh: "已授权"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
+                SDStatusPill(text: t("Granted", zh: "已授权"), tone: .good)
             } else {
                 Button(buttonTitle, action: onAction)
-                    .controlSize(.small)
+                    .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
             }
         }
         .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
+        .background(SDTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                .stroke(SDTheme.borderSubtle, lineWidth: 1)
+        )
     }
 
 }

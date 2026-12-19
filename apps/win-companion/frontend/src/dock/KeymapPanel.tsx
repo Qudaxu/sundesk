@@ -1,65 +1,35 @@
 import { useState } from 'react';
-import { AlertTriangle, Lock } from 'lucide-react';
+import { motion } from 'motion/react';
+import { AlertTriangle, Check, Lock } from 'lucide-react';
 import type { KeymapMode, SundeckState } from '../bridge';
 import { openSettingsWindow, sendRemoteControlUpdate } from '../bridge';
-import { canUseSession, friendlyTransferError } from './dockHelpers';
+import { ToneButton, ToneSwitch } from '../components/tone/TonePrimitives';
 import { useLanguage } from '../i18n';
+import { canUseSession, friendlyTransferError } from './dockHelpers';
 
 interface KeymapPanelProps {
   state: SundeckState;
 }
 
-function MiniSwitch({
-  checked,
-  disabled,
-  label,
-  onChange,
-}: {
-  checked: boolean;
-  disabled: boolean;
-  label: string;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      disabled={disabled}
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      className="relative h-5 w-9 shrink-0 rounded-full transition-colors duration-100"
-      style={{ background: checked ? 'var(--sd-accent)' : 'var(--sd-border-default)' }}
-    >
-      <span
-        className={`absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow transition-transform duration-100 ${
-          checked ? 'translate-x-4' : 'translate-x-0'
-        }`}
-      />
-    </button>
-  );
-}
-
 export function KeymapPanel({ state }: KeymapPanelProps) {
   const { lang, t } = useLanguage();
   const [localProHint, setLocalProHint] = useState(false);
-  const modes: { mode: KeymapMode; title: string; subtitle: string }[] = [
+
+  const modes: { mode: KeymapMode; title: string }[] = [
     {
       mode: 'uu_office',
       title: t('Windows Shortcuts (Ctrl ↔ ⌘)', 'Windows 办公快捷键 (Ctrl ↔ ⌘)'),
-      subtitle: t('Use Ctrl+C/V to copy & paste and Alt+Tab to switch apps', 'Ctrl+C/V 直接复制粘贴，Alt+Tab 切应用'),
     },
     {
       mode: 'mac_physical',
-      title: t('Mac Physical Layout', 'Mac 键盘手感'),
-      subtitle: t('Map Alt to Command to match a physical Mac keyboard', 'Alt 作为 Command，贴近 Mac 物理布局'),
+      title: t('Mac Physical Layout', 'Mac 键位'),
     },
     {
       mode: 'bypass',
-      title: t('Direct Passthrough', '原始直通'),
-      subtitle: t('No key remapping — best for games or troubleshooting', '不做转换，适合游戏或排查按键'),
+      title: t('Direct Passthrough', '原样输入'),
     },
   ];
+
   const remote = state.remote_state;
   const available = canUseSession(state) && remote?.capabilities.remote_control === true;
   const currentMode = remote?.keymap_mode ?? 'uu_office';
@@ -68,9 +38,7 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
   const hasKeymapError =
     feedback &&
     !feedback.ok &&
-    (feedback.rejected_fields.some((f) =>
-      ['keymap_mode', 'keymap_paused'].includes(f),
-    ) ||
+    (feedback.rejected_fields.some((f) => ['keymap_mode', 'keymap_paused'].includes(f)) ||
       feedback.code === 'LICENSE_PRO_REQUIRED');
 
   const handleSelectMode = (mode: KeymapMode) => {
@@ -80,17 +48,17 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
   };
 
   return (
-    <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
-      {!available && <p role="status" className="pb-3 text-[var(--sd-text-secondary)]">
-        {t('Keymap controls require a confirmed session and host access.', '会话与权益确认后可调整键位。')}
-      </p>}
+    <div className="space-y-3 text-[13px]">
+      {!available && (
+        <p role="status" className="text-[13px] text-[var(--tone-ink-secondary)]">
+          {t('Keymap controls require a confirmed session and host access.', '会话与权益确认后可调整键位。')}
+        </p>
+      )}
+
       {remote && !remote.accessibility_granted && (
-        <div
-          className="mb-2.5 flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
-          style={{ background: 'rgba(217, 119, 6, 0.12)', color: 'var(--sd-warning)' }}
-        >
-          <AlertTriangle size={13} strokeWidth={1.75} className="shrink-0" />
-          <span>{t('Accessibility permission not granted on Mac yet — changes apply once enabled.', 'Mac 端尚未开启键盘顺手权限，设置将在授权后生效')}</span>
+        <div className="flex items-center gap-2 rounded-[var(--tone-radius-md)] border border-[var(--tone-warning-border)] bg-[var(--tone-warning-soft)] px-2.5 py-2 text-[12px] text-[var(--tone-warning-ink)]">
+          <AlertTriangle size={14} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+          <span>{t('Accessibility permission not granted on Mac yet.', 'Mac 端尚未开启辅助功能权限，授权后生效。')}</span>
         </div>
       )}
 
@@ -104,65 +72,61 @@ export function KeymapPanel({ state }: KeymapPanelProps) {
               type="button"
               disabled={!available}
               aria-pressed={available && active}
+              data-motion-pill="true"
               onClick={() => handleSelectMode(item.mode)}
-              className="w-full rounded-[6px] px-2.5 py-2 text-left transition-colors duration-100"
-              style={{
-                background: active ? 'var(--sd-accent-subtle)' : 'var(--sd-bg-subtle)',
-                border: active ? '1px solid var(--sd-accent)' : '1px solid transparent',
-              }}
+              className="sd-dock-menu-item tone-focus relative z-10 justify-between disabled:opacity-50"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className="font-medium"
-                  style={{ color: 'var(--sd-text-primary)' }}
+              {available && active && (
+                <motion.span
+                  layoutId="dock-keymap-mode"
+                  transition={{ type: 'spring', stiffness: 500, damping: 36 }}
+                  aria-hidden="true"
+                  className="sd-dock-active-pill pointer-events-none absolute inset-0 -z-10"
+                />
+              )}
+              <span className="min-w-0 truncate">{item.title}</span>
+              {locked ? (
+                <Lock size={13} strokeWidth={1.75} className="shrink-0 text-[var(--tone-warning-ink)]" aria-hidden="true" />
+              ) : available && active ? (
+                <motion.span
+                  initial={{ scale: 0.6, opacity: 0 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  transition={{ duration: 0.14 }}
+                  className="inline-flex shrink-0"
+                  aria-hidden="true"
                 >
-                  {item.title}
-                </span>
-                {locked && <Lock size={11} strokeWidth={1.75} style={{ color: 'var(--sd-warning)' }} />}
-              </div>
-              <p className="mt-0.5 text-[11px] leading-[15px]" style={{ color: 'var(--sd-text-secondary)' }}>
-                {item.subtitle}
-              </p>
+                  <Check size={14} strokeWidth={2} className="text-[var(--tone-ink)]" />
+                </motion.span>
+              ) : null}
             </button>
           );
         })}
       </div>
 
-      <div className="mt-3 space-y-2.5 pt-2.5" style={{ borderTop: '1px solid var(--sd-border-subtle)' }}>
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="font-medium">{t('Pause Keymap Remapping', '暂停键位转换')}</div>
-            <div className="text-[11px]" style={{ color: 'var(--sd-text-tertiary)' }}>{t('Shortcut Ctrl+Alt+P', '快捷键 Ctrl+Alt+P')}</div>
-          </div>
-          <MiniSwitch
-            disabled={!available}
-            checked={remote?.keymap_paused ?? false}
-            label={t('Pause Keymap Remapping', '暂停键位转换')}
-            onChange={(next) => sendRemoteControlUpdate({ keymap_paused: next })}
-          />
+      <div className="flex items-center justify-between gap-3 border-t border-[var(--tone-border)] pt-3">
+        <div>
+          <div className="font-medium text-[var(--tone-ink)]">{t('Pause Keymap Remapping', '暂停转换')}</div>
+          <div className="font-mono text-[12px] text-[var(--tone-ink-muted)]">Ctrl+Alt+P</div>
         </div>
-
-
+        <ToneSwitch
+          disabled={!available}
+          checked={remote?.keymap_paused ?? false}
+          label={t('Pause Keymap Remapping', '暂停转换')}
+          onCheckedChange={(next) => sendRemoteControlUpdate({ keymap_paused: next })}
+        />
       </div>
 
       {(localProHint || hasKeymapError) && (
-        <div
-          className="mt-3 flex items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
-          style={{ background: 'rgba(217, 119, 6, 0.12)', color: 'var(--sd-warning)' }}
-        >
-          <span className="truncate">
+        <div className="flex items-center justify-between gap-2 rounded-[var(--tone-radius-md)] border border-[var(--tone-warning-border)] bg-[var(--tone-warning-soft)] px-2.5 py-2 text-[12px] text-[var(--tone-warning-ink)]">
+          <span className="min-w-0 truncate">
             {hasKeymapError
               ? friendlyTransferError(feedback?.code, feedback?.message, lang)
               : t('The selected Mac does not allow Windows shortcuts.', '所选 Mac 暂未提供 Windows 办公快捷键。')}
           </span>
-          {(state.license.tier === 'expired' && feedback?.code === 'LICENSE_PRO_REQUIRED') && (
-            <button
-              type="button"
-              onClick={openSettingsWindow}
-              className="shrink-0 font-medium underline underline-offset-2"
-            >
+          {state.license.tier === 'expired' && feedback?.code === 'LICENSE_PRO_REQUIRED' && (
+            <ToneButton variant="link" size="xs" onClick={openSettingsWindow}>
               {t('Activate', '去激活')}
-            </button>
+            </ToneButton>
           )}
         </div>
       )}

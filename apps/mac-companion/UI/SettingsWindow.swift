@@ -81,51 +81,122 @@ private struct SettingsWindowView: View {
     let delegate: SunDeckAppDelegate
     @ObservedObject var navState: SettingsNavigationState
 
+    @Namespace private var sidebarNavNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var lang: SunDeckResolvedLanguage {
         model.languagePreference.resolve()
     }
 
+    private func t(_ en: String, zh: String) -> String {
+        SunDeckL10n.t(en, zh: zh, language: lang)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(model.hostName, systemImage: "macwindow")
-                        .font(.headline)
-                        .lineLimit(2)
-                        .help(model.hostName)
-                    Text(model.hostEntitlementLabel)
-                        .foregroundStyle(.secondary)
+            // Prototype A Native Split Sidebar (224pt)
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 10) {
+                    SDIconBadge(systemImage: "externaldrive.fill", solidBrand: true, size: 34)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.hostName)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(SDTheme.ink)
+                            .lineLimit(2)
+                        Text(model.hostEntitlementLabel)
+                            .font(.system(size: 12))
+                            .foregroundStyle(SDTheme.inkMuted)
+                            .lineLimit(1)
+                    }
                 }
-                .padding(.horizontal, 14)
+                .help(model.hostName)
 
-                List(SettingsTab.allCases, selection: $navState.selectedTab) { tab in
-                    Label(tab.title(language: lang), systemImage: tab.systemImage)
-                        .tag(tab)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(SettingsTab.allCases) { tab in
+                        let selected = navState.selectedTab == tab
+                        Button {
+                            withAnimation(reduceMotion ? nil : SDTheme.spring) {
+                                navState.selectedTab = tab
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .frame(width: 18)
+                                Text(tab.title(language: lang))
+                                    .font(.system(size: 13, weight: .medium))
+                                Spacer()
+                            }
+                            .foregroundStyle(selected ? SDTheme.ink : SDTheme.inkSecondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous)
+                                        .fill(SDTheme.surface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous)
+                                                .stroke(SDTheme.borderDefault, lineWidth: 1)
+                                        )
+                                        .shadow(color: SDTheme.shadowCard, radius: 3, y: 1)
+                                        .matchedGeometryEffect(id: "sidebar-active-tab", in: sidebarNavNamespace)
+                                }
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: SDTheme.radiusMd, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .listStyle(.sidebar)
-                .scrollContentBackground(.hidden)
+                .animation(reduceMotion ? nil : SDTheme.spring, value: navState.selectedTab)
+
+                Spacer(minLength: 8)
 
                 HostActivityView(model: model, delegate: delegate)
-                    .padding(.horizontal, 14)
             }
-            .padding(.vertical, 16)
-            .frame(width: 220)
-            .background(Color(nsColor: .underPageBackgroundColor))
-            Divider()
+            .padding(.horizontal, 14)
+            .padding(.vertical, 18)
+            .frame(width: 224)
+            .frame(maxHeight: .infinity)
+            .background(SDTheme.subtle)
+
+            Rectangle()
+                .fill(SDTheme.borderSubtle)
+                .frame(width: 1)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(navState.selectedTab.title(language: lang))
-                        .font(.title2.weight(.semibold))
+                    Text(detailTitle)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(SDTheme.ink)
                         .accessibilityAddTraits(.isHeader)
                     detailContent
                 }
-                .padding(20)
+                .padding(22)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .id(navState.selectedTab)
             .background(SDTheme.canvas)
         }
         .frame(minWidth: 680, minHeight: 500)
+    }
+
+    private var detailTitle: String {
+        guard navState.selectedTab == .general else {
+            return navState.selectedTab.title(language: lang)
+        }
+        if model.syncState.remoteDataPaused || (model.shouldCheckVideo && !model.showsVideoActivity) {
+            return t("Confirm remote picture status", zh: "请确认远程画面状态")
+        }
+        if model.licenseState.trialState.isExpired {
+            return t("Trial ended", zh: "试用已结束")
+        }
+        if model.showsVideoActivity {
+            return t("Remote session active", zh: "远程工作中")
+        }
+        if model.syncState.pairedClients.isEmpty && model.diagnostics.configAudit.recognizedDevices.isEmpty {
+            return t("Connect your first device", zh: "连接第一台设备")
+        }
+        return t("This Mac is ready", zh: "这台 Mac 已就绪")
     }
 
     @ViewBuilder
@@ -139,9 +210,14 @@ private struct SettingsWindowView: View {
             MacPreferencesView(model: model, delegate: delegate)
         case .license:
             LicenseSettingsView(model: model, delegate: delegate)
-            DisclosureGroup(SunDeckL10n.t("Advanced & Diagnostics", zh: "高级与诊断", language: lang)) {
-                AdvancedDiagnosticsSettingsView(model: model, delegate: delegate)
-                    .padding(.top, 8)
+            SDSurfaceGroup {
+                DisclosureGroup(t("Advanced & Diagnostics", zh: "高级与诊断")) {
+                    AdvancedDiagnosticsSettingsView(model: model, delegate: delegate)
+                        .padding(.top, 10)
+                }
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(SDTheme.ink)
+                .padding(14)
             }
         }
     }
@@ -157,114 +233,127 @@ private struct MacPreferencesView: View {
     private func t(_ en: String, zh: String) -> String { SunDeckL10n.t(en, zh: zh, language: lang) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             SDSurfaceGroup {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Language", zh: "界面语言"))
-                            .font(.system(size: 13, weight: .medium))
-                        Text(t("Follow macOS system language or choose English / Chinese", zh: "默认跟随系统语言，也可手动指定英文或中文"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Picker(t("Language", zh: "界面语言"), selection: Binding(
-                        get: { model.languagePreference },
-                        set: { delegate.setLanguagePreference($0) }
-                    )) {
-                        ForEach(SunDeckLanguagePreference.allCases) { pref in
-                            Text(pref == .system ? t("System", zh: "跟随系统") : pref.displayLabel).tag(pref)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                }
-                .padding(14)
-
-                SDDivider()
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Appearance", zh: "外观"))
-                            .font(.system(size: 13, weight: .medium))
-                        Text(t("Follow macOS appearance or lock to Light / Dark", zh: "自动跟随系统或指定浅色/深色外观"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Picker(t("Appearance", zh: "外观"), selection: Binding(
-                        get: { model.appearancePreference },
-                        set: { delegate.setAppearancePreference($0) }
-                    )) {
-                        ForEach(SunDeckAppearancePreference.allCases) { pref in
-                            Text(appearanceLabel(pref)).tag(pref)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                }
-                .padding(14)
-
-                SDDivider()
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Launch at Login", zh: "登录时自动启动"))
-                            .font(.system(size: 13, weight: .medium))
-                        Text(t("Run silently in the menu bar so your Mac is always ready", zh: "开机后在菜单栏静默运行，随时接受远程连接"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle(t("Launch at Login", zh: "登录时启动"), isOn: Binding(
+                preferenceSwitchRow(
+                    title: t("Launch at Login", zh: "登录时启动"),
+                    subtitle: t("Start SunDeck silently in the menu bar", zh: "开机后在菜单栏静默运行"),
+                    isOn: Binding(
                         get: { model.launchAtLoginEnabled },
                         set: { delegate.setLaunchAtLogin($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
+                    )
+                )
+
+                SDDivider()
+
+                preferenceSwitchRow(
+                    title: t("Keep awake when idle", zh: "空闲时保持唤醒"),
+                    subtitle: t("Keep the Mac awake between sessions (uses more power)", zh: "两次会话之间保持唤醒（可能增加耗电）"),
+                    isOn: Binding(
+                        get: { model.powerState.idleKeepAwakeEnabled },
+                        set: { _ in delegate.toggleIdleKeepAwake() }
+                    )
+                )
+
+                SDDivider()
+
+                preferenceSwitchRow(
+                    title: t("Keep Ctrl in terminals", zh: "终端保留 Ctrl"),
+                    subtitle: t("Preserve Ctrl+C interrupt shortcuts inside terminal apps", zh: "在终端应用中保留 Ctrl+C 中断命令"),
+                    isOn: Binding(
+                        get: { model.inputState.terminalBypassEnabled },
+                        set: { _ in delegate.toggleTerminalBypass() }
+                    ),
+                    disabled: !model.licenseState.entitlements.keymapEnabled
+                )
+
+                SDDivider()
+
+                preferenceSwitchRow(
+                    title: t("Keep the remote pointer visible", zh: "远程指针可见性保护"),
+                    subtitle: t("Help restore the macOS pointer after typing ends", zh: "输入结束后帮助恢复远程鼠标指针"),
+                    isOn: Binding(
+                        get: { model.inputState.cursorGuardEnabled },
+                        set: { _ in delegate.toggleCursorGuard() }
+                    ),
+                    disabled: !model.licenseState.entitlements.keymapEnabled
+                )
+
+                SDDivider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t("Language", zh: "界面语言"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(SDTheme.ink)
+                        Text(t("Follow macOS or choose English / Chinese", zh: "跟随系统语言或手动指定英文 / 中文"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(SDTheme.inkSecondary)
+                    }
+                    Spacer()
+                    SDToneSegmentedPicker(
+                        selection: Binding(
+                            get: { model.languagePreference },
+                            set: { delegate.setLanguagePreference($0) }
+                        ),
+                        options: SunDeckLanguagePreference.allCases
+                    ) { pref in
+                        pref == .system ? t("System", zh: "跟随系统") : pref.displayLabel
+                    }
                 }
                 .padding(14)
 
                 SDDivider()
 
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Keep awake when idle", zh: "空闲时保持唤醒"))
-                            .font(.system(size: 13, weight: .medium))
-                        Text(t("Keep the system awake between sessions", zh: "两次会话之间保持系统唤醒"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t("Appearance", zh: "外观"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(SDTheme.ink)
+                        Text(t("Follow macOS appearance or choose Light / Dark", zh: "跟随系统或固定浅色 / 深色外观"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(SDTheme.inkSecondary)
                     }
                     Spacer()
-                    Toggle(t("Keep awake when idle", zh: "空闲时保持唤醒"), isOn: Binding(
-                        get: { model.powerState.idleKeepAwakeEnabled },
-                        set: { _ in delegate.toggleIdleKeepAwake() }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
+                    SDToneSegmentedPicker(
+                        selection: Binding(
+                            get: { model.appearancePreference },
+                            set: { delegate.setAppearancePreference($0) }
+                        ),
+                        options: SunDeckAppearancePreference.allCases
+                    ) { pref in
+                        appearanceLabel(pref)
+                    }
                 }
                 .padding(14)
             }
 
-            SDSurfaceGroup {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(t("Keep Ctrl in terminals", zh: "终端保留 Ctrl"), isOn: Binding(
-                        get: { model.inputState.terminalBypassEnabled },
-                        set: { _ in delegate.toggleTerminalBypass() }
-                    ))
-                    Toggle(t("Keep the remote pointer visible", zh: "远程指针可见性保护"), isOn: Binding(
-                        get: { model.inputState.cursorGuardEnabled },
-                        set: { _ in delegate.toggleCursorGuard() }
-                    ))
-                }
-                .toggleStyle(.switch)
-                .disabled(!model.licenseState.entitlements.keymapEnabled)
-                .padding(14)
-            }
             RemoteShortcutHint(language: lang)
         }
+    }
+
+    private func preferenceSwitchRow(
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        disabled: Bool = false
+    ) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(SDTheme.ink)
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SDTheme.inkSecondary)
+            }
+            Spacer()
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(SDToneToggleStyle())
+                .disabled(disabled)
+        }
+        .padding(14)
     }
 
     private func appearanceLabel(_ pref: SunDeckAppearancePreference) -> String {
@@ -316,26 +405,33 @@ private struct PairingSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(t(
-                "Manage companion permissions and Sunshine screen pairing separately.",
-                zh: "分别管理伴侣权限和 Sunshine 画面配对。"
-            ))
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Text(t(
+                    "Manage companion permissions and Sunshine screen pairing separately.",
+                    zh: "画面配对与伴侣访问可分别管理。"
+                ))
+                .font(.system(size: 13))
+                .foregroundStyle(SDTheme.inkSecondary)
+                Spacer()
+                Button(t("Add device", zh: "添加设备")) {
+                    pairingDevice = .windows
+                    addingDevice = true
+                }
+                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(t("Authorized SunDeck Companions", zh: "已授权的 SunDeck 伴侣"))
                         .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SDTheme.ink)
                     Spacer()
                     Button(t("Refresh", zh: "刷新")) {
                         delegate.refreshDiagnostics()
                         delegate.refreshSyncState()
                         refreshSunshineClientsIfNeeded(force: true)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(SDTheme.accent)
+                    .buttonStyle(SDToneButtonStyle(role: .ghost, compact: true))
                 }
 
                 let companions = model.syncState.pairedClients
@@ -347,9 +443,13 @@ private struct PairingSettingsView: View {
                             if index > 0 { SDDivider() }
                             let online = model.syncState.connectedClientIds.contains(client.id)
                             pairedDeviceRow(
-                                name: client.clientName, id: client.id,
+                                icon: "laptopcomputer",
+                                name: client.clientName,
+                                id: client.id,
                                 status: online ? t("Connected", zh: "已连接") : t("Offline", zh: "离线"),
-                                action: t("Revoke Access", zh: "撤销授权"), removal: .companion(client))
+                                action: t("Revoke Access", zh: "撤销授权"),
+                                removal: .companion(client)
+                            )
                         }
                     }
                 }
@@ -358,6 +458,7 @@ private struct PairingSettingsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(t("Sunshine Screen Pairings", zh: "Sunshine 画面配对"))
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
 
                 if sunshineDevices.isEmpty {
                     noDevices(t("No Moonlight pairings found.", zh: "尚未找到 Moonlight 画面配对。"))
@@ -366,68 +467,112 @@ private struct PairingSettingsView: View {
                         ForEach(Array(sunshineDevices.enumerated()), id: \.offset) { index, device in
                             if index > 0 { SDDivider() }
                             pairedDeviceRow(
-                                name: device.name, id: device.uuid,
-                                status: t("Moonlight", zh: "Moonlight"),
+                                icon: "display",
+                                name: device.name,
+                                id: device.uuid,
+                                status: "Moonlight",
                                 action: t("Remove Pairing", zh: "移除配对"),
-                                removal: device.uuid.map { .moonlight(name: device.name, id: $0) })
+                                removal: device.uuid.map { .moonlight(name: device.name, id: $0) }
+                            )
                         }
                     }
                 }
 
                 if let deviceActionFeedback {
                     Text(deviceActionFeedback)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SDTheme.inkSecondary)
                 }
             }
 
             SharedFolderSettingsView(model: model, delegate: delegate)
 
-            Button(t("Add device…", zh: "添加设备…")) {
-                pairingDevice = .windows
-                addingDevice = true
-            }
-            Button(t("Approve Moonlight code…", zh: "审批 Moonlight 配对码…")) {
-                pairingDevice = .iPad
-                addingDevice = true
+            SDSurfaceGroup {
+                Toggle(isOn: Binding(
+                    get: { model.syncState.clipboardSyncEnabled },
+                    set: { enabled in
+                        if enabled != model.syncState.clipboardSyncEnabled {
+                            delegate.toggleClipboardSync()
+                        }
+                    }
+                )) {
+                    HStack(spacing: 12) {
+                        SDIconBadge(systemImage: "clipboard")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(t("Allow clipboard sync on this Mac", zh: "此 Mac 允许剪贴板同步"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(SDTheme.ink)
+                            Text(model.syncState.remoteDataPaused
+                                ? t("Remote data is paused. Clipboard sync is unavailable.", zh: "远程数据已暂停，剪贴板暂不传输。")
+                                : t("Sync the clipboard with the active controller.", zh: "与当前控制端同步剪贴板内容。"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SDTheme.inkSecondary)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                }
+                .toggleStyle(SDToneToggleStyle())
+                .disabled(!model.syncState.isListening)
+                .padding(14)
             }
 
             SDSurfaceGroup {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(t("Lock Mac after a stream ends", zh: "画面结束时锁定 Mac"))
-                        .font(.callout.weight(.semibold))
-                    Text(t(
-                        "Unavailable until this host can verify the last stream ended normally.",
-                        zh: "此基座能确认最后一路串流正常结束后，才可使用自动锁屏。"
-                    ))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    if model.syncState.remoteDataPaused {
-                        Button(t("Resume remote data", zh: "恢复远程数据")) { delegate.resumeRemoteData() }
+                HStack(spacing: 12) {
+                    SDIconBadge(systemImage: "lock")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t("Lock Mac after a stream ends", zh: "画面结束时锁定 Mac"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(SDTheme.ink)
+                        Text(t(
+                            "Unavailable in this version. Lock this Mac manually if needed.",
+                            zh: "当前版本暂不支持自动锁屏，需要时请手动锁定 Mac。"
+                        ))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SDTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
+                    Spacer(minLength: 8)
                 }
-                .padding(12)
+                .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+
+            Text(t(
+                "In Moonlight: Ctrl+Alt+K switches keymap, Ctrl+Alt+P pauses.",
+                zh: "直连时 Ctrl+Alt+K 切换键位，Ctrl+Alt+P 暂停。"
+            ))
+            .font(.system(size: 12))
+            .foregroundStyle(SDTheme.inkMuted)
         }
         .sheet(isPresented: $addingDevice) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(t("Add device", zh: "添加设备")).font(.title2.weight(.semibold))
-                    ConnectionDevicePicker(device: $pairingDevice, language: lang)
-                    if pairingDevice == .windows {
-                        WindowsPairingCodeView(model: model, delegate: delegate)
-                    } else {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(t("Add device", zh: "添加设备"))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
+                ConnectionDevicePicker(device: $pairingDevice, language: lang)
+                if pairingDevice == .windows {
+                    WindowsPairingCodeView(model: model, delegate: delegate)
+                    DisclosureGroup(t("Moonlight showing a four-digit code?", zh: "Moonlight 显示了四位码？")) {
                         SunshinePinApprovalCard(model: model, delegate: delegate, compact: true, focusesPIN: true) {
                             refreshSunshineClientsIfNeeded(force: true)
                         }
                     }
+                } else {
+                    SunshinePinApprovalCard(model: model, delegate: delegate, compact: true, focusesPIN: true) {
+                        refreshSunshineClientsIfNeeded(force: true)
+                    }
+                }
+                HStack {
+                    Spacer()
                     Button(t("Done", zh: "完成")) { addingDevice = false }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary))
                         .keyboardShortcut(.cancelAction)
                 }
-                .padding(18)
-                .frame(width: 450)
             }
+            .padding(20)
+            .frame(width: 460)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(SDTheme.canvas)
         }
         .alert(t("Remove Device Access?", zh: "移除此设备的访问权限？"), isPresented: Binding(
             get: { pendingRemoval != nil },
@@ -452,39 +597,45 @@ private struct PairingSettingsView: View {
     private func noDevices(_ message: String) -> some View {
         SDSurfaceGroup {
             Text(message)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 13))
+                .foregroundStyle(SDTheme.inkSecondary)
                 .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func pairedDeviceRow(
-        name: String, id: String?, status: String, action: String, removal: DeviceRemoval?
+        icon: String,
+        name: String,
+        id: String?,
+        status: String,
+        action: String,
+        removal: DeviceRemoval?
     ) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
+            SDIconBadge(systemImage: icon)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(SDTheme.ink)
                 Text(status)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SDTheme.inkSecondary)
                 if let id {
                     Text(id)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(SDTheme.inkMuted)
                         .textSelection(.enabled)
                 }
             }
             Spacer()
             if let removal {
                 Button(action) { pendingRemoval = removal }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(SDTheme.danger)
+                    .buttonStyle(SDToneButtonStyle(role: .destructive, compact: true))
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 11)
     }
 
     private func removalNotice(_ removal: DeviceRemoval) -> String {
@@ -493,11 +644,13 @@ private struct PairingSettingsView: View {
         case .companion:
             impact = t(
                 "Disconnects this companion and stops its file and clipboard access. Sunshine screen pairing stays available.",
-                zh: "将断开此伴侣并停止其文件及剪贴板访问。Sunshine 画面配对仍可使用。")
+                zh: "将断开此伴侣并停止其文件及剪贴板访问。Sunshine 画面配对仍可使用。"
+            )
         case .moonlight:
             impact = t(
                 "Removes Sunshine authorization for this Moonlight device. SunDeck companion authorization stays available.",
-                zh: "将移除此 Moonlight 设备的 Sunshine 画面配对。SunDeck 伴侣授权仍可使用。")
+                zh: "将移除此 Moonlight 设备的 Sunshine 画面配对。SunDeck 伴侣授权仍可使用。"
+            )
         }
         return "\(removal.name)\n\(removal.id)\n\n\(impact)"
     }
@@ -537,7 +690,6 @@ private struct PairingSettingsView: View {
             }
         }
     }
-
 }
 
 // MARK: - License and diagnostics
@@ -563,43 +715,85 @@ private struct LicenseSettingsView: View {
     }
 
     var body: some View {
-        SDSurfaceGroup {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                Label(model.hostEntitlementLabel, systemImage: "checkmark.seal")
-                    .font(.headline)
+                SDIconBadge(systemImage: "checkmark.seal.fill", solidBrand: model.licenseState.isPro, size: 36)
+
+                Text(model.hostEntitlementLabel)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(SDTheme.ink)
+
+                if model.licenseState.isPro && model.licenseState.payload?.isPerpetual != false {
+                    Text(t(
+                        "Perpetual license stored on this Mac · works with multiple Windows, iPad, and Mac controllers.",
+                        zh: "本机永久授权 · 可使用多台控制设备。"
+                    ))
+                    .font(.system(size: 13))
+                    .foregroundStyle(SDTheme.inkSecondary)
+                } else {
+                    Text(t(
+                        "License is stored on this Mac. The Windows controller companion is free.",
+                        zh: "授权保存在这台 Mac，Windows 控制伴侣免费。"
+                    ))
+                    .font(.system(size: 13))
+                    .foregroundStyle(SDTheme.inkSecondary)
+                }
 
                 if let expiresAt {
                     Text(model.licenseState.trialState.isExpired
-                         ? t("Expired on \(expiresAt.formatted())", zh: "已于 \(expiresAt.formatted()) 到期")
-                         : t("Valid until \(expiresAt.formatted())", zh: "有效期至 \(expiresAt.formatted())"))
-                        .foregroundStyle(.secondary)
+                        ? t("Expired on \(expiresAt.formatted())", zh: "已于 \(expiresAt.formatted()) 到期")
+                        : t("Valid until \(expiresAt.formatted())", zh: "有效期至 \(expiresAt.formatted())"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(SDTheme.inkMuted)
                 }
 
                 if model.licenseState.trialState.isExpired {
                     Text(t(
-                        "Pairings are still available. Activate this Mac here or from its paired Windows controller. Sunshine’s existing video route remains available.",
-                        zh: "配对仍可使用。可在此处或通过已配对的 Windows 控制伴侣激活这台 Mac。Sunshine 原有的画面连接仍可使用。"
+                        "Pairings remain available. Activate this Mac here or from a paired Windows controller. Moonlight’s native video route stays available.",
+                        zh: "配对仍可使用。可在此处或通过已配对的 Windows 控制伴侣激活这台 Mac。Sunshine 原有画面连接仍可使用。"
                     ))
-                    .font(.callout)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(SDTheme.inkSecondary)
                 }
 
                 if !model.licenseState.isPro {
-                    Link(t("Get Host Pro", zh: "购买 Host Pro"), destination: URL(string: "https://sundeck.app")!)
-                    DisclosureGroup(t("I have an activation code", zh: "我已有激活码"), isExpanded: $showActivation) {
-                        SecureField(t("Paste activation code", zh: "粘贴激活码"), text: $licenseInput)
-                            .textFieldStyle(.roundedBorder)
-                            .padding(.vertical, 6)
-                            .onSubmit(activate)
-                        Button(t("Activate this Mac", zh: "激活这台 Mac"), action: activate)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(licenseInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    HStack(spacing: 12) {
+                        Link(t("Get Host Pro", zh: "购买 Host Pro"), destination: URL(string: "https://sundeck.app")!)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SDTheme.ink)
+                            .underline()
                     }
+                    DisclosureGroup(t("I have an activation code", zh: "我已有激活码"), isExpanded: $showActivation) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            SecureField(t("Paste activation code", zh: "粘贴激活码"), text: $licenseInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 13, design: .monospaced))
+                                .padding(.top, 6)
+                                .onSubmit(activate)
+                            Button(t("Activate this Mac", zh: "激活这台 Mac"), action: activate)
+                                .buttonStyle(SDToneButtonStyle(role: .primary))
+                                .disabled(licenseInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SDTheme.ink)
                 }
 
-                if let feedback { Text(feedback).font(.callout) }
+                if let feedback {
+                    Text(feedback)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(SDTheme.ink)
+                }
             }
-            .padding(16)
+            .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SDTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: SDTheme.radiusLg, style: .continuous)
+                    .stroke(SDTheme.borderSubtle, lineWidth: 1)
+            )
+            .shadow(color: SDTheme.shadowCard, radius: 6, y: 2)
         }
     }
 
@@ -633,42 +827,44 @@ private struct AdvancedDiagnosticsSettingsView: View {
     private func t(_ en: String, zh: String) -> String { SunDeckL10n.t(en, zh: zh, language: lang) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("SunDeck \(SunDeckVersion.current)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(SDTheme.inkMuted)
                 Spacer()
-                Button(t("Resume setup…", zh: "继续配置向导…")) { delegate.openOnboardingWindow() }
-                    .controlSize(.small)
+                Button(t("Resume setup…", zh: "继续配置向导…")) {
+                    delegate.openOnboardingWindow()
+                }
+                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
             }
 
-            SDSurfaceGroup {
+            VStack(alignment: .leading, spacing: 0) {
                 DisclosureGroup(t("Network Service & Certificate Fingerprint", zh: "网络服务与证书指纹"), isExpanded: $showNetworkDetails) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text(t("Sync Port", zh: "同步端口"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SDTheme.inkSecondary)
                             Spacer()
                             Text("\(model.syncState.listenPort)")
-                                .font(.system(size: 12, design: .monospaced))
+                                .font(.system(size: 12.5, design: .monospaced))
                             Button(t("Switch to \(SyncProtocolConstants.fallbackPort)", zh: "切换备用 \(SyncProtocolConstants.fallbackPort)")) {
                                 let target: UInt16 = model.syncState.listenPort == SyncProtocolConstants.defaultPort
                                     ? SyncProtocolConstants.fallbackPort
                                     : SyncProtocolConstants.defaultPort
                                 delegate.changeSyncPort(target)
                             }
-                            .controlSize(.mini)
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("TLS Certificate Fingerprint (SHA-256)", zh: "TLS 证书指纹 (SHA-256)"))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12))
+                                .foregroundStyle(SDTheme.inkSecondary)
                             HStack {
                                 Text(model.syncState.certSHA256)
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Spacer()
@@ -677,19 +873,19 @@ private struct AdvancedDiagnosticsSettingsView: View {
                                     NSPasteboard.general.setString(model.syncState.certSHA256, forType: .string)
                                     actionFeedback = t("Certificate fingerprint copied.", zh: "已复制证书指纹。")
                                 }
-                                .controlSize(.mini)
+                                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                             }
                         }
 
                         if !model.syncState.candidateAddresses.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(t("Available Local Addresses", zh: "本机可用地址"))
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(SDTheme.inkSecondary)
                                 ForEach(model.syncState.candidateAddresses) { addr in
                                     Text("\(addr.interfaceName) · \(addr.address) (\(addr.kind.displayLabel))")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(SDTheme.inkMuted)
                                 }
                             }
                         }
@@ -697,7 +893,7 @@ private struct AdvancedDiagnosticsSettingsView: View {
                     .padding(.top, 10)
                 }
                 .font(.system(size: 13, weight: .medium))
-                .padding(14)
+                .padding(.vertical, 10)
 
                 SDDivider()
 
@@ -705,23 +901,23 @@ private struct AdvancedDiagnosticsSettingsView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text(t("Installed Version", zh: "当前版本"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SDTheme.inkSecondary)
                             Spacer()
                             Text(model.diagnostics.sunshine.detectedVersion ?? (model.diagnostics.sunshine.installed
                                 ? t("Detected (version unknown)", zh: "已安装（版本未知）")
                                 : t("Not installed", zh: "未安装")))
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                         }
 
                         HStack {
                             Text("ping_timeout")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundStyle(SDTheme.inkSecondary)
                             Spacer()
                             Text(model.diagnostics.configAudit.currentPingTimeout.map { "\($0) ms" }
-                                ?? t("Not set (apply preset for \(SunshineConfigManager.recommendedPingTimeoutMs) ms)", zh: "未设置（应用预设将写入 \(SunshineConfigManager.recommendedPingTimeoutMs) ms）"))
-                                .font(.system(size: 11.5, design: .monospaced))
+                                ?? t("Not set (preset: \(SunshineConfigManager.recommendedPingTimeoutMs) ms)", zh: "未设置（预设 \(SunshineConfigManager.recommendedPingTimeoutMs) ms）"))
+                                .font(.system(size: 12, design: .monospaced))
                         }
 
                         if let hint = SunshineVersionAdvisor.evaluateUpdateHint(
@@ -735,37 +931,41 @@ private struct AdvancedDiagnosticsSettingsView: View {
                                     "Official Sunshine v\(version) is up to date for IPv6 and weak-network streaming.",
                                     zh: "官方 Sunshine v\(version) 已适配 IPv6 与弱网抗断流。"
                                 ))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(SDTheme.success)
+                                .font(.system(size: 12))
+                                .foregroundStyle(SDTheme.successInk)
                             case .updateRecommended(_, let message, let releaseURL),
                                  .checkRecommended(let message, let releaseURL):
                                 Text(message)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(SDTheme.inkSecondary)
                                 Button(t("Open Official Sunshine Releases", zh: "打开官方 Sunshine 发布页")) {
                                     NSWorkspace.shared.open(releaseURL)
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                             }
                         }
                     }
                     .padding(.top, 10)
                 }
                 .font(.system(size: 13, weight: .medium))
-                .padding(14)
+                .padding(.vertical, 10)
 
                 SDDivider()
 
                 DisclosureGroup(t("Maintenance, Config Rollback & Logs", zh: "维护、配置回滚与日志"), isExpanded: $showMaintenance) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Button(t("Restart setup from the beginning…", zh: "从头打开配置向导…")) {
-                            delegate.openOnboardingWindow(initialStep: .intent)
-                        }
+                        HStack(spacing: 8) {
+                            Button(t("Restart setup…", zh: "重开向导…")) {
+                                delegate.openOnboardingWindow(initialStep: .intent)
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
 
-                        Button(t("Restore Sunshine configuration…", zh: "恢复 Sunshine 配置…")) {
-                            confirmRestore = true
+                            Button(t("Restore Sunshine config…", zh: "恢复配置…")) {
+                                confirmRestore = true
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                            .disabled(!model.diagnostics.configAudit.backupExists)
                         }
-                        .disabled(!model.diagnostics.configAudit.backupExists)
                         .alert(t("Restore the Sunshine backup?", zh: "恢复 Sunshine 备份？"), isPresented: $confirmRestore) {
                             Button(t("Cancel", zh: "取消"), role: .cancel) {}
                             Button(t("Restore", zh: "恢复"), role: .destructive) {
@@ -783,34 +983,42 @@ private struct AdvancedDiagnosticsSettingsView: View {
                             ))
                         }
 
-                        Button(t("Reset virtual display…", zh: "重置虚拟屏…")) { confirmReset = true }
-                            .disabled(model.displayState.activeDisplayId == nil)
-                            .alert(t("Reset the virtual display?", zh: "重置虚拟屏？"), isPresented: $confirmReset) {
-                                Button(t("Cancel", zh: "取消"), role: .cancel) {}
-                                Button(t("Reset", zh: "重置"), role: .destructive) {
-                                    delegate.destroyVirtualDisplay()
-                                    actionFeedback = t("Display reset requested. Check the picture on your client.", zh: "已请求重置显示。请在客户端检查画面。")
+                        HStack(spacing: 8) {
+                            Button(t("Reset virtual display…", zh: "重置虚拟屏…")) { confirmReset = true }
+                                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                                .disabled(model.displayState.activeDisplayId == nil)
+                                .alert(t("Reset the virtual display?", zh: "重置虚拟屏？"), isPresented: $confirmReset) {
+                                    Button(t("Cancel", zh: "取消"), role: .cancel) {}
+                                    Button(t("Reset", zh: "重置"), role: .destructive) {
+                                        delegate.destroyVirtualDisplay()
+                                        actionFeedback = t("Display reset requested. Check the picture on your client.", zh: "已请求重置显示。请在客户端检查画面。")
+                                    }
+                                } message: {
+                                    Text(t("The current picture may be interrupted.", zh: "当前画面可能会中断。"))
                                 }
-                            } message: {
-                                Text(t("The current picture may be interrupted.", zh: "当前画面可能会中断。"))
-                            }
 
-                        Button(t("Restart keymap engine", zh: "重启键盘引擎")) {
-                            delegate.retryInputInterceptor()
-                            actionFeedback = t("Keymap engine restart requested.", zh: "已请求重启键盘引擎。")
+                            Button(t("Restart keymap", zh: "重启键盘引擎")) {
+                                delegate.retryInputInterceptor()
+                                actionFeedback = t("Keymap engine restart requested.", zh: "已请求重启键盘引擎。")
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+
+                            Button(t("Redacted logs…", zh: "脱敏日志…")) {
+                                delegate.openHostHelp(.logs)
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                         }
-                        Button(t("Preview redacted logs…", zh: "预览脱敏日志…")) { delegate.openHostHelp(.logs) }
                     }
                     .padding(.top, 10)
                 }
                 .font(.system(size: 13, weight: .medium))
-                .padding(14)
+                .padding(.vertical, 10)
             }
 
             if let actionFeedback {
                 Text(actionFeedback)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(SDTheme.inkSecondary)
             }
         }
     }

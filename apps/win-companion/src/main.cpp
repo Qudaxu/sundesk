@@ -119,6 +119,17 @@ struct AppContext {
     unsigned openDashboardRequest = 0;
     std::string themePreference;
     bool onboardingCompleted = false;
+    nlohmann::json pictureChecks = nlohmann::json::object();
+    DWORD streamPid = 0;
+    HWND streamWindow = nullptr;
+    [[nodiscard]] HWND MatchedStream(bool allowOfflineReturn = false) const {
+        const bool confirmed = companionSessionStatus == "confirmed" && syncState == "connected";
+        const bool offline = allowOfflineReturn && syncState != "connected" &&
+                             picturePreviouslyConfirmed && companionSessionStatus == "unknown";
+        if ((!confirmed && !offline) || !streamWindow || activeStreamRoute.empty() ||
+            sundeck::sync::JsonBool(remoteState, "remote_data_paused", false)) return nullptr;
+        return sundeck::win::UniqueStreamWindow(streamPid) == streamWindow ? streamWindow : nullptr;
+    }
     std::optional<bool> onboardingSunshineReachable;
     bool onboardingProbeInFlight = false;
     std::thread onboardingProbeWorker;
@@ -524,7 +535,11 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
             const auto sourcePath = JsonString(source, "path");
             const auto destinationPath = JsonString(destination, "path");
             const auto& entries = selection.at("entries");
-            if (!entries.is_array() || entries.empty() || entries.size() > 128 ||
+            if (entries.is_array() && entries.size() > 128) {
+                TransferReply(ctx, requestId, nullptr, "SELECTION_TOO_LARGE");
+                return;
+            }
+            if (!entries.is_array() || entries.empty() ||
                 (!sourcePath.empty() && !IsFsPath(sourcePath)) ||
                 (!destinationPath.empty() && !IsFsPath(destinationPath)))
                 throw SyncError("FS_PATH_FORBIDDEN", "Review file selection.");
@@ -577,16 +592,36 @@ void HandleTransferCommand(AppContext& ctx, const nlohmann::json& message) {
         } else if (type == "transfer_reveal") {
             applied = false;
             for (const auto& item : queue.Snapshot()) {
-                if (item.job.id == id && item.job.serverId == ctx.activeDeviceId &&
-                    item.state == TransferState::Completed && item.result && item.result->localPath) {
-                    sundeck::win::RevealFileInExplorer(*item.result->localPath);
-                    applied = true;
-                    break;
+                if (item.job.id != id || item.job.serverId != ctx.activeDeviceId ||
+                    item.state != TransferState::Completed || !item.result) continue;
+                const auto& job = item.job;
+                if (job.direction == TransferDirection::Upload) {
+                    if (JsonString(message, "scope") != std::to_string(ctx.transferEpoch.load()) ||
+                        !ctx.transferHostVerified || CurrentTransferAccess(ctx) != TransferAccess::Available)
+                        throw SyncError("FS_PATH_FORBIDDEN", "The shared folder changed.");
+                    TransferReply(ctx, requestId, {{"side", "remote"}, {"rootId", job.remoteRoot},
+                                                   {"path", item.result->remotePath}});
+                    return;
                 }
+                if (!item.result->localPath) break;
+                const auto& saved = *item.result->localPath;
+                const auto directory = LocalFsOpenDirectory(job.localRoot, job.localPath);
+                if (directory.path() / saved.filename() != saved) break;
+                const auto relative = JoinPath(job.localPath, Utf8FromPath(saved.filename()));
+                const bool opened = sundeck::win::RevealFileInExplorer(saved);
+                TransferReply(ctx, requestId, {{"side", "local"}, {"rootId", job.localRoot},
+                                               {"path", relative}, {"explorerOpened", opened}});
+                return;
             }
         } else if (type == "transfer_recover") {
-            if (JsonString(message, "action") == "activation") ++ctx.openLicenseRequest;
-            OpenSettingsNow(ctx);
+            if (JsonString(message, "action") == "activation") {
+                ++ctx.openLicenseRequest;
+                OpenSettingsNow(ctx);
+            } else if (ctx.syncState != "connected") {
+                ctx.sync->CheckConnection();
+            } else if (!ctx.transferAuthorized) {
+                NotifyTransferScopeChanged(ctx);
+            }
             RefreshUi(ctx);
         } else {
             applied = false;
@@ -635,7 +670,8 @@ void RefreshTransferJobs(AppContext& ctx) {
         const auto destination = destinationPath.empty() ? destinationRoot : JoinPath(destinationRoot, destinationPath);
         jobs.push_back({{"id", item.job.id}, {"state", status}, {"source", source}, {"destination", destination},
                         {"transferred", item.transferredBytes}, {"size", item.job.sizeBytes}, {"code", item.errorCode},
-                        {"canReveal", item.state == TransferState::Completed && item.result && item.result->localPath.has_value()}});
+                        {"canReveal", item.state == TransferState::Completed && item.result &&
+                            (upload ? !item.result->remotePath.empty() : item.result->localPath.has_value())}});
         if (item.state == TransferState::Conflict) {
             nlohmann::json review{{"number", item.reviewNumber}, {"sourceModifiedAt", item.job.sourceModifiedAt},
                                   {"batchEligible", item.batchEligible},
@@ -722,6 +758,9 @@ nlohmann::json AppContext::BuildStateJson() const {
         monitorMetrics, CurrentPresetOptions(*this), gpuCapability, CurrentRouteTier(*this));
     return {{"paired", paired}, {"server_name", serverName}, {"host", host}, {"port", port},
             {"onboarding_completed", onboardingCompleted},
+            {"picture_checked", pictureChecks.contains(activeDeviceId)},
+            {"can_end_stream", MatchedStream() != nullptr},
+            {"device_switch_blocked", deviceChanging || streamLaunching || moonlightStreaming || fileTransferTaskCount > 0},
             {"cert_sha256", certSha256}, {"client_id", clientId}, {"sync_state", syncState},
             {"rtt_ms", rttMs ? nlohmann::json(*rttMs) : nlohmann::json(nullptr)},
             {"last_error", lastError}, {"last_error_code", lastErrorCode},
@@ -813,6 +852,7 @@ bool SaveSettings(const AppContext& ctx) {
                                   {"moonlight_path", PathToUtf8(ctx.moonlightPath)},
                                   {"moonlight_optimized", ctx.moonlightOptimized},
                                   {"onboarding_completed", ctx.onboardingCompleted},
+                                  {"picture_checks", ctx.pictureChecks},
                                   {"quality_preset", ctx.qualityPreset},
                                   {"refresh_policy", ctx.refreshPolicy},
                                   {"vsync_override", ctx.vsyncOverride},
@@ -839,6 +879,7 @@ void LoadSettings(AppContext& ctx) {
         ctx.dockTopOffset = std::max(sundeck::win::kDockDefaultTopOffset,
                                      value.value("dock_top_offset", sundeck::win::kDockDefaultTopOffset));
         ctx.moonlightOptimized = value.value("moonlight_optimized", false);
+        if (value.contains("picture_checks") && value["picture_checks"].is_object()) ctx.pictureChecks = value["picture_checks"];
         ctx.onboardingCompleted = value.value("onboarding_completed", false);
         ctx.qualityPreset = value.value("quality_preset", std::string("office"));
         if (ctx.qualityPreset != "office" && ctx.qualityPreset != "smooth") ctx.qualityPreset = "office";
@@ -1270,6 +1311,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
         std::optional<sundeck::setup::HostRoamingUpdateResult> roamingRes;
         std::string matchedUniqueId;
         std::string launchErr;
+        DWORD streamPid = 0;
         bool launched = false;
 
         try {
@@ -1328,7 +1370,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                     launchErr = pairRes.message;
                 } else if (ctx.sync->DeviceGeneration() == generation && !sundeck::win::HasMoonlightStream()) {
                     launched = MoonlightConfigurator::LaunchMoonlightStream(
-                        exePath, endpoint->host, "Desktop", applyRes->settings, &launchErr);
+                        exePath, endpoint->host, "Desktop", applyRes->settings, &launchErr, &streamPid);
                 }
             }
             if (!launched && launchErr.empty()) {
@@ -1344,7 +1386,7 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
             launchErr = sundeck::win::i18n::U8Str("Unexpected error while launching remote stream.", "连接远程桌面时发生未知异常。");
         }
 
-        PostMainTask(ctx, [&ctx, launched, launchErr, applyRes, endpoint, tailscaleSnap, generation, opts] {
+        PostMainTask(ctx, [&ctx, launched, streamPid, launchErr, applyRes, endpoint, tailscaleSnap, generation, opts] {
             ctx.streamLaunching = false;
             if (ctx.sync->DeviceGeneration() != generation) {
                 RefreshUi(ctx);
@@ -1366,6 +1408,8 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
                     current.refresh_policy != opts.refresh_policy || current.vsync_override != opts.vsync_override ||
                     current.frame_pacing_override != opts.frame_pacing_override;
                 if (endpoint) {
+                    ctx.streamPid = streamPid;
+                    ctx.streamWindow = sundeck::win::UniqueStreamWindow(streamPid);
                     ctx.activeStreamRoute = endpoint->route;
                     ctx.activeStreamRouteTier = sundeck::setup::RouteTierToString(endpoint->tier);
                     ctx.activeStreamTargetHz = applyRes ? applyRes->settings.fps : 0;
@@ -1443,14 +1487,15 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message) {
         } else if (type == "return_to_remote") {
             const bool dataPaused = sundeck::sync::JsonBool(ctx.remoteState, "remote_data_paused", false);
             if (dataPaused || ctx.companionSessionStatus == "host_reclaim" ||
-                !sundeck::win::ReturnToMoonlight()) {
+                !sundeck::win::ReturnToMoonlight(ctx.MatchedStream(true))) {
                 ShowMoonlightCheck(ctx);
             }
         } else if (type == "disconnect_moonlight") {
             if (ctx.dock) ctx.dock->SetVisibleMode(sundeck::win::DockMode::Hidden);
-            if (sundeck::win::DisconnectMoonlight()) {
+            const auto stream = ctx.MatchedStream();
+            if (stream && ::PostMessageW(stream, WM_CLOSE, 0, 0)) {
                 ctx.streamStatusMessage = sundeck::win::i18n::U8Str(
-                    "Closed local Moonlight window.", "已关闭本机 Moonlight 串流窗口。");
+                    "Requested stream window closure.", "已请求关闭串流窗口。");
             } else {
                 ShowMoonlightCheck(ctx);
             }
@@ -1525,6 +1570,8 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message) {
             }
             (void)ApplyMoonlightPresetSync(ctx, true);
         } else if (type == "complete_onboarding") {
+            if (!ctx.activeDeviceId.empty() && ctx.moonlightStreaming)
+                ctx.pictureChecks[ctx.activeDeviceId] = ctx.activeStreamRoute;
             ctx.onboardingCompleted = true;
             SaveSettings(ctx);
             RefreshUi(ctx);
@@ -1600,6 +1647,8 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.deviceChanging = false;
     } else if (type == "credentials") {
         ctx.companionSessionStatus.clear();
+        ctx.streamPid = 0;
+        ctx.streamWindow = nullptr;
         ctx.picturePreviouslyConfirmed = false;
         ctx.activePictureObserved = false;
         ctx.activeStreamRouteTier.clear();
@@ -1808,7 +1857,7 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                          ctx->dockEnabled, ctx->moonlightStreaming, ctx->fileTransfersReady, dataPaused});
                     if (command == sundeck::win::kTrayCmdReturnToRemote) {
                         if (dataPaused || ctx->companionSessionStatus == "host_reclaim" ||
-                            !sundeck::win::ReturnToMoonlight()) {
+                            !sundeck::win::ReturnToMoonlight(ctx->MatchedStream(true))) {
                             ShowMoonlightCheck(*ctx);
                             OpenDashboard(*ctx);
                         }
@@ -1899,7 +1948,14 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
                     const bool prevLanReturn = ctx->lanReturnAvailable;
                     const auto previousDockMode = ctx->dock ? ctx->dock->mode() : sundeck::win::DockMode::Hidden;
-                    const bool changed = monitorChanged || (running != ctx->moonlightRunning) ||
+                    const auto previousStream = ctx->streamWindow;
+                    if (!streaming && ctx->activePictureObserved) {
+                        ctx->streamWindow = nullptr;
+                        ctx->streamPid = 0;
+                    } else if (streaming && !ctx->streamWindow && !ctx->activeStreamRoute.empty()) {
+                        ctx->streamWindow = sundeck::win::UniqueStreamWindow(ctx->streamPid);
+                    }
+                    const bool changed = previousStream != ctx->streamWindow || monitorChanged || (running != ctx->moonlightRunning) ||
                                          (streaming != ctx->moonlightStreaming) ||
                                          (minimized != ctx->moonlightMinimized) ||
                                          (focused != ctx->moonlightFocused);

@@ -116,35 +116,47 @@ bool SwitchToWindowsDesktop() {
     return true;
 }
 
-bool ReturnToMoonlight() {
-    const auto info = FindMoonlightWindow();
-    if (!info.has_value() || info->hwnd == nullptr) {
-        return false;
-    }
-    if (info->minimized) {
-        ::ShowWindow(info->hwnd, SW_RESTORE);
-    } else {
-        ::ShowWindow(info->hwnd, SW_SHOW);
-    }
-    ::SetForegroundWindow(info->hwnd);
-    return true;
+HWND UniqueStreamWindow(DWORD processId) {
+    if (!processId) return nullptr;
+    struct Search { DWORD pid; HWND match; } search{processId, nullptr};
+    const BOOL complete = ::EnumWindows([](HWND hwnd, LPARAM param) -> BOOL {
+        auto& result = *reinterpret_cast<Search*>(param);
+        if (!IsStreamWindow(hwnd) || (!::IsWindowVisible(hwnd) && !::IsIconic(hwnd))) return TRUE;
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != result.pid || !IsMoonlightWindow(hwnd)) return TRUE;
+        if (result.match) return FALSE;
+        result.match = hwnd;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    return complete ? search.match : nullptr;
 }
 
-bool DisconnectMoonlight() {
-    const auto info = FindMoonlightWindow();
-    if (!info.has_value() || info->hwnd == nullptr) {
-        return false;
-    }
-    return ::PostMessageW(info->hwnd, WM_CLOSE, 0, 0) != FALSE;
+bool ReturnToMoonlight(HWND stream) {
+    if (!stream) return false;
+    ::ShowWindow(stream, ::IsIconic(stream) ? SW_RESTORE : SW_SHOW);
+    return ::SetForegroundWindow(stream) != FALSE;
 }
 
-void RevealFileInExplorer(const std::filesystem::path& filePath) {
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(filePath, error) || error) return;
-    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(filePath.c_str());
-    if (!pidl) return;
-    (void)::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+bool RevealFileInExplorer(const std::filesystem::path& filePath) {
+    // Transfers use volume GUID paths. Resolve the saved file to a drive path for the Shell.
+    const HANDLE file = ::CreateFileW(filePath.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    wchar_t path[32768]{};
+    const bool regular = ::GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    const DWORD length = ::GetFinalPathNameByHandleW(file, path, ARRAYSIZE(path), VOLUME_NAME_DOS);
+    ::CloseHandle(file);
+    if (!regular || length < 7 || length >= ARRAYSIZE(path) ||
+        !std::wstring_view(path).starts_with(L"\\\\?\\") || path[5] != L':') return false;
+    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(path + 4);
+    if (!pidl) return false;
+    const HRESULT result = ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
     ::ILFree(pidl);
+    return SUCCEEDED(result);
 }
 
 }  // namespace sundeck::win

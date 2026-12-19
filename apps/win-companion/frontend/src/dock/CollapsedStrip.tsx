@@ -1,7 +1,15 @@
-import { useEffect, useRef } from 'react';
+import {
+  useEffect,
+  useRef,
+  type ElementType,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { motion } from 'motion/react';
 import { SlidersHorizontal } from 'lucide-react';
 import { dockSetTopOffset } from '../bridge';
 import { useLanguage } from '../i18n';
+import { canAnimateDom } from './dockHelpers';
 
 interface Props {
   visible: boolean;
@@ -61,40 +69,69 @@ export function CollapsedStrip({ visible, expanded, unread, onReveal, onToggle, 
     };
   }, [onToggle, onDragState]);
 
+  const animateDom = canAnimateDom();
+  const TriggerButton: ElementType = animateDom ? motion.button : 'button';
+  const motionProps = animateDom
+    ? {
+        whileHover: visible ? { scale: 1.03 } : undefined,
+        whileTap: visible ? { scale: 0.94 } : undefined,
+        transition: { type: 'spring', stiffness: 520, damping: 32 },
+      }
+    : {};
+
   return (
-    <button
-      type="button"
-      aria-label={t('SunDeck floating dock — drag vertically to reposition', 'SunDeck 控制坞，可上下拖动')}
-      aria-expanded={expanded}
-      data-dock-hit
-      className={visible
-        ? 'sd-dock-surface relative flex h-10 w-10 shrink-0 touch-none items-center justify-center rounded-[9px]'
-        : 'relative flex h-[52px] w-[8px] shrink-0 touch-none items-center justify-center'}
-      onPointerEnter={onReveal}
-      onFocus={onReveal}
-      onClick={(event) => { if (event.detail === 0) onToggle(); }}
-      onPointerDown={(event) => {
-        if (event.button !== 0 || press.current) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        press.current = {
-          element: event.currentTarget, start: event.screenY, applied: 0,
-          moved: false, pointer: event.pointerId,
-        };
-        onDragState(true);
-      }}
-    >
-      {visible ? <SlidersHorizontal size={17} /> : (
-        <span
-          aria-hidden="true"
-          data-dock-grip
-          className="h-9 w-1.5 rounded-full border border-[var(--sd-bg-surface)] bg-[var(--sd-text-secondary)]"
-        />
-      )}
-      {unread && (
-        <span className={`absolute top-1 rounded-full bg-[var(--sd-accent)] ${
-          visible ? 'right-1 size-1.5' : 'right-0.5 size-1'
-        }`} />
-      )}
-    </button>
+    <div data-dock-hit className="shrink-0">
+      <TriggerButton
+        type="button"
+        aria-label={t('SunDeck floating dock — drag vertically to reposition', 'SunDeck 控制坞，可上下拖动')}
+        aria-expanded={expanded}
+        data-expanded={expanded ? 'true' : 'false'}
+        {...motionProps}
+        className={
+          visible
+            ? 'sd-dock-toggle tone-focus relative touch-none transition-colors duration-150'
+            : 'sd-dock-grip-btn tone-focus relative touch-none'
+        }
+        onPointerEnter={onReveal}
+        onFocus={onReveal}
+        onClick={(event: ReactMouseEvent<HTMLButtonElement>) => {
+          if (event.detail === 0) onToggle();
+        }}
+        onPointerDown={(event: ReactPointerEvent<HTMLButtonElement>) => {
+          if (event.button !== 0 || press.current) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          press.current = {
+            element: event.currentTarget,
+            start: event.screenY,
+            applied: 0,
+            moved: false,
+            pointer: event.pointerId,
+          };
+          onDragState(true);
+        }}
+      >
+        {visible ? (
+          <SlidersHorizontal size={17} strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <span
+            aria-hidden="true"
+            data-dock-grip
+            className="h-9 w-1.5 rounded-[var(--tone-radius-pill)] border border-[var(--tone-bg-surface)] bg-[var(--tone-ink-muted)]"
+          />
+        )}
+        {unread && (
+          <span
+            className={`absolute rounded-[var(--tone-radius-pill)] ${
+              visible
+                ? expanded
+                  ? 'right-1.5 top-1.5 size-1.5 bg-[var(--tone-ink-on-primary)]'
+                  : 'right-1.5 top-1.5 size-1.5 bg-[var(--tone-primary)]'
+                : 'right-0.5 top-1 size-1 bg-[var(--tone-primary)]'
+            }`}
+            aria-hidden="true"
+          />
+        )}
+      </TriggerButton>
+    </div>
   );
 }

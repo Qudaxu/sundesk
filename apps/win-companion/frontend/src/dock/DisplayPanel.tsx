@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { Lock, Monitor } from 'lucide-react';
+import { motion } from 'motion/react';
+import { Check, Lock } from 'lucide-react';
 import type { DisplayScaleMode, QualityPreset, SundeckState } from '../bridge';
-import {
-  openSettingsWindow, sendRemoteControlUpdate, setQualityPreset,
-} from '../bridge';
-import { canUseSession, friendlyTransferError, scaleModeLabel } from './dockHelpers';
+import { openSettingsWindow, sendRemoteControlUpdate, setQualityPreset } from '../bridge';
+import { ToneButton, ToneSegmented } from '../components/tone/TonePrimitives';
 import { useLanguage } from '../i18n';
+import { canUseSession, friendlyTransferError, scaleModeLabel } from './dockHelpers';
 
 interface DisplayPanelProps {
   state: SundeckState;
@@ -20,9 +20,10 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
   const remote = state.remote_state;
   const vd = remote?.virtual_display;
   const currentMode = remote?.display_scale_mode ?? 'auto';
-  const modes = vd?.available_scale_modes && vd.available_scale_modes.length > 0
-    ? vd.available_scale_modes
-    : DEFAULT_SCALE_MODES;
+  const modes =
+    vd?.available_scale_modes && vd.available_scale_modes.length > 0
+      ? vd.available_scale_modes
+      : DEFAULT_SCALE_MODES;
   const dynamicAllowed = remote?.capabilities.dynamic_hidpi ?? state.license.capabilities.dynamic_hidpi;
   const available = canUseSession(state) && remote?.capabilities.remote_control === true;
   const feedback = state.remote_control_feedback;
@@ -34,22 +35,9 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
       feedback.code === 'CONTROL_APPLY_FAILED' ||
       feedback.code === 'LICENSE_PRO_REQUIRED');
 
-  const summaryText = vd?.active
-    ? t(
-        `Virtual Display ${vd.logical_width ?? '—'}×${vd.logical_height ?? '—'} · ${scaleModeLabel(currentMode, lang)} · ${vd.refresh_rate ?? 60}Hz`,
-        `虚拟屏 ${vd.logical_width ?? '—'}×${vd.logical_height ?? '—'} · ${scaleModeLabel(currentMode, lang)} · ${vd.refresh_rate ?? 60}Hz`,
-      )
-    : vd?.is_standby
-      ? t('Mac virtual display in standby — active when streaming', 'Mac 虚拟屏待机中，连接画面后即可调节')
-      : t('Using physical Mac display', '当前使用 Mac 物理屏');
-
   const handleSelectMode = (mode: DisplayScaleMode) => {
     const locked = !dynamicAllowed && mode !== 'native_1x';
-    if (locked) {
-      setLocalProHint(true);
-    } else {
-      setLocalProHint(false);
-    }
+    setLocalProHint(locked);
     if (available && !locked && vd?.active) sendRemoteControlUpdate({ display_scale_mode: mode });
   };
 
@@ -58,22 +46,16 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
     setQualityPreset(preset);
   };
 
-  return (
-    <div className="sd-dock-surface w-full rounded-[12px] p-3.5 text-[12px]">
-      {section === 'display' && <>{!available && <p role="status" className="pb-3 text-[var(--sd-text-secondary)]">
-        {t('Display scaling requires a confirmed session and host access.', '会话与权益确认后可调整缩放。')}
-      </p>}<div className="flex items-center gap-2 pb-2.5" style={{ borderBottom: '1px solid var(--sd-border-subtle)' }}>
-        <Monitor size={14} strokeWidth={1.75} style={{ color: 'var(--sd-accent)' }} />
-        <span className="truncate font-medium">{summaryText}</span>
-      </div>
+  if (section === 'display') {
+    return (
+      <div className="space-y-2.5 text-[13px]">
+        {!available && (
+          <p role="status" className="text-[13px] text-[var(--tone-ink-secondary)]">
+            {t('Display scaling requires a confirmed session and host access.', '会话与权益确认后可调整缩放。')}
+          </p>
+        )}
 
-      <div className="pt-3">
-        <div className="mb-2 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-          <span>{t('Mac HiDPI Scaling (Live)', 'Mac HiDPI 清晰度缩放（实时生效）')}</span>
-          <span>{t('Current:', '当前：')}{scaleModeLabel(currentMode, lang)}</span>
-        </div>
-
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="space-y-1">
           {modes.map((mode) => {
             const active = currentMode === mode;
             const locked = !dynamicAllowed && mode !== 'native_1x';
@@ -83,93 +65,131 @@ export function DisplayPanel({ state, section }: DisplayPanelProps) {
                 type="button"
                 disabled={!available || !vd?.active}
                 aria-pressed={available && active}
+                data-motion-pill="true"
                 onClick={() => handleSelectMode(mode)}
-                className="flex h-8 items-center justify-between rounded-[6px] px-2.5 text-[12px] font-medium transition-colors duration-100"
-                style={{
-                  background: active ? 'var(--sd-accent-action)' : 'var(--sd-bg-subtle)',
-                  color: active ? '#FFFFFF' : 'var(--sd-text-primary)',
-                  opacity: locked && !active ? 0.78 : 1,
-                }}
+                className="sd-dock-menu-item tone-focus relative z-10 justify-between disabled:opacity-50"
               >
+                {available && active && (
+                  <motion.span
+                    layoutId="dock-display-scale"
+                    transition={{ type: 'spring', stiffness: 500, damping: 36 }}
+                    aria-hidden="true"
+                    className="sd-dock-active-pill pointer-events-none absolute inset-0 -z-10"
+                  />
+                )}
                 <span>{scaleModeLabel(mode, lang)}</span>
-                {locked && <Lock size={11} strokeWidth={1.75} style={{ opacity: 0.85 }} />}
-              </button>
-            );
-          })}
-        </div>
-      </div></>}
-
-      {section === 'quality' && <div>
-        <div className="mb-2 flex items-center justify-between text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-          <span>{t('Stream Quality Preset', '画质场景预设')}</span>
-          <span>{state.quality_preset === 'office' ? t('Crisp Text', '办公清晰') : t('Smooth Media', '影音流畅')}</span>
-        </div>
-        <div className="mt-2 flex gap-1.5">
-          <button type="button" className="sd-dock-menu-item" aria-pressed={state.refresh_policy === 'auto_high'}
-            onClick={() => setQualityPreset(state.quality_preset, 'auto_high')}>{t('Auto High Hz', '自动高刷')}</button>
-          <button type="button" className="sd-dock-menu-item" aria-pressed={state.refresh_policy === 'lock_60'}
-            onClick={() => setQualityPreset(state.quality_preset, 'lock_60')}>{t('Lock 60 Hz', '锁定 60 Hz')}</button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-1.5">
-          {([
-            { id: 'office', label: t('Crisp Text', '办公清晰'), desc: t('4:4:4 sharp text', '文字锐利') },
-            { id: 'smooth', label: t('Smooth Media', '影音流畅'), desc: t('Lower bandwidth', '更省流量') },
-          ] as const).map((item) => {
-            const active = state.quality_preset === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleQualityPreset(item.id)}
-                className="flex flex-col items-start rounded-[6px] px-2.5 py-1.5 text-left transition-colors duration-100"
-                style={{
-                  background: active ? 'var(--sd-accent-action)' : 'var(--sd-bg-subtle)',
-                  color: active ? '#FFFFFF' : 'var(--sd-text-primary)',
-                }}
-              >
-                <span className="text-[12px] font-medium">{item.label}</span>
-                <span className="text-[10px]" style={{ opacity: active ? 0.88 : 0.72 }}>{item.desc}</span>
+                {locked ? (
+                  <Lock size={13} strokeWidth={1.75} className="shrink-0 text-[var(--tone-warning-ink)]" aria-hidden="true" />
+                ) : available && active ? (
+                  <motion.span
+                    initial={{ scale: 0.6, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    transition={{ duration: 0.14 }}
+                    className="inline-flex shrink-0"
+                    aria-hidden="true"
+                  >
+                    <Check size={14} strokeWidth={2} className="text-[var(--tone-ink)]" />
+                  </motion.span>
+                ) : null}
               </button>
             );
           })}
         </div>
 
-        {state.quality_preset === 'office' && state.setup_status.yuv444_degraded_to_420 && (
-          <p className="mt-2 text-[11px]" style={{ color: 'var(--sd-text-secondary)' }}>
-            {t('Your GPU automatically uses low-latency HD mode for smooth decoding.', '当前显卡自动采用流畅高清模式以保证低延迟。')}
-          </p>
-        )}
-
-        <p role="status" className="mt-3 leading-relaxed text-[var(--sd-text-secondary)]">
-          {state.setup_status.reconnect_pending
-            ? t('Saved. End the picture in Moonlight, then connect again from the dashboard to apply.',
-                '已保存。请在 Moonlight 结束画面，再从主控台连接以应用。')
-            : t('Quality changes take effect the next time you connect.', '画质变更在下次连接时生效。')}
+        <p className="text-[13px] text-[var(--tone-ink-muted)]">
+          {vd?.active
+            ? t('Applies immediately', '即时生效')
+            : vd?.is_standby
+              ? t('Virtual display active when streaming', '连接画面后即可调节')
+              : t('Using physical Mac display', '当前使用 Mac 物理屏')}
         </p>
-      </div>}
 
-      {section === 'display' && (localProHint || displayFeedback) && (
-        <div
-          className="mt-3 flex items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-[11px]"
-          style={{ background: 'rgba(217, 119, 6, 0.12)', color: 'var(--sd-warning)' }}
-        >
-          <span className="truncate">
-            {displayFeedback
-              ? friendlyTransferError(feedback?.code, feedback?.message, lang)
-              : t('The selected Mac does not allow this scale.', '所选 Mac 暂无此缩放能力。')}
-          </span>
-          {(state.license.tier === 'expired' && feedback?.code === 'LICENSE_PRO_REQUIRED') && (
+        {(localProHint || displayFeedback) && (
+          <div className="flex items-center justify-between gap-2 rounded-[var(--tone-radius-md)] border border-[var(--tone-warning-border)] bg-[var(--tone-warning-soft)] px-2.5 py-2 text-[12px] text-[var(--tone-warning-ink)]">
+            <span className="min-w-0 truncate">
+              {displayFeedback
+                ? friendlyTransferError(feedback?.code, feedback?.message, lang)
+                : t('The selected Mac does not allow this scale.', '所选 Mac 暂无此缩放能力。')}
+            </span>
+            {state.license.tier === 'expired' && feedback?.code === 'LICENSE_PRO_REQUIRED' && (
+              <ToneButton variant="link" size="xs" onClick={openSettingsWindow}>
+                {t('Activate', '去激活')}
+              </ToneButton>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3 text-[13px]">
+      <div className="space-y-1">
+        {(
+          [
+            { id: 'office', label: t('Crisp Text', '办公清晰') },
+            { id: 'smooth', label: t('Smooth Media', '影音流畅') },
+          ] as const
+        ).map((item) => {
+          const active = state.quality_preset === item.id;
+          return (
             <button
+              key={item.id}
               type="button"
-              onClick={openSettingsWindow}
-              className="shrink-0 font-medium underline underline-offset-2"
+              aria-pressed={active}
+              data-motion-pill="true"
+              onClick={() => handleQualityPreset(item.id)}
+              className="sd-dock-menu-item tone-focus relative z-10 justify-between"
             >
-              {t('Activate', '去激活')}
+              {active && (
+                <motion.span
+                  layoutId="dock-quality-preset"
+                  transition={{ type: 'spring', stiffness: 500, damping: 36 }}
+                  aria-hidden="true"
+                  className="sd-dock-active-pill pointer-events-none absolute inset-0 -z-10"
+                />
+              )}
+              <span>{item.label}</span>
+              {active && (
+                <motion.span
+                  initial={{ scale: 0.6, opacity: 0 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  transition={{ duration: 0.14 }}
+                  className="inline-flex shrink-0"
+                  aria-hidden="true"
+                >
+                  <Check size={14} strokeWidth={2} className="text-[var(--tone-ink)]" />
+                </motion.span>
+              )}
             </button>
-          )}
-        </div>
+          );
+        })}
+      </div>
+
+      <div className="border-t border-[var(--tone-border)] pt-2.5">
+        <ToneSegmented
+          fullWidth
+          ariaLabel={t('Refresh Rate Policy', '刷新率策略')}
+          value={state.refresh_policy}
+          onChange={(val) => setQualityPreset(state.quality_preset, val)}
+          options={[
+            { value: 'auto_high', label: t('Auto High Hz', '自动高刷') },
+            { value: 'lock_60', label: t('Lock 60 Hz', '锁定 60 Hz') },
+          ]}
+        />
+      </div>
+
+      {state.quality_preset === 'office' && state.setup_status.yuv444_degraded_to_420 && (
+        <p className="text-[13px] text-[var(--tone-ink-muted)]">
+          {t('Your GPU automatically uses low-latency HD mode.', '当前显卡自动采用流畅高清模式。')}
+        </p>
       )}
+
+      <p role="status" className="text-[13px] leading-relaxed text-[var(--tone-ink-muted)]">
+        {state.setup_status.reconnect_pending
+          ? t('Saved. End the picture in Moonlight, then connect again to apply.', '已保存，重新连接后生效。')
+          : t('Changes apply on next connection', '切换需重新连接')}
+      </p>
     </div>
   );
 }

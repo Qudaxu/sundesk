@@ -204,6 +204,9 @@ export interface SundeckState {
   license: LicenseState;
   license_feedback: LicenseFeedback | null;
   onboarding_completed: boolean;
+  picture_checked?: boolean;
+  can_end_stream?: boolean;
+  device_switch_blocked?: boolean;
   quality_preset: QualityPreset;
   refresh_policy: RefreshPolicy;
   vsync_override: boolean;
@@ -238,6 +241,11 @@ export const setNativeTheme = (theme: 'system' | 'light' | 'dark'): void =>
 export const pairWithUri = (uri: string): void => post({ type: 'pair_uri', uri });
 export const pairManual = (hostName: string, port: number, pin: string): void =>
   post({ type: 'pair_manual', host: hostName, port, pin });
+export function deviceSwitchBlocked(state: SundeckState): boolean {
+  return Boolean(state.device_switch_blocked || state.device_changing || state.setup_status.stream_launching ||
+    state.moonlight_streaming || state.file_transfer_task_count);
+}
+
 export const selectDevice = (id: string): void => post({ type: 'select_device', id });
 export const removeDevice = (id: string): void => post({ type: 'remove_device', id });
 export const setClipboardPaused = (paused: boolean): void =>
@@ -289,6 +297,15 @@ export const completeOnboarding = (): void => post({ type: 'complete_onboarding'
 export const skipOnboardingForNow = (): void => post({ type: 'skip_onboarding_for_now' });
 export const reopenOnboarding = (): void => post({ type: 'reopen_onboarding' });
 export const openExternalUrl = (url: string): void => post({ type: 'open_external_url', url });
+
+export function onDockDismiss(close: () => void): () => void {
+  const current = host();
+  const handler = ({ data }: { data: unknown }) => {
+    if ((data as { type?: string } | null)?.type === 'dock_dismiss') close();
+  };
+  current?.addEventListener('message', handler);
+  return () => current?.removeEventListener('message', handler);
+}
 
 export function onState(callback: (state: SundeckState) => void): () => void {
   const handler = (event: { data: unknown }) => {

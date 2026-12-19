@@ -359,8 +359,8 @@ test('native state exposes quality preset fields and switch_to_windows minimizes
   assert.match(buildStateBody, /"vsync_override"/);
   assert.match(buildStateBody, /"frame_pacing_override"/);
   assert.match(mainCpp, /else if \(type == "switch_to_windows"\)\s*\{[^}]*SwitchToWindowsDesktop\(\)/);
-  assert.match(mainCpp, /else if \(type == "return_to_remote"\)\s*\{[^}]*ReturnToMoonlight\(\)/);
-  assert.match(mainCpp, /else if \(type == "disconnect_moonlight"\)\s*\{[^}]*DisconnectMoonlight\(\)/);
+  assert.match(mainCpp, /else if \(type == "return_to_remote"\)\s*\{[^}]*ReturnToMoonlight\(ctx\.MatchedStream\(true\)\)/);
+  assert.match(mainCpp, /else if \(type == "disconnect_moonlight"\)\s*\{[^}]*const auto stream = ctx\.MatchedStream\(\);\s*if \(stream && ::PostMessageW\(stream, WM_CLOSE, 0, 0\)/);
   assert.match(mainCpp, /wasPaused && ctx\.moonlightStreaming && !ctx\.activeStreamRoute\.empty\(\) && ctx\.sync[\s\S]*BeginStreamIntent\(\)/);
   const trayCpp = readFileSync(new URL('../../src/ui/TrayController.cpp', import.meta.url), 'utf8');
   assert.match(trayCpp, /返回远程画面\(&R\)/);

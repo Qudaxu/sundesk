@@ -115,7 +115,7 @@ public:
         const std::string& host,
         const std::string& appName,
         const MoonlightTargetSettings& settings,
-        std::string* errorMessage = nullptr);
+        std::string* errorMessage = nullptr, unsigned long* processId = nullptr);
 
     [[nodiscard]] static MoonlightPairOutcome PairMoonlightWithSunshine(
         const std::filesystem::path& moonlightExe,
