@@ -28,15 +28,18 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
     private static let keychainService = "com.sundeck.sunshine.api"
     private let logger: StructuredLogger?
     private let baseURL: URL
+    private let endpointResolver: SunshineEndpointResolving?
     private let stateQueue = DispatchQueue(label: "com.sundeck.sunshine.provider")
     private var loggedMissingCredentialsHint = false
 
     public init(
         logger: StructuredLogger? = nil,
-        baseURL: URL = URL(string: "https://127.0.0.1:47990")!
+        baseURL: URL = URL(string: "https://127.0.0.1:47990")!,
+        endpointResolver: SunshineEndpointResolving? = nil
     ) {
         self.logger = logger
         self.baseURL = baseURL
+        self.endpointResolver = endpointResolver
     }
 
     public func queryActivityState() -> SunshineActivityState {
@@ -111,9 +114,21 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
         }
         let authHeader = "Basic \(authData.base64EncodedString())"
 
+        var sawIdle = false
         let endpoints = ["/api/apps", "/api/config"]
         for path in endpoints {
-            guard let url = URL(string: path, relativeTo: baseURL) else { continue }
+            // Re-verify endpoint ownership before every individual HTTP request.
+            let targetBaseURL: URL
+            if let endpointResolver {
+                guard case .verified(let resolvedURL, _, _, _) = endpointResolver.resolveVerifiedEndpoint() else {
+                    return nil
+                }
+                targetBaseURL = resolvedURL
+            } else {
+                targetBaseURL = baseURL
+            }
+
+            guard let url = URL(string: path, relativeTo: targetBaseURL) else { continue }
             var request = URLRequest(url: url, timeoutInterval: 2.0)
             request.httpMethod = "GET"
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
@@ -136,24 +151,31 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
 
             if let data = resultData,
                let state = Self.activityState(from: data) {
-                return state
+                if state == .activeStream {
+                    return .activeStream
+                }
+                if state == .idle {
+                    sawIdle = true
+                }
             }
         }
 
-        return nil
+        return sawIdle ? .idle : nil
     }
 
     static func activityState(from data: Data) -> SunshineActivityState? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
+        // Strict priority: active stream evidence (non-empty current_app) ALWAYS overrides active_sessions == 0.
+        if let currentApp = json["current_app"] as? String,
+           !currentApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .activeStream
+        }
         if let count = json["active_sessions"] as? NSNumber,
            CFGetTypeID(count) != CFBooleanGetTypeID(),
            let activeSessions = count as? Int, activeSessions >= 0 {
             return activeSessions > 0 ? .activeStream : .idle
-        }
-        if let currentApp = json["current_app"] as? String, !currentApp.isEmpty {
-            return .activeStream
         }
         // The app catalog and configuration can be returned while a stream is active.
         return nil

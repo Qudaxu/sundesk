@@ -55,7 +55,7 @@ fi
 echo "    Fail-open (0), unreachable --strict (3), missing env --strict (2) verified."
 
 echo "==> [4/5] Launching SunDeckMacCompanion (socket: $SOCKET_PATH)"
-SUNDECK_SOCKET_PATH="$SOCKET_PATH" SUNDECK_DISABLE_WATCHDOG=1 SUNDECK_PERSISTENT_DISPLAY=0 "$COMPANION_BIN" >/tmp/sundeck-companion-m1-$$.log 2>&1 &
+SUNDECK_SOCKET_PATH="$SOCKET_PATH" SUNDECK_DISABLE_WATCHDOG=1 SUNDECK_PERSISTENT_DISPLAY=0 SUNDECK_DISABLE_ONBOARDING_AUTO=1 SUNDECK_DISABLE_SUNSHINE_COORDINATION=1 "$COMPANION_BIN" >/tmp/sundeck-companion-m1-$$.log 2>&1 &
 COMPANION_PID=$!
 
 for _ in $(seq 1 40); do

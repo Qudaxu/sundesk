@@ -2,6 +2,12 @@ import Foundation
 import CoreGraphics
 import ColorSync
 
+public enum DisplayHealthState: Equatable, Sendable {
+    case healthy
+    case onlineModeUnavailable
+    case offline
+}
+
 public struct DisplaySnapshotEntry: Equatable, Sendable {
     public let displayID: CGDirectDisplayID
     public let uuidString: String
@@ -51,8 +57,18 @@ public final class DisplayTopologyManager: Sendable {
         self.logger = logger
     }
 
+    public func displayHealthState(_ displayID: CGDirectDisplayID) -> DisplayHealthState {
+        guard CGDisplayIsOnline(displayID) != 0 else {
+            return .offline
+        }
+        guard CGDisplayCopyDisplayMode(displayID) != nil else {
+            return .onlineModeUnavailable
+        }
+        return .healthy
+    }
+
     public func isDisplayHealthy(_ displayID: CGDirectDisplayID) -> Bool {
-        CGDisplayIsOnline(displayID) != 0 && CGDisplayCopyDisplayMode(displayID) != nil
+        displayHealthState(displayID) == .healthy
     }
 
     public func captureSnapshot(excluding excludedDisplayID: CGDirectDisplayID? = nil) -> DisplaySnapshot? {
@@ -157,7 +173,20 @@ public final class DisplayTopologyManager: Sendable {
         guard waitForDisplayOnline(displayID, timeout: 2.0) else {
             throw DisplayTopologyError.displayNotOnline(displayID)
         }
-        _ = waitForMatchingMode(displayID: displayID, plan: plan, timeout: 1.5)
+        let exactModeAvailable = waitForMatchingMode(displayID: displayID, plan: plan, timeout: 1.5)
+        if !exactModeAvailable {
+            logger?.warn(
+                "topology.exact_mode_not_advertised",
+                "Target virtual display mode was not advertised within timeout; falling back to closest mode.",
+                fields: [
+                    "display_id": .int(Int(displayID)),
+                    "target_logical_width": .int(plan.targetLogicalWidth),
+                    "target_logical_height": .int(plan.targetLogicalHeight),
+                    "hidpi": .bool(plan.hiDPI),
+                    "refresh_rate": .int(plan.refreshRate)
+                ]
+            )
+        }
 
         let modes = allDisplayModes(for: displayID)
         guard let selectedMode = selectBestMode(from: modes, plan: plan) else {
@@ -215,14 +244,47 @@ public final class DisplayTopologyManager: Sendable {
         }
 
         // Wait briefly for WindowServer to settle the new main display and active mode before returning to Sunshine.
+        let selectedDescriptor = ModeDescriptor(
+            width: selectedMode.width,
+            height: selectedMode.height,
+            pixelWidth: selectedMode.pixelWidth,
+            pixelHeight: selectedMode.pixelHeight,
+            refreshRate: selectedMode.refreshRate
+        )
         let settleDeadline = Date().addingTimeInterval(0.5)
+        var settled = false
         while Date() < settleDeadline {
             if CGMainDisplayID() == displayID,
-               let current = CGDisplayCopyDisplayMode(displayID),
-               current.width == selectedMode.width && current.height == selectedMode.height {
-                break
+               let current = CGDisplayCopyDisplayMode(displayID) {
+                let currentDesc = ModeDescriptor(
+                    width: current.width,
+                    height: current.height,
+                    pixelWidth: current.pixelWidth,
+                    pixelHeight: current.pixelHeight,
+                    refreshRate: current.refreshRate
+                )
+                if Self.modeMatchesDescriptor(currentDesc, target: selectedDescriptor) {
+                    settled = true
+                    break
+                }
             }
             Thread.sleep(forTimeInterval: 0.025)
+        }
+        if !settled || !Self.modeMatchesPlan(selectedDescriptor, plan: plan) {
+            logger?.warn(
+                "topology.mode_settle_warning",
+                "Virtual display main activation completed without exact mode settle match.",
+                fields: [
+                    "display_id": .int(Int(displayID)),
+                    "settled": .bool(settled),
+                    "target_matches_plan": .bool(Self.modeMatchesPlan(selectedDescriptor, plan: plan)),
+                    "logical_width": .int(selectedMode.width),
+                    "logical_height": .int(selectedMode.height),
+                    "pixel_width": .int(selectedMode.pixelWidth),
+                    "pixel_height": .int(selectedMode.pixelHeight),
+                    "refresh_rate": .double(selectedMode.refreshRate)
+                ]
+            )
         }
 
         // Center the cursor on the new virtual display so remote mouse input immediately targets it.
@@ -248,7 +310,20 @@ public final class DisplayTopologyManager: Sendable {
         guard waitForDisplayOnline(displayID, timeout: 2.0) else {
             throw DisplayTopologyError.displayNotOnline(displayID)
         }
-        _ = waitForMatchingMode(displayID: displayID, plan: plan, timeout: 1.5)
+        let exactModeAvailable = waitForMatchingMode(displayID: displayID, plan: plan, timeout: 1.5)
+        if !exactModeAvailable {
+            logger?.warn(
+                "topology.exact_mode_not_advertised",
+                "Target virtual display mode was not advertised within timeout; falling back to closest mode.",
+                fields: [
+                    "display_id": .int(Int(displayID)),
+                    "target_logical_width": .int(plan.targetLogicalWidth),
+                    "target_logical_height": .int(plan.targetLogicalHeight),
+                    "hidpi": .bool(plan.hiDPI),
+                    "refresh_rate": .int(plan.refreshRate)
+                ]
+            )
+        }
 
         let modes = allDisplayModes(for: displayID)
         guard let selectedMode = selectBestMode(from: modes, plan: plan) else {
@@ -273,13 +348,46 @@ public final class DisplayTopologyManager: Sendable {
             throw DisplayTopologyError.configurationFailed(completeErr, "CGCompleteDisplayConfiguration")
         }
 
+        let selectedDescriptor = ModeDescriptor(
+            width: selectedMode.width,
+            height: selectedMode.height,
+            pixelWidth: selectedMode.pixelWidth,
+            pixelHeight: selectedMode.pixelHeight,
+            refreshRate: selectedMode.refreshRate
+        )
         let settleDeadline = Date().addingTimeInterval(0.5)
+        var settled = false
         while Date() < settleDeadline {
-            if let current = CGDisplayCopyDisplayMode(displayID),
-               current.width == selectedMode.width && current.height == selectedMode.height {
-                break
+            if let current = CGDisplayCopyDisplayMode(displayID) {
+                let currentDesc = ModeDescriptor(
+                    width: current.width,
+                    height: current.height,
+                    pixelWidth: current.pixelWidth,
+                    pixelHeight: current.pixelHeight,
+                    refreshRate: current.refreshRate
+                )
+                if Self.modeMatchesDescriptor(currentDesc, target: selectedDescriptor) {
+                    settled = true
+                    break
+                }
             }
             Thread.sleep(forTimeInterval: 0.025)
+        }
+        if !settled || !Self.modeMatchesPlan(selectedDescriptor, plan: plan) {
+            logger?.warn(
+                "topology.mode_apply_settle_warning",
+                "Virtual display mode update completed without exact mode settle match.",
+                fields: [
+                    "display_id": .int(Int(displayID)),
+                    "settled": .bool(settled),
+                    "target_matches_plan": .bool(Self.modeMatchesPlan(selectedDescriptor, plan: plan)),
+                    "logical_width": .int(selectedMode.width),
+                    "logical_height": .int(selectedMode.height),
+                    "pixel_width": .int(selectedMode.pixelWidth),
+                    "pixel_height": .int(selectedMode.pixelHeight),
+                    "refresh_rate": .double(selectedMode.refreshRate)
+                ]
+            )
         }
 
         let appliedHiDPI = selectedMode.pixelWidth > selectedMode.width
@@ -451,23 +559,37 @@ public final class DisplayTopologyManager: Sendable {
         }
     }
 
-    public static func hasExactMatchingMode(descriptors: [ModeDescriptor], plan: VirtualDisplayPlan) -> Bool {
-        let matchingResolution = descriptors.filter { mode in
-            guard mode.width == plan.targetLogicalWidth && mode.height == plan.targetLogicalHeight else {
-                return false
-            }
-            if plan.hiDPI {
-                return mode.pixelWidth > mode.width
-            }
-            return true
+    public static func modeMatchesPlan(_ mode: ModeDescriptor, plan: VirtualDisplayPlan) -> Bool {
+        guard mode.width == plan.targetLogicalWidth && mode.height == plan.targetLogicalHeight else {
+            return false
         }
-        guard !matchingResolution.isEmpty else { return false }
-
+        let expectedScale = plan.hiDPI ? 2 : 1
+        guard mode.pixelWidth == plan.targetLogicalWidth * expectedScale &&
+              mode.pixelHeight == plan.targetLogicalHeight * expectedScale else {
+            return false
+        }
         let targetRate = Double(plan.refreshRate)
-        if targetRate > 0, matchingResolution.contains(where: { $0.refreshRate > 0.5 }) {
-            return matchingResolution.contains { abs($0.refreshRate - targetRate) <= 1.5 }
+        if targetRate > 0, mode.refreshRate > 0.5 {
+            return abs(mode.refreshRate - targetRate) <= 1.5
         }
         return true
+    }
+
+    public static func modeMatchesDescriptor(_ current: ModeDescriptor, target: ModeDescriptor) -> Bool {
+        guard current.width == target.width && current.height == target.height else {
+            return false
+        }
+        guard current.pixelWidth == target.pixelWidth && current.pixelHeight == target.pixelHeight else {
+            return false
+        }
+        if target.refreshRate > 0.5, current.refreshRate > 0.5 {
+            return abs(current.refreshRate - target.refreshRate) <= 1.5
+        }
+        return true
+    }
+
+    public static func hasExactMatchingMode(descriptors: [ModeDescriptor], plan: VirtualDisplayPlan) -> Bool {
+        descriptors.contains { modeMatchesPlan($0, plan: plan) }
     }
 
     public static func selectBestModeIndex(descriptors: [ModeDescriptor], plan: VirtualDisplayPlan) -> Int? {

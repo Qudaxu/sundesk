@@ -184,6 +184,34 @@ private struct SettingsWindowView: View {
         guard navState.selectedTab == .general else {
             return navState.selectedTab.title(language: lang)
         }
+        let sync = model.sunshineSyncState
+        if !sync.isDisabledForTesting {
+            if case .createFailed = sync.displayStatus {
+                return t("Virtual display creation failed", zh: "虚拟屏创建失败")
+            }
+            if case .ambiguous = sync.sunshineInstance {
+                return t("Multiple Sunshine instances detected", zh: "检测到多个 Sunshine 实例")
+            }
+            if case .unknown(let code) = sync.sunshineInstance, code != "not_checked" {
+                return t("Unable to verify Sunshine status", zh: "无法确认 Sunshine 状态")
+            }
+            switch sync.operationState {
+            case .restarting:
+                return t("Synchronizing Sunshine…", zh: "正在同步重启 Sunshine…")
+            case .restartUnverified:
+                return t("Confirm Sunshine restart status", zh: "Sunshine 重启结果待确认")
+            case .restartFailed:
+                return t("Sunshine sync restart failed", zh: "Sunshine 同步重启失败")
+            case .idle:
+                break
+            }
+            if sync.alignment == .sunshineOlderThanDisplay {
+                return t("Restart Sunshine to align display", zh: "需要同步重启 Sunshine")
+            }
+            if sync.alignment == .sunshineNotRunning {
+                return t("Sunshine is not running", zh: "Sunshine 未运行")
+            }
+        }
         if model.syncState.remoteDataPaused || (model.shouldCheckVideo && !model.showsVideoActivity) {
             return t("Confirm remote picture status", zh: "请确认远程画面状态")
         }
@@ -277,6 +305,20 @@ private struct MacPreferencesView: View {
                         set: { _ in delegate.toggleCursorGuard() }
                     ),
                     disabled: !model.licenseState.entitlements.keymapEnabled
+                )
+
+                SDDivider()
+
+                preferenceSwitchRow(
+                    title: t("Auto-restart Sunshine when idle state is unknown", zh: "无法确认空闲时仍自动同步重启 Sunshine"),
+                    subtitle: t(
+                        "Advanced: disabled by default. If turned on, restarting SunDeck during an active unverified remote session may interrupt your stream.",
+                        zh: "高级选项（默认关闭）。开启后若无法确认当前无串流，重启 SunDeck 时可能会中断正在进行的远程画面。"
+                    ),
+                    isOn: Binding(
+                        get: { model.allowAutoRestartWhenStreamUnknown },
+                        set: { delegate.setAllowAutoRestartWhenStreamUnknown($0) }
+                    )
                 )
 
                 SDDivider()
@@ -680,6 +722,12 @@ private struct PairingSettingsView: View {
             if force { liveSunshineDevices = nil }
             return
         }
+        if let resolver = delegate.endpointResolver {
+            guard case .verified = resolver.resolveVerifiedEndpoint() else {
+                if force { liveSunshineDevices = nil }
+                return
+            }
+        }
         isPollingSunshineDevices = true
         Task { @MainActor in
             defer { isPollingSunshineDevices = false }
@@ -920,6 +968,50 @@ private struct AdvancedDiagnosticsSettingsView: View {
                                 .font(.system(size: 12, design: .monospaced))
                         }
 
+                        if let outputName = model.diagnostics.configAudit.outputName, !outputName.isEmpty {
+                            Text(t(
+                                "Warning: fixed output_name=\"\(outputName)\" in sunshine.conf may prevent capturing the virtual display.",
+                                zh: "提示：sunshine.conf 固定了 output_name=\"\(outputName)\"，可能会影响虚拟屏捕获。"
+                            ))
+                            .font(.system(size: 12))
+                            .foregroundStyle(SDTheme.warningInk)
+                        }
+
+                        SDDivider()
+
+                        HStack {
+                            Text(t("Virtual Display", zh: "虚拟屏实例"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SDTheme.inkSecondary)
+                            Spacer()
+                            Text(displayInstanceSummary)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                        }
+
+                        HStack {
+                            Text(t("Active Sunshine", zh: "活跃 Sunshine"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SDTheme.inkSecondary)
+                            Spacer()
+                            Text(sunshineInstanceSummary)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                        }
+
+                        HStack {
+                            Text(t("Startup Alignment", zh: "启动时序对齐"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SDTheme.inkSecondary)
+                            Spacer()
+                            Text(alignmentSummary)
+                                .font(.system(size: 12, weight: .medium))
+                            Button(t("Re-check", zh: "重新检查")) {
+                                delegate.recheckSunshineSync()
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                        }
+
                         if let hint = SunshineVersionAdvisor.evaluateUpdateHint(
                             installed: model.diagnostics.sunshine.installed,
                             detectedVersion: model.diagnostics.sunshine.detectedVersion,
@@ -984,18 +1076,29 @@ private struct AdvancedDiagnosticsSettingsView: View {
                         }
 
                         HStack(spacing: 8) {
-                            Button(t("Reset virtual display…", zh: "重置虚拟屏…")) { confirmReset = true }
-                                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
-                                .disabled(model.displayState.activeDisplayId == nil)
-                                .alert(t("Reset the virtual display?", zh: "重置虚拟屏？"), isPresented: $confirmReset) {
-                                    Button(t("Cancel", zh: "取消"), role: .cancel) {}
-                                    Button(t("Reset", zh: "重置"), role: .destructive) {
-                                        delegate.destroyVirtualDisplay()
-                                        actionFeedback = t("Display reset requested. Check the picture on your client.", zh: "已请求重置显示。请在客户端检查画面。")
-                                    }
-                                } message: {
-                                    Text(t("The current picture may be interrupted.", zh: "当前画面可能会中断。"))
+                            if model.displayState.activeDisplayId == nil && model.licenseState.entitlements.virtualDisplayEnabled {
+                                Button(t("Retry virtual display", zh: "重试创建虚拟屏")) {
+                                    delegate.retryCreateStandbyDisplay()
+                                    actionFeedback = t("Requested standby virtual display creation.", zh: "已请求重新创建待命虚拟屏。")
                                 }
+                                .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                            } else {
+                                Button(t("Reset virtual display…", zh: "重置虚拟屏…")) { confirmReset = true }
+                                    .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                                    .disabled(!model.licenseState.entitlements.virtualDisplayEnabled)
+                                    .alert(t("Reset the virtual display and sync Sunshine?", zh: "重置虚拟屏并同步重启 Sunshine？"), isPresented: $confirmReset) {
+                                        Button(t("Cancel", zh: "取消"), role: .cancel) {}
+                                        Button(t("Reset & Restart", zh: "重置并重启"), role: .destructive) {
+                                            delegate.resetVirtualDisplayAndSyncSunshine()
+                                            actionFeedback = t("Display reset and Sunshine sync requested. Check the picture on your client.", zh: "已请求重建虚拟屏并同步重启 Sunshine，请在客户端核对画面。")
+                                        }
+                                    } message: {
+                                        Text(t(
+                                            "The current picture will be interrupted while the virtual display is recreated and Sunshine restarts. Make sure you can reach this Mac locally.",
+                                            zh: "重建虚拟屏并重启 Sunshine 会中断当前画面。请确认可以在本机操作这台 Mac 后再继续。"
+                                        ))
+                                    }
+                            }
 
                             Button(t("Restart keymap", zh: "重启键盘引擎")) {
                                 delegate.retryInputInterceptor()
@@ -1020,6 +1123,59 @@ private struct AdvancedDiagnosticsSettingsView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(SDTheme.inkSecondary)
             }
+        }
+    }
+
+    private var displayInstanceSummary: String {
+        let state = model.displayState
+        guard let id = state.activeDisplayId else {
+            return t("Inactive", zh: "未激活")
+        }
+        let timeStr = state.displayCreatedAt.map { $0.formatted(date: .omitted, time: .standard) } ?? "-"
+        return "#\(id) · gen \(state.displayGeneration) · \(timeStr)"
+    }
+
+    private var sunshineInstanceSummary: String {
+        switch model.sunshineSyncState.sunshineInstance {
+        case .notRunning:
+            return t("Not running", zh: "未运行")
+        case .singleActive(let proc):
+            let timeStr = proc.startTime.formatted(date: .omitted, time: .standard)
+            return "PID \(proc.pid) · \(proc.installKind.rawValue) · \(timeStr)"
+        case .ambiguous(let count, let pids):
+            let list = pids.map(String.init).joined(separator: ",")
+            return t("Ambiguous (\(count)): \(list)", zh: "多实例冲突(\(count)): \(list)")
+        case .unknown(let code):
+            return t("Unknown (\(code))", zh: "未知(\(code))")
+        }
+    }
+
+    private var alignmentSummary: String {
+        let sync = model.sunshineSyncState
+        if sync.isDisabledForTesting {
+            return t("Disabled (test)", zh: "测试模式已禁用")
+        }
+        switch sync.operationState {
+        case .restarting:
+            return t("Restarting…", zh: "同步重启中…")
+        case .restartUnverified(_, let code):
+            return t("Unverified (\(code))", zh: "待确认(\(code))")
+        case .restartFailed(_, let code, _):
+            return t("Failed (\(code))", zh: "失败(\(code))")
+        case .idle:
+            break
+        }
+        switch sync.alignment {
+        case .aligned:
+            return t("Aligned", zh: "已对齐")
+        case .sunshineOlderThanDisplay:
+            return t("Restart needed", zh: "需重启 Sunshine")
+        case .sunshineNotRunning:
+            return t("Sunshine stopped", zh: "Sunshine 未运行")
+        case .notApplicable:
+            return t("N/A", zh: "不适用")
+        case .unknown:
+            return t("Unknown", zh: "未知")
         }
     }
 }

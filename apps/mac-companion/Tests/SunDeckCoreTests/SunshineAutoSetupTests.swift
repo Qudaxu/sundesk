@@ -395,32 +395,70 @@ final class SunshineAutoSetupTests: XCTestCase {
         XCTAssertEqual(box.clientName, "WIN-WORK")
     }
 
-    func testRestartSunshineRecoversWhenSocketDropsBeforeHTTPResponse() async {
+    func testRestartSunshineRecoversWhenSocketDropsAndNewPIDConfirmed() async {
+        final class PIDSequenceBox: @unchecked Sendable {
+            var values: [[Int32]] = [[100], [100], [200]]
+            func next() -> [Int32] {
+                if values.count > 1 { return values.removeFirst() }
+                return values[0]
+            }
+        }
         let store = InMemoryCredentialStore()
         store.stored = SunshineCredentials(username: "sunshine", password: "secret")
         let transport = StubRESTTransport()
         let dropped = URLError(.networkConnectionLost)
         transport.results = [
             .failure(dropped),                      // POST /api/restart connection dropped by Sunshine
-            .failure(URLError(.cannotConnectToHost)), // 1st probe while restarting
-            .success((Data("{}".utf8), 200))        // 2nd probe back online and authenticated
+            .success((Data("{}".utf8), 200))        // Probe after new PID 200 appears
+        ]
+        let pids = PIDSequenceBox()
+
+        let client = SunshineAPIClient(
+            credentialStore: store,
+            transport: transport,
+            runningPIDsProvider: { pids.next() },
+            restartVerifyMaxAttempts: 3,
+            restartVerifyPollIntervalNanoseconds: 1_000_000
+        )
+        let res = await client.restartSunshine()
+        if case .failure(let err) = res {
+            XCTFail("Expected restart recovery success when PID changed, got \(err)")
+        }
+        XCTAssertEqual(transport.requests.map { $0.url?.path }, ["/api/restart", "/api/config"])
+    }
+
+    func testRestartSunshineReturnsUnverifiedWhenPIDDoesNotChangeAfterDrop() async {
+        let store = InMemoryCredentialStore()
+        store.stored = SunshineCredentials(username: "sunshine", password: "secret")
+        let transport = StubRESTTransport()
+        transport.results = [
+            .failure(URLError(.networkConnectionLost)),
+            .success((Data("{}".utf8), 200)),
+            .success((Data("{}".utf8), 200))
         ]
 
         let client = SunshineAPIClient(
             credentialStore: store,
             transport: transport,
             runningPIDsProvider: { [100] },
-            restartVerifyMaxAttempts: 3,
+            restartVerifyMaxAttempts: 2,
             restartVerifyPollIntervalNanoseconds: 1_000_000
         )
         let res = await client.restartSunshine()
-        if case .failure(let err) = res {
-            XCTFail("Expected restart recovery success, got \(err)")
+        guard case .failure(let err) = res else {
+            return XCTFail("Expected unverified failure when PID never changed")
         }
-        XCTAssertEqual(transport.requests.map { $0.url?.path }, ["/api/restart", "/api/config", "/api/config"])
+        XCTAssertTrue(err.error.retryable)
     }
 
     func testRestartSunshineReturnsNonRetryableFailureOnUnauthorizedProbeAfterDrop() async {
+        final class PIDSequenceBox: @unchecked Sendable {
+            var values: [[Int32]] = [[100], [200]]
+            func next() -> [Int32] {
+                if values.count > 1 { return values.removeFirst() }
+                return values[0]
+            }
+        }
         let store = InMemoryCredentialStore()
         store.stored = SunshineCredentials(username: "sunshine", password: "wrong")
         let transport = StubRESTTransport()
@@ -428,11 +466,12 @@ final class SunshineAutoSetupTests: XCTestCase {
             .failure(URLError(.networkConnectionLost)),
             .success((Data("{\"error\":\"Unauthorized\"}".utf8), 401))
         ]
+        let pids = PIDSequenceBox()
 
         let client = SunshineAPIClient(
             credentialStore: store,
             transport: transport,
-            runningPIDsProvider: { [100] },
+            runningPIDsProvider: { pids.next() },
             restartVerifyMaxAttempts: 3,
             restartVerifyPollIntervalNanoseconds: 1_000_000
         )
