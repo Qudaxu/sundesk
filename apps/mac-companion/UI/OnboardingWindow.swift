@@ -1040,8 +1040,8 @@ private struct OnboardingWindowView: View {
             autoSetupStatusText = t("Coordinator unavailable. Please restart Sunshine manually.", zh: "协调服务暂不可用，请手动重启 Sunshine。")
             return
         }
-        let afterAuto = await coordinator.requestAutoRestartIfSafe(forceEvenIfAligned: configChanged)
-        handleOnboardingRestartOutcome(afterAuto)
+        let autoOutcome = await coordinator.requestAutoRestartIfSafe(forceEvenIfAligned: configChanged)
+        handleOnboardingRestartOutcome(autoOutcome.snapshot, requireVerifiedRestart: needsRestart, didVerifyRestart: autoOutcome.didVerifyRestart)
     }
 
     @MainActor
@@ -1056,8 +1056,8 @@ private struct OnboardingWindowView: View {
                 try KeychainSunshineCredentialStore().saveCredentials(credentials)
                 existingPass = ""
                 if let coordinator = delegate.sunshineCoordinator {
-                    let afterAuto = await coordinator.requestAutoRestartIfSafe(forceEvenIfAligned: true)
-                    handleOnboardingRestartOutcome(afterAuto)
+                    let autoOutcome = await coordinator.requestAutoRestartIfSafe(forceEvenIfAligned: true)
+                    handleOnboardingRestartOutcome(autoOutcome.snapshot, requireVerifiedRestart: true, didVerifyRestart: autoOutcome.didVerifyRestart)
                 } else {
                     autoSetupPhase = .needsManualRestart
                     autoSetupStatusText = t("Coordinator unavailable. Please restart Sunshine manually.", zh: "协调服务暂不可用，请手动重启 Sunshine。")
@@ -1096,15 +1096,19 @@ private struct OnboardingWindowView: View {
         await coordinator.requestManualRestart(forceEvenIfAligned: true)
         let snap = coordinator.currentSnapshot()
         delegate.refreshDiagnostics()
-        handleOnboardingRestartOutcome(snap)
+        handleOnboardingRestartOutcome(snap, requireVerifiedRestart: true, didVerifyRestart: snap.operationState == .idle && snap.alignment == .aligned)
     }
 
     @MainActor
-    private func handleOnboardingRestartOutcome(_ snap: SunshineCoordinationSnapshot) {
+    private func handleOnboardingRestartOutcome(
+        _ snap: SunshineCoordinationSnapshot,
+        requireVerifiedRestart: Bool = false,
+        didVerifyRestart: Bool = false
+    ) {
         delegate.refreshDiagnostics()
         switch snap.operationState {
         case .idle:
-            if snap.alignment == .aligned {
+            if snap.alignment == .aligned && (!requireVerifiedRestart || didVerifyRestart) {
                 finishAutoSetup(
                     t("Sunshine restarted and configuration verified.", zh: "远程画面服务已重启并通过校验。"),
                     requireAlignedTiming: true,
@@ -1113,8 +1117,8 @@ private struct OnboardingWindowView: View {
             } else {
                 autoSetupPhase = .needsManualRestart
                 autoSetupStatusText = t(
-                    "Sunshine could not be verified as aligned with the virtual display. Please check or restart Sunshine manually.",
-                    zh: "未能确认 Sunshine 已与虚拟屏对齐。请确认无活跃远程画面后手动点击重启。"
+                    "Sunshine restart was skipped or could not be verified yet. Please confirm there is no active stream and restart Sunshine manually.",
+                    zh: "为避免中断当前画面，尚未自动重启 Sunshine。请确认无活跃远程会话后点击下方手动重启。"
                 )
             }
         case .restartFailed(_, _, let requiresCredentials) where requiresCredentials:
@@ -1149,7 +1153,9 @@ private struct OnboardingWindowView: View {
             return
         }
         autoSetupPhase = .ready
-        preparedPreset = preparationSelection
+        if requireAlignedTiming {
+            preparedPreset = preparationSelection
+        }
         autoSetupProgress = 1.0
         autoSetupStatusText = message
     }

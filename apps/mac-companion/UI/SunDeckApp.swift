@@ -633,7 +633,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     func recheckSunshineSync() {
         guard let coordinator = sunshineCoordinator else { return }
         Task { @MainActor [weak self] in
-            await coordinator.recheckNow(allowAutoRestart: false)
+            await coordinator.recheckNow(allowAutoRestart: false, performAuthProbeOnUnverified: true)
             self?.refreshDiagnostics()
         }
     }

@@ -526,7 +526,10 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             guard displayGeneration == expectedGeneration else {
                 return activeDisplay.map { .alreadyReady(generation: displayGeneration, displayID: Int($0.displayID)) } ?? .standbyDisabled
             }
-            guard !isStreamingSession && pendingSessionStarts == 0 else {
+            stateLock.lock()
+            let hasPendingStart = pendingSessionStarts > 0
+            stateLock.unlock()
+            guard !isStreamingSession && !hasPendingStart else {
                 return activeDisplay.map { .alreadyReady(generation: displayGeneration, displayID: Int($0.displayID)) } ?? .standbyDisabled
             }
             if let existing = activeDisplay, driver.displayHealthState(existing.displayID) == .healthy {
@@ -643,10 +646,11 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         origin: SessionOrigin = .ipcStream
     ) -> IPCResponse {
         // Immediately mark an in-flight session start under stateLock BEFORE entering queue.sync
-        // so SunshineLifecycleCoordinator Phase A cannot see a stale idle epoch during mode switch/creation.
+        // so SunshineLifecycleCoordinator Phase A cannot see a stale idle state during mode switch/creation.
+        // Do NOT mutate authoritative `sessionEpoch` until entitlement passes inside queue.sync so a
+        // trial-expired rejected sessionStart never invalidates an existing active session's watchdog epoch.
         stateLock.lock()
         pendingSessionStarts += 1
-        let provisionalEpoch = cachedSnapshot.sessionEpoch &+ 1
         let prev = cachedSnapshot
         cachedSnapshot = VirtualDisplayStateSnapshot(
             activeDisplayId: prev.activeDisplayId,
@@ -664,7 +668,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             sunshineRestartHint: prev.sunshineRestartHint,
             displayGeneration: prev.displayGeneration,
             displayCreatedAt: prev.displayCreatedAt,
-            sessionEpoch: provisionalEpoch,
+            sessionEpoch: prev.sessionEpoch,
             isStreamingSession: true,
             sessionOrigin: origin
         )
@@ -700,7 +704,6 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     : snap
                 stateLock.unlock()
             }
-            sessionEpoch &+= 1
             guard virtualDisplayCreationAllowed() else {
                 logger.warn(
                     "virtual_display.session_start_blocked_trial_expired",
@@ -715,6 +718,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     retryable: false
                 ))
             }
+            sessionEpoch &+= 1
             let effectiveMode: ScaleMode
             let effectiveClientSize: (width: Int, height: Int, fps: Int)
             let plan: VirtualDisplayPlan

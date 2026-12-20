@@ -840,26 +840,27 @@ public enum SystemDiagnostics {
                 allPorts.insert(port)
 
                 let vflag = ini.insi_vflag
-                var acceptsLoopback = false
+                var acceptsIPv4Loopback = false
                 if (vflag & UInt8(INI_IPV4)) != 0 {
                     let addr = ini.insi_laddr.ina_46.i46a_addr4.s_addr
                     let hostOrder = UInt32(bigEndian: addr)
-                    if hostOrder == INADDR_ANY || (hostOrder & 0xFF00_0000) == 0x7F00_0000 {
-                        acceptsLoopback = true
+                    // Actual REST requests connect strictly to IPv4 127.0.0.1.
+                    if hostOrder == INADDR_ANY || hostOrder == INADDR_LOOPBACK {
+                        acceptsIPv4Loopback = true
                     }
                 }
                 if (vflag & UInt8(INI_IPV6)) != 0 {
                     let b = ini.insi_laddr.ina_6.__u6_addr.__u6_addr8
-                    let isAny = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9 | b.10 | b.11 | b.12 | b.13 | b.14 | b.15) == 0
-                    let isLoopback = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9 | b.10 | b.11 | b.12 | b.13 | b.14) == 0 && b.15 == 1
-                    let isMappedLoopback = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9) == 0
+                    let isAnyV6 = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9 | b.10 | b.11 | b.12 | b.13 | b.14 | b.15) == 0
+                    let isMappedLoopbackV4 = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9) == 0
                         && b.10 == 0xFF && b.11 == 0xFF
-                        && b.12 == 127
-                    if isAny || isLoopback || isMappedLoopback {
-                        acceptsLoopback = true
+                        && b.12 == 127 && b.13 == 0 && b.14 == 0 && b.15 == 1
+                    // Accept IPv6 dual-stack wildcard (::) or ::ffff:127.0.0.1, NOT ::1 alone.
+                    if isAnyV6 || isMappedLoopbackV4 {
+                        acceptsIPv4Loopback = true
                     }
                 }
-                if acceptsLoopback {
+                if acceptsIPv4Loopback {
                     loopbackPorts.insert(port)
                 }
             }

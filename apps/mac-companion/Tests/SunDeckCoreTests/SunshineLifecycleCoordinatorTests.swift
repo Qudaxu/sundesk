@@ -109,8 +109,12 @@ private final class SyncMockActions: SunshineLifecycleActions, @unchecked Sendab
     func restartViaREST(
         minimumStartTime: Date,
         timeoutSeconds: TimeInterval,
-        expectedTarget: (pid: Int32, startTime: Date)?
+        expectedTarget: (pid: Int32, startTime: Date)?,
+        preSendGuard: (@Sendable () -> Bool)?
     ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
+        if let preSendGuard, !preSendGuard() {
+            return .failure(IPCErrorResponse(code: .controlApplyFailed, message: "preSendGuard rejected", retryable: true))
+        }
         restRestartCount += 1
         onAfterREST?()
         return restResult

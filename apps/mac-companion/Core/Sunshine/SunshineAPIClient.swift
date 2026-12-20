@@ -299,7 +299,8 @@ public final class SunshineAPIClient: @unchecked Sendable {
         minimumStartTime: Date,
         timeoutSeconds: TimeInterval = 10.0,
         credentials: SunshineCredentials? = nil,
-        expectedTarget: (pid: Int32, startTime: Date)? = nil
+        expectedTarget: (pid: Int32, startTime: Date)? = nil,
+        preSendGuard: (@Sendable () -> Bool)? = nil
     ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
         guard let creds = credentials ?? credentialStore.loadCredentials() else {
             return .failure(IPCErrorResponse(
@@ -344,13 +345,24 @@ public final class SunshineAPIClient: @unchecked Sendable {
             ))
         }
 
-        let beforeDiscovery = processDiscoveryProvider?()
         let beforePIDs = runningPIDsProvider()
         let beforeProc: SunshineProcessInfo? = {
             if let resolvedProcess { return resolvedProcess }
-            if case .singleActive(let proc) = beforeDiscovery { return proc }
+            if case .singleActive(let proc) = processDiscoveryProvider?() { return proc }
             return nil
         }()
+
+        // Final microsecond guard right before POST /api/restart.
+        if let preSendGuard, !preSendGuard() {
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: SunDeckL10n.t(
+                    "Session or display state changed right before restart request; cancelled safely.",
+                    zh: "发送重启请求前会话或显示状态发生变化，已安全取消。"
+                ),
+                retryable: true
+            ))
+        }
 
         var request = URLRequest(url: url, timeoutInterval: 4.0)
         request.httpMethod = "POST"
