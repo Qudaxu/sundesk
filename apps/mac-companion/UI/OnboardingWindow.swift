@@ -144,6 +144,7 @@ private struct OnboardingWindowView: View {
     @AppStorage("SunDeckOnboardingOffNetworkVerified") private var offNetworkVerified = false
     @State private var pictureTestFailed = false
     @State private var companionPairingBaseline: Set<String> = []
+    @State private var confirmRelaunchForPermissions = false
     @AppStorage("SunDeckOnboardingUsesScreenSharing") private var useAppleScreenSharing = false
 
     private let pollTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
@@ -440,10 +441,13 @@ private struct OnboardingWindowView: View {
                         .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                         .disabled(existingUser.isEmpty || existingPass.isEmpty)
                         Button(t("Skip for Now", zh: "暂时跳过")) {
-                            finishAutoSetup(t(
-                                "Display preset saved. You can enter Sunshine credentials later.",
-                                zh: "本机画面配置已写入，远程服务凭据可稍后补充。"
-                            ))
+                            Task { @MainActor in
+                                await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
+                                finishAutoSetup(t(
+                                    "Display preset saved. You can enter Sunshine credentials later.",
+                                    zh: "本机画面配置已写入，远程服务凭据可稍后补充。"
+                                ), requireAlignedTiming: false)
+                            }
                         }
                         .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                     }
@@ -467,7 +471,10 @@ private struct OnboardingWindowView: View {
                         }
                         .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
                         Button(t("Already Restarted", zh: "已重启，继续下一步")) {
-                            finishAutoSetup(t("Sunshine configuration verified.", zh: "远程画面配置已通过检查。"))
+                            Task { @MainActor in
+                                await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
+                                finishAutoSetup(t("Sunshine configuration checked.", zh: "已重新检查远程画面配置与启动顺序。"), requireAlignedTiming: true)
+                            }
                         }
                         Button(t("Re-enter Credentials", zh: "重新输入凭据")) {
                             presentExistingCredentialEntry(t("Please re-enter your Sunshine admin credentials.", zh: "请重新输入 Sunshine 管理凭据。"))
@@ -607,9 +614,20 @@ private struct OnboardingWindowView: View {
                             .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
                         }
                         Button(t("Relaunch SunDeck", zh: "重启 SunDeck 刷新权限")) {
-                            delegate.relaunchApplication()
+                            confirmRelaunchForPermissions = true
                         }
                         .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                        .alert(t("Relaunch SunDeck now?", zh: "立即重启 SunDeck？"), isPresented: $confirmRelaunchForPermissions) {
+                            Button(t("Cancel", zh: "取消"), role: .cancel) {}
+                            Button(t("Relaunch", zh: "重启 SunDeck")) {
+                                delegate.relaunchApplication()
+                            }
+                        } message: {
+                            Text(t(
+                                "Relaunching SunDeck recreates its virtual display. If Sunshine is already running, you may need to restart Sunshine afterward to keep display scaling and mouse input aligned.",
+                                zh: "重启 SunDeck 会重建虚拟屏。若 Sunshine 正在运行，重启后可能需要同步重启 Sunshine 以确保画面比例与鼠标正常。"
+                            ))
+                        }
                         Spacer()
                     }
                 }
@@ -853,7 +871,8 @@ private struct OnboardingWindowView: View {
     private func continuePreparation() {
         guard preparedPreset == preparationSelection,
               model.diagnostics.configAudit.isOfficePresetComplete,
-              model.diagnostics.sunshine.isRunning else {
+              model.diagnostics.sunshine.isRunning,
+              model.sunshineSyncState.alignment != .sunshineOlderThanDisplay else {
             startAutoSetupPipeline()
             return
         }
@@ -865,14 +884,18 @@ private struct OnboardingWindowView: View {
                 let status = await delegate.dependencyInstaller.detectTailscaleStatus()
                 tailscaleStatus = status
                 if status.isReady {
-                    finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"))
+                    await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
+                    finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"), requireAlignedTiming: true)
                 } else {
                     autoSetupPhase = .idle
                     startAutoSetupPipeline()
                 }
             }
         } else {
-            finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"))
+            Task { @MainActor in
+                await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
+                finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"), requireAlignedTiming: true)
+            }
         }
     }
 
@@ -973,6 +996,9 @@ private struct OnboardingWindowView: View {
 
         _ = await delegate.sunshineConfigManagerInstance.launchSunshineIfNeeded(diagnostics: diag)
         delegate.refreshDiagnostics()
+        let latestDiag = SystemDiagnostics.detectSunshineInstallation()
+        await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
+        let syncSnap = delegate.model.sunshineSyncState
 
         if case .existingUserCredentialsRequired = credResult {
             autoSetupPhase = .needsExistingCredentials
@@ -981,10 +1007,14 @@ private struct OnboardingWindowView: View {
         }
 
         autoSetupProgress = 0.9
-        if applyResult.changedKeys.isEmpty && diag.isRunning {
+        let configChanged = !applyResult.changedKeys.isEmpty
+        let needsTimingRestart = (syncSnap.alignment == .sunshineOlderThanDisplay)
+        let needsRestart = configChanged || needsTimingRestart
+
+        if !needsRestart && latestDiag.isRunning {
             switch await delegate.sunshineAPIClient.probeAuthState() {
             case .authenticated:
-                finishAutoSetup(t("Your Mac is configured and ready!", zh: "本机已自动配置完成！"))
+                finishAutoSetup(t("Your Mac is configured and ready!", zh: "本机已自动配置完成！"), requireAlignedTiming: true)
                 return
             case .unauthorized:
                 presentExistingCredentialEntry(t("Local Sunshine credentials were rejected. Please re-authorize.", zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"))
@@ -997,18 +1027,7 @@ private struct OnboardingWindowView: View {
             }
         }
 
-        let restartRes = await delegate.sunshineAPIClient.restartSunshine()
-        switch restartRes {
-        case .success:
-            finishAutoSetup(t("Your Mac is configured and ready!", zh: "本机已自动配置完成！"))
-        case .failure(let error):
-            if !error.error.retryable {
-                presentExistingCredentialEntry(error.error.message)
-            } else {
-                autoSetupPhase = .needsManualRestart
-                autoSetupStatusText = t("Waiting for Sunshine restart confirmation. Please try again.", zh: "远程画面服务还未确认重启，请重试。")
-            }
-        }
+        await retryRestartSunshine()
     }
 
     @MainActor
@@ -1049,28 +1068,38 @@ private struct OnboardingWindowView: View {
     private func retryRestartSunshine() async {
         autoSetupPhase = .configuringHost
         autoSetupStatusText = t("Restarting Sunshine…", zh: "正在重新启动远程画面服务…")
-        let res = await delegate.sunshineAPIClient.restartSunshine()
-        switch res {
-        case .success:
-            finishAutoSetup(t("Sunshine restarted and configuration verified.", zh: "远程画面服务已接收重启请求，配置已通过检查。"))
-        case .failure(let error):
-            if !error.error.retryable {
-                presentExistingCredentialEntry(error.error.message)
-            } else {
-                autoSetupPhase = .needsManualRestart
-                autoSetupStatusText = t("Could not restart Sunshine automatically. Confirm it is running and retry.", zh: "未能自动重启服务，请确认服务正在运行后重试。")
-            }
+        guard let coordinator = delegate.sunshineCoordinator else {
+            autoSetupPhase = .needsManualRestart
+            autoSetupStatusText = t("Coordinator unavailable. Please restart Sunshine manually.", zh: "协调服务暂不可用，请手动重启 Sunshine。")
+            return
+        }
+        await coordinator.requestManualRestart(forceEvenIfAligned: true)
+        let snap = coordinator.currentSnapshot()
+        delegate.refreshDiagnostics()
+        switch snap.operationState {
+        case .idle:
+            finishAutoSetup(t("Sunshine restarted and configuration verified.", zh: "远程画面服务已重启并通过校验。"), requireAlignedTiming: true)
+        case .restartFailed(_, _, let requiresCredentials) where requiresCredentials:
+            presentExistingCredentialEntry(t("Local Sunshine admin credentials are required or rejected.", zh: "需要重新输入本机 Sunshine 管理凭据。"))
+        case .restartUnverified, .restartFailed, .restarting:
+            autoSetupPhase = .needsManualRestart
+            autoSetupStatusText = t("Sunshine restart could not be confirmed yet. Please check status before retrying.", zh: "尚未确认 Sunshine 完成重启，请确认状态后再重试。")
         }
     }
 
     @MainActor
-    private func finishAutoSetup(_ message: String) {
+    private func finishAutoSetup(_ message: String, requireAlignedTiming: Bool = false) {
         delegate.refreshDiagnostics()
         let audit = model.diagnostics.configAudit
         guard audit.isOfficePresetComplete else {
             let keys = audit.presetItems.filter(\.needsChange).map(\.key).joined(separator: ", ")
             autoSetupStatusText = t("Display preset check incomplete", zh: "画面配置尚未通过检查")
             autoSetupPhase = .failed(t("Please re-apply preset. Pending keys: \(keys)", zh: "请重新应用预设。待检查的配置项：\(keys)"))
+            return
+        }
+        if requireAlignedTiming && model.sunshineSyncState.alignment == .sunshineOlderThanDisplay {
+            autoSetupPhase = .needsManualRestart
+            autoSetupStatusText = t("Sunshine started before the current virtual display. Restart Sunshine to align display and mouse input.", zh: "Sunshine 早于当前虚拟屏启动，请先重启 Sunshine 以确保画面比例与鼠标正常。")
             return
         }
         autoSetupPhase = .ready

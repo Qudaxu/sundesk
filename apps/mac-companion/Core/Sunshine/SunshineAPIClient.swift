@@ -126,7 +126,12 @@ public struct DefaultSunshineRESTTransport: SunshineRESTTransport {
     }
 }
 
-/// Official local Sunshine REST API client (`https://127.0.0.1:47990`).
+public enum SunshineRestartOutcome: Equatable, Sendable {
+    case verified(newPID: Int32, startTime: Date)
+    case unverified(reasonCode: String)
+}
+
+/// Official local Sunshine REST API client (`https://127.0.0.1:<port+1>`).
 /// Never logs Basic Auth headers, passwords, or pairing PINs.
 public final class SunshineAPIClient: @unchecked Sendable {
     public static let defaultBaseURL = URL(string: "https://127.0.0.1:47990")!
@@ -135,7 +140,10 @@ public final class SunshineAPIClient: @unchecked Sendable {
     private let credentialStore: SunshineCredentialStoring
     private let transport: SunshineRESTTransport
     private let logger: StructuredLogger?
+    private let endpointResolver: SunshineEndpointResolving?
+    private let processDiscoveryProvider: (@Sendable () -> SunshineProcessDiscoveryResult)?
     private let runningPIDsProvider: @Sendable () -> [Int32]
+    private let clock: @Sendable () -> Date
     private let restartVerifyMaxAttempts: Int
     private let restartVerifyPollIntervalNanoseconds: UInt64
 
@@ -144,21 +152,83 @@ public final class SunshineAPIClient: @unchecked Sendable {
         credentialStore: SunshineCredentialStoring = KeychainSunshineCredentialStore(),
         transport: SunshineRESTTransport = DefaultSunshineRESTTransport(),
         logger: StructuredLogger? = nil,
+        endpointResolver: SunshineEndpointResolving? = nil,
+        processDiscoveryProvider: (@Sendable () -> SunshineProcessDiscoveryResult)? = nil,
         runningPIDsProvider: @escaping @Sendable () -> [Int32] = { SystemDiagnostics.findRunningSunshinePIDs() },
-        restartVerifyMaxAttempts: Int = 10,
+        clock: @escaping @Sendable () -> Date = { Date() },
+        restartVerifyMaxAttempts: Int = 20,
         restartVerifyPollIntervalNanoseconds: UInt64 = 500_000_000
     ) {
         self.baseURL = baseURL
         self.credentialStore = credentialStore
         self.transport = transport
         self.logger = logger
+        self.endpointResolver = endpointResolver
+        self.processDiscoveryProvider = processDiscoveryProvider
         self.runningPIDsProvider = runningPIDsProvider
+        self.clock = clock
         self.restartVerifyMaxAttempts = max(1, restartVerifyMaxAttempts)
         self.restartVerifyPollIntervalNanoseconds = restartVerifyPollIntervalNanoseconds
     }
 
+    public func hasSavedCredentials() -> Bool {
+        credentialStore.loadCredentials() != nil
+    }
+
+    private func resolveTargetBaseURL() -> Result<URL, IPCErrorResponse> {
+        guard let endpointResolver else {
+            return .success(baseURL)
+        }
+        switch endpointResolver.resolveVerifiedEndpoint() {
+        case .verified(let resolvedURL, _, _, _):
+            return .success(resolvedURL)
+        case .unverified(let reasonCode):
+            logger?.warn(
+                "sunshine.endpoint_unverified",
+                "Refused to send Sunshine REST request because local endpoint ownership could not be verified.",
+                fields: ["reason_code": .string(reasonCode)]
+            )
+            return .failure(IPCErrorResponse(
+                code: .controlApplyFailed,
+                message: SunDeckL10n.t(
+                    "Unable to verify local Sunshine service port ownership (\(reasonCode)). Refused to send admin credentials.",
+                    zh: "无法核实本机 Sunshine 管理端口归属（\(reasonCode)），已拒绝发送管理凭据。"
+                ),
+                retryable: false
+            ))
+        }
+    }
+
+    public func queryIdleSafety(credentials: SunshineCredentials? = nil) async -> SunshineActivityState {
+        guard let creds = credentials ?? credentialStore.loadCredentials(),
+              case .success(let resolvedBaseURL) = resolveTargetBaseURL(),
+              let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
+            return .unknown
+        }
+        let authHeader = "Basic \(authData.base64EncodedString())"
+        for path in ["/api/apps", "/api/config"] {
+            guard let url = URL(string: path, relativeTo: resolvedBaseURL) else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 2.0)
+            request.httpMethod = "GET"
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+            do {
+                let (data, statusCode) = try await transport.send(request)
+                guard (200..<300).contains(statusCode) else { continue }
+                if let state = DefaultSunshineStatusProvider.activityState(from: data) {
+                    return state
+                }
+            } catch {
+                continue
+            }
+        }
+        return .unknown
+    }
+
     public func probeAuthState(credentials: SunshineCredentials? = nil) async -> SunshineAuthProbeState {
-        guard let url = URL(string: "/api/config", relativeTo: baseURL) else {
+        guard case .success(let resolvedBaseURL) = resolveTargetBaseURL() else {
+            return .unreachable
+        }
+        guard let url = URL(string: "/api/config", relativeTo: resolvedBaseURL) else {
             return .unreachable
         }
         var request = URLRequest(url: url, timeoutInterval: 3.0)
@@ -187,16 +257,54 @@ public final class SunshineAPIClient: @unchecked Sendable {
     }
 
     public func restartSunshine(credentials: SunshineCredentials? = nil) async -> Result<Void, IPCErrorResponse> {
+        let now = clock()
+        switch await restartSunshineAndVerify(
+            minimumStartTime: now,
+            timeoutSeconds: 10.0,
+            credentials: credentials
+        ) {
+        case .success(let outcome):
+            switch outcome {
+            case .verified:
+                return .success(())
+            case .unverified(let reasonCode):
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: SunDeckL10n.t(
+                        "Sunshine restart could not be confirmed yet (\(reasonCode)). Please check status before retrying.",
+                        zh: "尚未确认 Sunshine 完成重启（\(reasonCode)），请先重新检查状态后再决定是否重试。"
+                    ),
+                    retryable: true
+                ))
+            }
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    public func restartSunshineAndVerify(
+        minimumStartTime: Date,
+        timeoutSeconds: TimeInterval = 10.0,
+        credentials: SunshineCredentials? = nil
+    ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
         guard let creds = credentials ?? credentialStore.loadCredentials() else {
             return .failure(IPCErrorResponse(
                 code: .controlApplyFailed,
                 message: SunDeckL10n.t(
                     "Local Sunshine credentials not found in Keychain. Please restart Sunshine manually.",
                     zh: "未在钥匙串找到 Sunshine 本地凭据，请手动重启远程画面服务。"
-                )
+                ),
+                retryable: false
             ))
         }
-        guard let url = URL(string: "/api/restart", relativeTo: baseURL),
+        let resolvedBaseURL: URL
+        switch resolveTargetBaseURL() {
+        case .success(let url):
+            resolvedBaseURL = url
+        case .failure(let err):
+            return .failure(err)
+        }
+        guard let url = URL(string: "/api/restart", relativeTo: resolvedBaseURL),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
@@ -207,18 +315,22 @@ public final class SunshineAPIClient: @unchecked Sendable {
             ))
         }
 
+        let beforeDiscovery = processDiscoveryProvider?()
+        let beforePIDs = runningPIDsProvider()
+        let beforeProc: SunshineProcessInfo? = {
+            if case .singleActive(let proc) = beforeDiscovery {
+                return proc
+            }
+            return nil
+        }()
+
         var request = URLRequest(url: url, timeoutInterval: 4.0)
         request.httpMethod = "POST"
         request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
 
-        let beforePIDs = runningPIDsProvider()
-
+        let requestSentAt = clock()
         do {
             let (_, statusCode) = try await transport.send(request)
-            if (200..<300).contains(statusCode) {
-                logger?.info("sunshine.api_restart", "Triggered Sunshine restart via local REST API.")
-                return .success(())
-            }
             if statusCode == 401 || statusCode == 403 {
                 return .failure(IPCErrorResponse(
                     code: .controlApplyFailed,
@@ -229,54 +341,94 @@ public final class SunshineAPIClient: @unchecked Sendable {
                     retryable: false
                 ))
             }
-            return .failure(IPCErrorResponse(
-                code: .controlApplyFailed,
-                message: SunDeckL10n.t(
-                    "Sunshine local restart endpoint returned status \(statusCode).",
-                    zh: "Sunshine 本地重启接口返回状态码 \(statusCode)。"
-                ),
-                retryable: true
-            ))
+            guard (200..<300).contains(statusCode) else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: SunDeckL10n.t(
+                        "Sunshine local restart endpoint returned status \(statusCode).",
+                        zh: "Sunshine 本地重启接口返回状态码 \(statusCode)。"
+                    ),
+                    retryable: true
+                ))
+            }
+            logger?.info("sunshine.api_restart_accepted", "Sunshine REST /api/restart accepted; verifying new process.")
         } catch {
             // macOS Sunshine frequently tears down its HTTP server immediately on /api/restart
-            // before completing the response; verify whether Sunshine comes back authenticated.
-            for _ in 0..<restartVerifyMaxAttempts {
-                try? await Task.sleep(nanoseconds: restartVerifyPollIntervalNanoseconds)
-                switch await probeAuthState(credentials: creds) {
-                case .authenticated:
-                    let afterPIDs = runningPIDsProvider()
-                    logger?.info(
-                        "sunshine.api_restart_confirmed",
-                        "Confirmed Sunshine recovered after /api/restart connection close.",
-                        fields: ["pid_changed": .bool(!beforePIDs.isEmpty && afterPIDs != beforePIDs)]
-                    )
-                    return .success(())
-                case .unauthorized:
-                    return .failure(IPCErrorResponse(
-                        code: .controlApplyFailed,
-                        message: SunDeckL10n.t(
+            // before completing the response; continue into strict process+auth verification.
+            logger?.info("sunshine.api_restart_disconnected", "Sunshine closed connection during /api/restart; verifying new process.")
+        }
+
+        let deadline = requestSentAt.addingTimeInterval(max(1.0, timeoutSeconds))
+        let requiredFloor = max(minimumStartTime, requestSentAt).addingTimeInterval(-1.0)
+
+        for _ in 0..<restartVerifyMaxAttempts {
+            if clock() >= deadline {
+                break
+            }
+            try? await Task.sleep(nanoseconds: restartVerifyPollIntervalNanoseconds)
+
+            let processConfirmed: (pid: Int32, startTime: Date)?
+            if let provider = processDiscoveryProvider {
+                if case .singleActive(let afterProc) = provider() {
+                    let isNewProcess: Bool
+                    if let beforeProc {
+                        isNewProcess = (afterProc.pid != beforeProc.pid)
+                            || (afterProc.startTime.timeIntervalSince(beforeProc.startTime) > 0.5)
+                    } else {
+                        isNewProcess = true
+                    }
+                    if isNewProcess && afterProc.startTime >= requiredFloor {
+                        processConfirmed = (afterProc.pid, afterProc.startTime)
+                    } else {
+                        processConfirmed = nil
+                    }
+                } else {
+                    processConfirmed = nil
+                }
+            } else {
+                let afterPIDs = runningPIDsProvider()
+                if !afterPIDs.isEmpty && afterPIDs != beforePIDs {
+                    processConfirmed = (afterPIDs.last!, clock())
+                } else {
+                    processConfirmed = nil
+                }
+            }
+
+            guard let confirmed = processConfirmed else {
+                continue
+            }
+
+            switch await probeAuthState(credentials: creds) {
+            case .authenticated:
+                logger?.info(
+                    "sunshine.api_restart_confirmed",
+                    "Confirmed new Sunshine process is alive and authenticated after restart.",
+                    fields: ["new_pid": .int(Int(confirmed.pid))]
+                )
+                return .success(.verified(newPID: confirmed.pid, startTime: confirmed.startTime))
+            case .unauthorized:
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: SunDeckL10n.t(
                         "Local Sunshine admin credentials were rejected. Please re-authorize.",
                         zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"
                     ),
-                        retryable: false
-                    ))
-                case .unconfigured, .unreachable:
-                    continue
-                }
+                    retryable: false
+                ))
+            case .unconfigured, .unreachable:
+                continue
             }
-            return .failure(IPCErrorResponse(
-                code: .controlApplyFailed,
-                message: SunDeckL10n.t(
-                    "Could not connect to local Sunshine service. Please confirm it is running.",
-                    zh: "连接本机 Sunshine 服务失败，请确认其正在运行。"
-                ),
-                retryable: true
-            ))
         }
+
+        logger?.warn("sunshine.api_restart_unverified", "Restart verification timed out without confirming new Sunshine process.")
+        return .success(.unverified(reasonCode: "restart_verify_timeout"))
     }
 
-    private func lookupPairingId(credentials: SunshineCredentials) async -> Result<String?, IPCErrorResponse> {
-        guard let url = URL(string: "/api/pin", relativeTo: baseURL),
+    private func lookupPairingId(
+        credentials: SunshineCredentials,
+        resolvedBaseURL: URL
+    ) async -> Result<String?, IPCErrorResponse> {
+        guard let url = URL(string: "/api/pin", relativeTo: resolvedBaseURL),
               let authData = "\(credentials.username):\(credentials.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
@@ -398,7 +550,14 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 retryable: false
             ))
         }
-        guard let url = URL(string: "/api/pin", relativeTo: baseURL),
+        let resolvedBaseURL: URL
+        switch resolveTargetBaseURL() {
+        case .success(let url):
+            resolvedBaseURL = url
+        case .failure(let err):
+            return .failure(err)
+        }
+        guard let url = URL(string: "/api/pin", relativeTo: resolvedBaseURL),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
@@ -413,7 +572,7 @@ public final class SunshineAPIClient: @unchecked Sendable {
             "pin": pin,
             "name": trimmedName
         ]
-        switch await lookupPairingId(credentials: creds) {
+        switch await lookupPairingId(credentials: creds, resolvedBaseURL: resolvedBaseURL) {
         case .success(let pairingId):
             if let pairingId {
                 payload["pairing_id"] = pairingId
@@ -490,7 +649,14 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 retryable: false
             ))
         }
-        guard let url = URL(string: "/api/clients/list", relativeTo: baseURL),
+        let resolvedBaseURL: URL
+        switch resolveTargetBaseURL() {
+        case .success(let url):
+            resolvedBaseURL = url
+        case .failure(let err):
+            return .failure(err)
+        }
+        guard let url = URL(string: "/api/clients/list", relativeTo: resolvedBaseURL),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
@@ -561,7 +727,14 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 retryable: false
             ))
         }
-        guard let url = URL(string: "/api/clients/unpair", relativeTo: baseURL),
+        let resolvedBaseURL: URL
+        switch resolveTargetBaseURL() {
+        case .success(let url):
+            resolvedBaseURL = url
+        case .failure(let err):
+            return .failure(err)
+        }
+        guard let url = URL(string: "/api/clients/unpair", relativeTo: resolvedBaseURL),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,

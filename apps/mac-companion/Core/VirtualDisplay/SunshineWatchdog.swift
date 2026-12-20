@@ -28,15 +28,18 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
     private static let keychainService = "com.sundeck.sunshine.api"
     private let logger: StructuredLogger?
     private let baseURL: URL
+    private let endpointResolver: SunshineEndpointResolving?
     private let stateQueue = DispatchQueue(label: "com.sundeck.sunshine.provider")
     private var loggedMissingCredentialsHint = false
 
     public init(
         logger: StructuredLogger? = nil,
-        baseURL: URL = URL(string: "https://127.0.0.1:47990")!
+        baseURL: URL = URL(string: "https://127.0.0.1:47990")!,
+        endpointResolver: SunshineEndpointResolving? = nil
     ) {
         self.logger = logger
         self.baseURL = baseURL
+        self.endpointResolver = endpointResolver
     }
 
     public func queryActivityState() -> SunshineActivityState {
@@ -98,6 +101,16 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
     }
 
     private func queryLocalRESTAPI(credentials: SunshineCredentials) -> SunshineActivityState? {
+        let targetBaseURL: URL
+        if let endpointResolver {
+            guard case .verified(let resolvedURL, _, _, _) = endpointResolver.resolveVerifiedEndpoint() else {
+                return nil
+            }
+            targetBaseURL = resolvedURL
+        } else {
+            targetBaseURL = baseURL
+        }
+
         let session = URLSession(
             configuration: .ephemeral,
             delegate: LocalhostSelfSignedDelegate(),
@@ -113,7 +126,7 @@ public final class DefaultSunshineStatusProvider: SunshineStatusProviding, @unch
 
         let endpoints = ["/api/apps", "/api/config"]
         for path in endpoints {
-            guard let url = URL(string: path, relativeTo: baseURL) else { continue }
+            guard let url = URL(string: path, relativeTo: targetBaseURL) else { continue }
             var request = URLRequest(url: url, timeoutInterval: 2.0)
             request.httpMethod = "GET"
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")

@@ -205,6 +205,7 @@ struct EngineOverviewView: View {
     @ObservedObject var model: SunDeckCompanionModel
     let delegate: SunDeckAppDelegate
     let select: (SettingsTab) -> Void
+    @State private var confirmRestartSunshine = false
 
     private var lang: SunDeckResolvedLanguage { model.languagePreference.resolve() }
 
@@ -212,9 +213,116 @@ struct EngineOverviewView: View {
         SunDeckL10n.t(en, zh: zh, language: lang)
     }
 
+    private var syncBanner: (message: String, tone: SDStatusPillTone, action: SyncBannerAction)? {
+        let sync = model.sunshineSyncState
+        guard !sync.isDisabledForTesting else { return nil }
+        if case .createFailed = sync.displayStatus {
+            return (
+                t("Virtual display creation failed. Retry creation before starting a remote stream.", zh: "虚拟屏创建失败。请重试创建后再开始远程串流。"),
+                .warning,
+                .retryDisplay
+            )
+        }
+        if case .ambiguous(let count, _) = sync.sunshineInstance {
+            return (
+                t("Detected \(count) separate Sunshine instances. Automatic and one-click restart are disabled to avoid affecting the wrong service — check running processes manually.", zh: "检测到 \(count) 个独立的 Sunshine 实例。为避免误操作，已禁用自动及一键重启，请手动核对运行中的进程。"),
+                .warning,
+                .recheck
+            )
+        }
+        if case .unknown(let code) = sync.sunshineInstance, code != "not_checked" {
+            return (
+                t("Unable to verify the local Sunshine process state (\(code)). Re-check after permissions settle.", zh: "无法确认本机 Sunshine 进程状态（\(code)），请稍后重新检查。"),
+                .warning,
+                .recheck
+            )
+        }
+        switch sync.operationState {
+        case .restarting:
+            return (
+                t("Restarting Sunshine to synchronize with the virtual display…", zh: "正在同步重启 Sunshine 以对齐虚拟屏…"),
+                .neutral,
+                .none
+            )
+        case .restartUnverified:
+            return (
+                t("Sunshine restart could not be confirmed yet. Re-check status before retrying to avoid interrupting a recovering stream.", zh: "尚未确认 Sunshine 完成重启。请先重新检查状态，避免中断正在恢复的画面。"),
+                .warning,
+                .recheckAndRestart
+            )
+        case .restartFailed(_, _, let requiresCreds):
+            return (
+                requiresCreds
+                    ? t("Unable to restart Sunshine automatically because local admin credentials are missing or rejected. Restart manually or update credentials in Setup.", zh: "未能自动重启 Sunshine（缺少或被拒绝本机管理凭据）。请手动重启或前往向导补配凭据。")
+                    : t("Automatic Sunshine restart failed. Re-check status or restart Sunshine manually.", zh: "自动同步重启 Sunshine 失败。请重新检查状态或手动重启 Sunshine。"),
+                .warning,
+                .recheckAndRestart
+            )
+        case .idle:
+            break
+        }
+        if sync.alignment == .sunshineOlderThanDisplay {
+            return (
+                t("Sunshine started before the current virtual display. Streaming now may cause wrong aspect ratio or a cursor stuck at the top-left corner.", zh: "Sunshine 早于当前虚拟屏启动。现在串流可能导致画面比例异常或鼠标卡在左上角。"),
+                .warning,
+                .restart
+            )
+        }
+        if let outputWarning = sync.configOutputNameWarning {
+            return (outputWarning, .warning, .recheck)
+        }
+        return nil
+    }
+
+    private enum SyncBannerAction {
+        case none
+        case restart
+        case recheck
+        case recheckAndRestart
+        case retryDisplay
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if model.syncState.remoteDataPaused || (model.shouldCheckVideo && !model.showsVideoActivity) {
+            if let banner = syncBanner {
+                HStack(spacing: 12) {
+                    SDAlertBanner(message: banner.message, tone: banner.tone)
+                    switch banner.action {
+                    case .restart:
+                        Button(t("Restart Sunshine", zh: "立即重启")) {
+                            confirmRestartSunshine = true
+                        }
+                        .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
+                    case .recheck:
+                        Button(t("Re-check", zh: "重新检查")) {
+                            delegate.recheckSunshineSync()
+                        }
+                        .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                    case .recheckAndRestart:
+                        VStack(spacing: 6) {
+                            Button(t("Re-check", zh: "重新检查")) {
+                                delegate.recheckSunshineSync()
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .secondary, compact: true))
+                            if case .singleActive = model.sunshineSyncState.sunshineInstance {
+                                Button(t("Restart", zh: "重试重启")) {
+                                    confirmRestartSunshine = true
+                                }
+                                .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
+                            }
+                        }
+                    case .retryDisplay:
+                        if model.licenseState.entitlements.virtualDisplayEnabled {
+                            Button(t("Retry Display", zh: "重试建屏")) {
+                                delegate.retryCreateStandbyDisplay()
+                            }
+                            .buttonStyle(SDToneButtonStyle(role: .primary, compact: true))
+                        }
+                    case .none:
+                        EmptyView()
+                    }
+                }
+            } else if model.syncState.remoteDataPaused || (model.shouldCheckVideo && !model.showsVideoActivity) {
                 SDAlertBanner(
                     message: !model.syncState.remoteDataPaused
                         ? t("Video status is unknown. Check Moonlight separately.", zh: "画面状态待确认，请在 Moonlight 中核对。")
@@ -318,6 +426,17 @@ struct EngineOverviewView: View {
             .buttonStyle(.plain)
             .padding(.top, 2)
         }
+        .alert(t("Restart Sunshine now?", zh: "立即重启 Sunshine？"), isPresented: $confirmRestartSunshine) {
+            Button(t("Cancel", zh: "取消"), role: .cancel) {}
+            Button(t("Restart Sunshine", zh: "重启 Sunshine"), role: .destructive) {
+                delegate.requestManualSunshineRestart(forceEvenIfAligned: false)
+            }
+        } message: {
+            Text(t(
+                "Restarting Sunshine will briefly interrupt any active remote stream. Confirm you can reach this Mac locally before continuing.",
+                zh: "重启 Sunshine 会短暂中断当前正在进行的远程画面，请确认可以在本机操作这台 Mac 后再继续。"
+            ))
+        }
     }
 
     private var overviewSubtitle: String {
@@ -361,6 +480,34 @@ struct EngineOverviewView: View {
         if !model.diagnostics.permissions.screenRecordingGranted {
             return t("Needs Screen Recording permission", zh: "需要屏幕录制权限")
         }
+        let sync = model.sunshineSyncState
+        if !sync.isDisabledForTesting {
+            if case .createFailed = sync.displayStatus {
+                return t("Virtual display creation failed", zh: "虚拟屏创建失败")
+            }
+            if case .ambiguous = sync.sunshineInstance {
+                return t("Multiple Sunshine instances detected", zh: "检测到多个 Sunshine 实例")
+            }
+            if case .unknown(let code) = sync.sunshineInstance, code != "not_checked" {
+                return t("Sunshine state could not be verified", zh: "无法确认 Sunshine 状态")
+            }
+            switch sync.operationState {
+            case .restarting:
+                return t("Restarting Sunshine to align virtual display…", zh: "正在同步重启 Sunshine…")
+            case .restartUnverified:
+                return t("Sunshine restart pending confirmation", zh: "Sunshine 重启待确认")
+            case .restartFailed:
+                return t("Sunshine sync restart failed", zh: "Sunshine 同步重启失败")
+            case .idle:
+                break
+            }
+            if sync.alignment == .sunshineOlderThanDisplay {
+                return t("Restart Sunshine to enable the current virtual display", zh: "需重启 Sunshine 以启用当前虚拟屏")
+            }
+            if sync.alignment == .sunshineNotRunning {
+                return t("Sunshine is not running", zh: "Sunshine 未运行")
+            }
+        }
         if model.hasSessionDisplay {
             return VirtualDisplayStatusFormatter.settingsDisplaySummary(for: model.displayState, language: lang)
         }
@@ -374,8 +521,38 @@ struct EngineOverviewView: View {
     }
 
     private var displayPill: (String, SDStatusPillTone)? {
-        if !model.diagnostics.permissions.screenRecordingGranted
-            || !model.diagnostics.sunshine.isRunning
+        if !model.diagnostics.permissions.screenRecordingGranted {
+            return nil
+        }
+        let sync = model.sunshineSyncState
+        if !sync.isDisabledForTesting {
+            if case .createFailed = sync.displayStatus {
+                return (t("Failed", zh: "创建失败"), .warning)
+            }
+            if case .ambiguous = sync.sunshineInstance {
+                return (t("Conflict", zh: "有冲突"), .warning)
+            }
+            if case .unknown(let code) = sync.sunshineInstance, code != "not_checked" {
+                return (t("Unknown", zh: "状态未知"), .warning)
+            }
+            switch sync.operationState {
+            case .restarting:
+                return (t("Syncing", zh: "同步中"), .warning)
+            case .restartUnverified:
+                return (t("Verify", zh: "待确认"), .warning)
+            case .restartFailed:
+                return (t("Failed", zh: "重启失败"), .warning)
+            case .idle:
+                break
+            }
+            if sync.alignment == .sunshineOlderThanDisplay {
+                return (t("Restart Needed", zh: "需重启"), .warning)
+            }
+            if sync.alignment == .sunshineNotRunning {
+                return (t("Stopped", zh: "未启动"), .warning)
+            }
+        }
+        if !model.diagnostics.sunshine.isRunning
             || !model.diagnostics.configAudit.hasSunDeckPrepCommand {
             return nil
         }

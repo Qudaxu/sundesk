@@ -11,6 +11,7 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published private(set) var syncState: SyncServerSnapshot = SyncServerSnapshot()
     @Published private(set) var powerState: PowerAssertionSnapshot = PowerAssertionSnapshot()
     @Published private(set) var licenseState: LicenseStatusSnapshot = LicenseStatusSnapshot()
+    @Published private(set) var sunshineSyncState: SunshineCoordinationSnapshot = .initial
     @Published private(set) var diagnostics: FullSystemDiagnosticsReport = SystemDiagnostics.collectFullReport()
     @Published private(set) var ipcServerRunning = false
     @Published private(set) var socketPath: String = IPCServer.defaultSocketPath()
@@ -18,6 +19,7 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published var controllerUpdateNeeded = false
     @Published var appearancePreference: SunDeckAppearancePreference = SunDeckAppearancePreference.load()
     @Published var languagePreference: SunDeckLanguagePreference = SunDeckLanguagePreference.load()
+    @Published var allowAutoRestartWhenStreamUnknown: Bool = SunDeckMacPreferences.allowAutoRestartWhenStreamUnknown()
     @Published var launchAtLoginEnabled: Bool = (SMAppService.mainApp.status == .enabled)
     @Published private(set) var onboardingCompleted: Bool = UserDefaults.standard.bool(forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
 
@@ -44,6 +46,11 @@ final class SunDeckCompanionModel: ObservableObject {
     fileprivate func updateLicenseState(_ state: LicenseStatusSnapshot) {
         guard licenseState != state else { return }
         licenseState = state
+    }
+
+    fileprivate func updateSunshineSyncState(_ state: SunshineCoordinationSnapshot) {
+        guard sunshineSyncState != state else { return }
+        sunshineSyncState = state
     }
 
     fileprivate func updateDiagnostics(_ report: FullSystemDiagnosticsReport) {
@@ -80,6 +87,15 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var syncServer: SyncServer?
     private var licenseManager: LicenseManager?
     private var sunshineConfigManager: SunshineConfigManager?
+    private(set) var endpointResolver: SunshineEndpointResolving?
+    private(set) var sunshineCoordinator: SunshineLifecycleCoordinator?
+    private final class ListeningPortBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var port: UInt16 = SyncProtocolConstants.defaultPort
+        func get() -> UInt16 { lock.lock(); defer { lock.unlock() }; return port }
+        func set(_ newPort: UInt16) { lock.lock(); defer { lock.unlock() }; port = newPort }
+    }
+    private let syncPortBox = ListeningPortBox()
     private(set) var dependencyInstaller = DependencyInstaller()
     private(set) var sunshineAPIClient = SunshineAPIClient()
     private let hostHelpWindow = HostHelpWindow()
@@ -112,8 +128,29 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         let logger = StructuredLogger(logFileURL: logURL, component: "mac-companion")
         let licenseMgr = LicenseManager(logger: logger)
         let sunshineMgr = SunshineConfigManager(cliExecutablePath: currentBundleCLIPath, logger: logger)
+        let portBox = self.syncPortBox
+        let resolver = DefaultSunshineEndpointResolver(
+            defaultConfigURL: sunshineMgr.configURL,
+            syncServerPortProvider: {
+                portBox.get()
+            }
+        )
+        let apiClient = SunshineAPIClient(
+            logger: logger,
+            endpointResolver: resolver,
+            processDiscoveryProvider: {
+                let port = sunshineMgr.auditCurrentConfig().configuredPort
+                let expectedWeb: UInt16? = port.flatMap { (1...65534).contains($0) ? UInt16($0 + 1) : nil } ?? DefaultSunshineEndpointResolver.defaultWebPort
+                return SystemDiagnostics.discoverSunshineProcesses(expectedWebPort: expectedWeb)
+            }
+        )
+        let watchdog = SunshineWatchdog(
+            provider: DefaultSunshineStatusProvider(logger: logger, endpointResolver: resolver),
+            logger: logger
+        )
         let powerMgr = PowerAssertionManager(logger: logger)
         let manager = VirtualDisplayManager(
+            watchdog: watchdog,
             powerManager: powerMgr,
             virtualDisplayCreationAllowed: { [weak licenseMgr] in
                 licenseMgr?.currentSnapshot().entitlements.virtualDisplayEnabled ?? true
@@ -123,6 +160,17 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             },
             logger: logger
         )
+        let coordinator = SunshineLifecycleCoordinator(
+            displayManager: manager,
+            actions: DefaultSunshineLifecycleActions(apiClient: apiClient, configManager: sunshineMgr),
+            logger: logger
+        )
+        coordinator.onSnapshotChange = { [weak self] snap in
+            Task { @MainActor [weak self] in
+                self?.model.updateSunshineSyncState(snap)
+            }
+        }
+        model.updateSunshineSyncState(coordinator.currentSnapshot())
         let initialLicense = licenseMgr.currentSnapshot()
         let interceptor = MacInputInterceptor(
             logger: logger,
@@ -208,8 +256,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.ipcServer = server
         self.licenseManager = licenseMgr
         self.sunshineConfigManager = sunshineMgr
+        self.endpointResolver = resolver
+        self.sunshineCoordinator = coordinator
         self.dependencyInstaller = DependencyInstaller(logger: logger)
-        self.sunshineAPIClient = SunshineAPIClient(logger: logger)
+        self.sunshineAPIClient = apiClient
         self.settingsWindowController = SettingsWindowController()
         self.onboardingWindowController = OnboardingWindowController()
         self.quickPinWindowController = SunshinePinApprovalWindowController()
@@ -240,10 +290,15 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             logger: logger
         )
 
-        if manager.persistentStandby && initialLicense.entitlements.virtualDisplayEnabled {
-            DispatchQueue.global(qos: .userInitiated).async {
-                manager.ensureStandbyDisplay()
+        if coordinator.isDisabledForTesting {
+            if manager.persistentStandby && initialLicense.entitlements.virtualDisplayEnabled {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = manager.ensureStandbyDisplay()
+                }
             }
+        } else {
+            coordinator.handleAppLaunched()
+            coordinator.startPeriodicChecks(intervalSeconds: 30.0)
         }
 
         installSignalHandlers()
@@ -267,6 +322,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
+        sunshineCoordinator?.stop()
         syncServer?.stop()
         inputInterceptor?.stop()
         ipcServer?.stop()
@@ -324,6 +380,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             self.syncServer = sync
             try sync.start()
             let initialSnap = sync.currentSnapshot()
+            syncPortBox.set(initialSnap.listenPort)
             model.updateSyncState(initialSnap)
         } catch {
             logger.error("app.sync_start_failed", "Failed to start SyncServer: \(error.localizedDescription)")
@@ -414,7 +471,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             logger?.error("app.sync_port_change_failed", "Failed to bind SyncServer on port \(newPort): \(error.localizedDescription)")
         }
         if let syncServer {
-            model.updateSyncState(syncServer.currentSnapshot())
+            let snap = syncServer.currentSnapshot()
+            syncPortBox.set(snap.listenPort)
+            model.updateSyncState(snap)
         }
     }
 
@@ -554,12 +613,87 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         refreshDiagnostics()
     }
 
+    func setAllowAutoRestartWhenStreamUnknown(_ enabled: Bool) {
+        SunDeckMacPreferences.setAllowAutoRestartWhenStreamUnknown(enabled)
+        model.allowAutoRestartWhenStreamUnknown = enabled
+    }
+
+    func requestManualSunshineRestart(forceEvenIfAligned: Bool = false) {
+        guard let coordinator = sunshineCoordinator else { return }
+        Task { @MainActor [weak self] in
+            await coordinator.requestManualRestart(forceEvenIfAligned: forceEvenIfAligned)
+            self?.refreshDiagnostics()
+        }
+    }
+
+    func recheckSunshineSync() {
+        guard let coordinator = sunshineCoordinator else { return }
+        Task { @MainActor [weak self] in
+            await coordinator.recheckNow(allowAutoRestart: false)
+            self?.refreshDiagnostics()
+        }
+    }
+
+    func retryCreateStandbyDisplay() {
+        guard let coordinator = sunshineCoordinator else {
+            ensureStandbyDisplay()
+            return
+        }
+        Task { @MainActor [weak self] in
+            _ = await coordinator.retryCreateStandbyDisplay()
+            self?.refreshDiagnostics()
+        }
+    }
+
+    func resetVirtualDisplayAndSyncSunshine() {
+        guard let coordinator = sunshineCoordinator else {
+            destroyVirtualDisplay()
+            return
+        }
+        Task { @MainActor [weak self] in
+            _ = await coordinator.resetVirtualDisplayAndSyncSunshine()
+            self?.refreshDiagnostics()
+        }
+    }
+
+    func launchSunshineManually() {
+        guard let coordinator = sunshineCoordinator else { return }
+        Task { @MainActor [weak self] in
+            _ = await coordinator.launchSunshineManually()
+            self?.refreshDiagnostics()
+        }
+    }
+
     func restartSunshineViaAPI(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
-        SystemDiagnostics.restartSunshineViaLocalREST { [weak self] result in
-            Task { @MainActor [weak self] in
-                completion(result)
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                self?.refreshDiagnostics()
+        guard let coordinator = sunshineCoordinator else {
+            completion(.failure(NSError(
+                domain: "com.sundeck.sunshine",
+                code: 503,
+                userInfo: [NSLocalizedDescriptionKey: "Coordinator unavailable."]
+            )))
+            return
+        }
+        Task { @MainActor [weak self] in
+            await coordinator.requestManualRestart(forceEvenIfAligned: true)
+            let snap = coordinator.currentSnapshot()
+            self?.refreshDiagnostics()
+            switch snap.operationState {
+            case .idle:
+                completion(.success(()))
+            case .restartUnverified(_, let code):
+                completion(.failure(NSError(
+                    domain: "com.sundeck.sunshine",
+                    code: 504,
+                    userInfo: [NSLocalizedDescriptionKey: "Sunshine restart unverified (\(code))."]
+                )))
+            case .restartFailed(_, let code, _):
+                completion(.failure(NSError(
+                    domain: "com.sundeck.sunshine",
+                    code: 500,
+                    userInfo: [NSLocalizedDescriptionKey: "Sunshine restart failed (\(code))."]
+                )))
+            case .restarting:
+                completion(.success(()))
             }
         }
     }
@@ -619,7 +753,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 scaleMode: .auto,
                 requestId: UUID().uuidString.lowercased()
             )
-            let response = manager.sessionStart(request, enableWatchdog: false)
+            let response = manager.sessionStart(request, enableWatchdog: false, origin: .localMenuTest)
             if case .error(let err) = response {
                 Task { @MainActor [weak self] in
                     self?.model.updateServerStatus(
@@ -668,6 +802,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.licenseManager?.reevaluate()
+                self?.sunshineCoordinator?.handleSystemWake()
             }
         }
     }

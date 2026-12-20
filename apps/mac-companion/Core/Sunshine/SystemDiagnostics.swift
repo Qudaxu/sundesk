@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import SystemConfiguration
 
 public struct PermissionDiagnostics: Equatable, Sendable {
     public let screenRecordingGranted: Bool
@@ -273,6 +274,81 @@ public enum OnboardingPolicy {
     }
 }
 
+public enum SunshineInstallKind: String, Equatable, Sendable {
+    case appBundle
+    case homebrew
+    case other
+}
+
+public struct SunshineProcessInfo: Equatable, Sendable {
+    public let pid: Int32
+    public let ppid: Int32
+    public let startTime: Date
+    public let executablePath: String
+    public let installKind: SunshineInstallKind
+    public let listeningTCPPorts: [UInt16]
+    public let chainPIDs: [Int32]
+    public let configPathArgument: String?
+    public let isConsoleUserMatch: Bool?
+
+    public init(
+        pid: Int32,
+        ppid: Int32,
+        startTime: Date,
+        executablePath: String,
+        installKind: SunshineInstallKind,
+        listeningTCPPorts: [UInt16] = [],
+        chainPIDs: [Int32] = [],
+        configPathArgument: String? = nil,
+        isConsoleUserMatch: Bool? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.startTime = startTime
+        self.executablePath = executablePath
+        self.installKind = installKind
+        self.listeningTCPPorts = listeningTCPPorts
+        self.chainPIDs = chainPIDs
+        self.configPathArgument = configPathArgument
+        self.isConsoleUserMatch = isConsoleUserMatch
+    }
+}
+
+public enum SunshineProcessDiscoveryResult: Equatable, Sendable {
+    case notRunning
+    case singleActive(SunshineProcessInfo)
+    case ambiguous(instanceCount: Int, pids: [Int32])
+    case unknown(reasonCode: String)
+}
+
+public struct RawSunshineProcessCandidate: Equatable, Sendable {
+    public let pid: Int32
+    public let ppid: Int32
+    public let ruid: uid_t
+    public let startTime: Date
+    public let executablePath: String
+    public let arguments: [String]
+    public let listeningTCPPorts: [UInt16]
+
+    public init(
+        pid: Int32,
+        ppid: Int32,
+        ruid: uid_t,
+        startTime: Date,
+        executablePath: String,
+        arguments: [String] = [],
+        listeningTCPPorts: [UInt16] = []
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.ruid = ruid
+        self.startTime = startTime
+        self.executablePath = executablePath
+        self.arguments = arguments
+        self.listeningTCPPorts = listeningTCPPorts
+    }
+}
+
 public enum SystemDiagnostics {
     public static let screenRecordingSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -419,6 +495,304 @@ public enum SystemDiagnostics {
         }
     }
 
+    public static func classifyInstallKind(executablePath: String) -> SunshineInstallKind {
+        let lower = executablePath.lowercased()
+        if lower.contains(".app/contents/macos/") {
+            return .appBundle
+        }
+        if lower.contains("/homebrew/") || lower.contains("/usr/local/cellar/") || lower.contains("/usr/local/opt/") {
+            return .homebrew
+        }
+        return .other
+    }
+
+    private static let shortLivedCLIFlags: Set<String> = [
+        "--creds", "--help", "-h", "--version", "-v", "--version-only", "--list-devices"
+    ]
+
+    public static func parseSunshineArguments(
+        _ arguments: [String]
+    ) -> (isShortLivedCLI: Bool, configPathArgument: String?) {
+        // arguments[0] is argv[0] (program path).
+        let rest = arguments.count > 1 ? Array(arguments.dropFirst()) : []
+        for arg in rest {
+            let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if shortLivedCLIFlags.contains(trimmed.lowercased()) {
+                return (true, nil)
+            }
+        }
+        let firstPositional = rest.first { arg in
+            let t = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && !t.hasPrefix("-")
+        }
+        return (false, firstPositional)
+    }
+
+    public static func currentConsoleUserUID() -> uid_t? {
+        var uid: uid_t = 0
+        guard let name = SCDynamicStoreCopyConsoleUser(nil, &uid, nil) else {
+            return nil
+        }
+        let userName = name as String
+        if userName.isEmpty || userName == "loginwindow" {
+            return nil
+        }
+        return uid
+    }
+
+    /// Pure resolution logic for unit testing and live kernel sampling.
+    public static func resolveSunshineProcesses(
+        candidates: [RawSunshineProcessCandidate],
+        sysctlSucceeded: Bool,
+        currentUID: uid_t = getuid(),
+        expectedWebPort: UInt16? = nil,
+        consoleUserUID: uid_t? = nil
+    ) -> SunshineProcessDiscoveryResult {
+        guard sysctlSucceeded else {
+            return .unknown(reasonCode: "sysctl_failed")
+        }
+
+        let userCandidates = candidates.filter { $0.ruid == currentUID }
+        var serviceCandidates: [(candidate: RawSunshineProcessCandidate, configArg: String?)] = []
+        serviceCandidates.reserveCapacity(userCandidates.count)
+        for cand in userCandidates {
+            let parsed = parseSunshineArguments(cand.arguments)
+            if parsed.isShortLivedCLI {
+                continue
+            }
+            serviceCandidates.append((cand, parsed.configPathArgument))
+        }
+
+        guard !serviceCandidates.isEmpty else {
+            return .notRunning
+        }
+
+        let byPID = Dictionary(uniqueKeysWithValues: serviceCandidates.map { ($0.candidate.pid, $0) })
+        let pidSet = Set(byPID.keys)
+
+        // Group into connected parent-child lineages.
+        var rootByPID: [Int32: Int32] = [:]
+        func findRoot(_ pid: Int32) -> Int32 {
+            if let cached = rootByPID[pid] {
+                return cached
+            }
+            var visited = Set<Int32>()
+            var current = pid
+            while let entry = byPID[current],
+                  pidSet.contains(entry.candidate.ppid),
+                  entry.candidate.ppid != current,
+                  visited.insert(current).inserted {
+                current = entry.candidate.ppid
+            }
+            rootByPID[pid] = current
+            return current
+        }
+
+        var groups: [Int32: [(candidate: RawSunshineProcessCandidate, configArg: String?)]] = [:]
+        for item in serviceCandidates {
+            let root = findRoot(item.candidate.pid)
+            groups[root, default: []].append(item)
+        }
+
+        if groups.count > 1 {
+            let allPIDs = serviceCandidates.map(\.candidate.pid).sorted()
+            return .ambiguous(instanceCount: groups.count, pids: allPIDs)
+        }
+
+        guard let singleGroup = groups.values.first, !singleGroup.isEmpty else {
+            return .notRunning
+        }
+
+        let parentPIDsInGroup = Set(singleGroup.map(\.candidate.ppid))
+        let leaves = singleGroup.filter { !parentPIDsInGroup.contains($0.candidate.pid) }
+        let leafCandidates = leaves.isEmpty ? singleGroup : leaves
+
+        let chosen: (candidate: RawSunshineProcessCandidate, configArg: String?)
+        if leafCandidates.count == 1 {
+            chosen = leafCandidates[0]
+        } else {
+            // Multiple leaves in one lineage: disambiguate using kernel-verified listening TCP port.
+            let targetPort = expectedWebPort
+            let matchingExpected: [(candidate: RawSunshineProcessCandidate, configArg: String?)]
+            if let targetPort {
+                matchingExpected = leafCandidates.filter { $0.candidate.listeningTCPPorts.contains(targetPort) }
+            } else {
+                matchingExpected = []
+            }
+            if matchingExpected.count == 1 {
+                chosen = matchingExpected[0]
+            } else {
+                let anyListening = leafCandidates.filter { !$0.candidate.listeningTCPPorts.isEmpty }
+                if anyListening.count == 1 {
+                    chosen = anyListening[0]
+                } else {
+                    let ambiguousPIDs = leafCandidates.map(\.candidate.pid).sorted()
+                    return .ambiguous(instanceCount: leafCandidates.count, pids: ambiguousPIDs)
+                }
+            }
+        }
+
+        let cand = chosen.candidate
+        let consoleMatch = consoleUserUID.map { $0 == cand.ruid }
+        let info = SunshineProcessInfo(
+            pid: cand.pid,
+            ppid: cand.ppid,
+            startTime: cand.startTime,
+            executablePath: cand.executablePath,
+            installKind: classifyInstallKind(executablePath: cand.executablePath),
+            listeningTCPPorts: cand.listeningTCPPorts.sorted(),
+            chainPIDs: singleGroup.map(\.candidate.pid).sorted(),
+            configPathArgument: chosen.configArg,
+            isConsoleUserMatch: consoleMatch
+        )
+        return .singleActive(info)
+    }
+
+    public static func discoverSunshineProcesses(
+        expectedWebPort: UInt16? = nil
+    ) -> SunshineProcessDiscoveryResult {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
+            return .unknown(reasonCode: "sysctl_failed")
+        }
+
+        let count = size / MemoryLayout<kinfo_proc>.stride
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+        guard sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) == 0 else {
+            return .unknown(reasonCode: "sysctl_failed")
+        }
+
+        let currentUID = getuid()
+        let actualCount = size / MemoryLayout<kinfo_proc>.stride
+        var candidates: [RawSunshineProcessCandidate] = []
+
+        for i in 0..<actualCount {
+            var comm = procs[i].kp_proc.p_comm
+            let name = withUnsafePointer(to: &comm) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            guard name.caseInsensitiveCompare("sunshine") == .orderedSame else {
+                continue
+            }
+            let pid = procs[i].kp_proc.p_pid
+            let ppid = procs[i].kp_eproc.e_ppid
+            let ruid = procs[i].kp_eproc.e_pcred.p_ruid
+            guard ruid == currentUID else {
+                continue
+            }
+
+            let tv = procs[i].kp_proc.p_un.__p_starttime
+            let startTime = Date(timeIntervalSince1970: Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0)
+
+            var pathBuf = [CChar](repeating: 0, count: 4096)
+            let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            guard pathLen > 0 else {
+                if Darwin.kill(pid, 0) == 0 || errno == EPERM {
+                    return .unknown(reasonCode: "pidpath_unavailable")
+                }
+                continue
+            }
+            let executablePath = String(cString: pathBuf)
+
+            guard let args = readProcessArguments(pid: pid) else {
+                if Darwin.kill(pid, 0) == 0 || errno == EPERM {
+                    return .unknown(reasonCode: "procargs_unavailable")
+                }
+                continue
+            }
+
+            let ports = readListeningTCPPorts(pid: pid)
+            candidates.append(RawSunshineProcessCandidate(
+                pid: pid,
+                ppid: ppid,
+                ruid: ruid,
+                startTime: startTime,
+                executablePath: executablePath,
+                arguments: args,
+                listeningTCPPorts: ports
+            ))
+        }
+
+        return resolveSunshineProcesses(
+            candidates: candidates,
+            sysctlSucceeded: true,
+            currentUID: currentUID,
+            expectedWebPort: expectedWebPort,
+            consoleUserUID: currentConsoleUserUID()
+        )
+    }
+
+    private static func readProcessArguments(pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size >= MemoryLayout<Int32>.size else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0, size >= MemoryLayout<Int32>.size else {
+            return nil
+        }
+
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc >= 0 else { return nil }
+
+        var offset = MemoryLayout<Int32>.size
+        // Skip exec_path C string.
+        while offset < size && buffer[offset] != 0 {
+            offset += 1
+        }
+        // Skip trailing NUL padding between exec_path and argv[0].
+        while offset < size && buffer[offset] == 0 {
+            offset += 1
+        }
+
+        var args: [String] = []
+        args.reserveCapacity(Int(min(argc, 64)))
+        for _ in 0..<Int(min(argc, 64)) {
+            guard offset < size else { break }
+            let start = offset
+            while offset < size && buffer[offset] != 0 {
+                offset += 1
+            }
+            if let str = String(bytes: buffer[start..<offset], encoding: .utf8) {
+                args.append(str)
+            }
+            offset += 1
+        }
+        return args
+    }
+
+    private static func readListeningTCPPorts(pid: Int32) -> [UInt16] {
+        let estimatedBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard estimatedBytes > 0 else { return [] }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let capacity = max(1, Int(estimatedBytes) / stride)
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+        let filledBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(capacity * stride))
+        guard filledBytes > 0 else { return [] }
+        let actualCount = Int(filledBytes) / stride
+
+        var ports = Set<UInt16>()
+        for i in 0..<actualCount where fds[i].proc_fdtype == PROX_FDTYPE_SOCKET {
+            var sock = socket_fdinfo()
+            let expectedSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+            let got = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &sock, expectedSize)
+            if got == expectedSize,
+               sock.psi.soi_kind == SOCKINFO_TCP,
+               sock.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN {
+                let rawPort = UInt16(truncatingIfNeeded: sock.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport)
+                let port = UInt16(bigEndian: rawPort)
+                if port > 0 {
+                    ports.insert(port)
+                }
+            }
+        }
+        return Array(ports).sorted()
+    }
+
     public static func findRunningSunshinePIDs() -> [Int32] {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size = 0
@@ -536,122 +910,25 @@ public enum SystemDiagnostics {
         )
     }
 
-    /// Triggers Sunshine's official local REST restart endpoint when credentials are stored in Keychain.
+    /// Legacy completion wrapper that delegates to `SunshineAPIClient` so all restart
+    /// paths share identical endpoint verification and post-restart checks.
     public static func restartSunshineViaLocalREST(
-        baseURL: URL = URL(string: "https://127.0.0.1:47990")!,
+        baseURL: URL = SunshineAPIClient.defaultBaseURL,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
-        guard let credentials = loadKeychainCredentials() else {
-            completion(.failure(NSError(
-                domain: "com.sundeck.sunshine",
-                code: 401,
-                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
-                    "Local Sunshine credentials not found in Keychain. Please restart Sunshine via its Web UI or `brew services restart sunshine`.",
-                    zh: "未在 Keychain 找到 Sunshine 本地凭据，请通过 Web UI 或 brew services restart sunshine 重启。"
-                )]
-            )))
-            return
-        }
-
-        let authRaw = "\(credentials.username):\(credentials.password)"
-        guard let authData = authRaw.data(using: .utf8),
-              let url = URL(string: "/api/restart", relativeTo: baseURL) else {
-            completion(.failure(NSError(
-                domain: "com.sundeck.sunshine",
-                code: 400,
-                userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
-                    "Invalid Sunshine API URL or credential encoding.",
-                    zh: "无效的 Sunshine API 地址或凭据编码。"
-                )]
-            )))
-            return
-        }
-
-        let session = URLSession(
-            configuration: .ephemeral,
-            delegate: LocalhostRestartTrustDelegate(),
-            delegateQueue: nil
-        )
-        var request = URLRequest(url: url, timeoutInterval: 3.0)
-        request.httpMethod = "POST"
-        request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
-
-        let task = session.dataTask(with: request) { _, response, error in
-            defer { session.finishTasksAndInvalidate() }
-            if let error {
-                completion(.failure(error))
-                return
-            }
-            guard let http = response as? HTTPURLResponse else {
+        let client = SunshineAPIClient(baseURL: baseURL)
+        Task {
+            let result = await client.restartSunshine()
+            switch result {
+            case .success:
+                completion(.success(()))
+            case .failure(let err):
                 completion(.failure(NSError(
                     domain: "com.sundeck.sunshine",
                     code: 500,
-                    userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
-                        "Sunshine did not return an HTTP response.",
-                        zh: "Sunshine 未返回 HTTP 响应。"
-                    )]
-                )))
-                return
-            }
-            if (200..<300).contains(http.statusCode) {
-                completion(.success(()))
-            } else {
-                completion(.failure(NSError(
-                    domain: "com.sundeck.sunshine",
-                    code: http.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: SunDeckL10n.t(
-                        "Sunshine /api/restart returned status \(http.statusCode).",
-                        zh: "Sunshine /api/restart 返回状态码 \(http.statusCode)。"
-                    )]
+                    userInfo: [NSLocalizedDescriptionKey: err.error.message]
                 )))
             }
         }
-        task.resume()
-    }
-
-    private static func loadKeychainCredentials() -> SunshineCredentials? {
-        let env = ProcessInfo.processInfo.environment
-        if let user = env["SUNDECK_SUNSHINE_USERNAME"],
-           let pass = env["SUNDECK_SUNSHINE_PASSWORD"],
-           !user.isEmpty, !pass.isEmpty {
-            return SunshineCredentials(username: user, password: pass)
-        }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.sundeck.sunshine.api",
-            kSecReturnAttributes as String: true,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let dict = item as? [String: Any],
-              let username = dict[kSecAttrAccount as String] as? String,
-              let passwordData = dict[kSecValueData as String] as? Data,
-              let password = String(data: passwordData, encoding: .utf8),
-              !username.isEmpty, !password.isEmpty else {
-            return nil
-        }
-        return SunshineCredentials(username: username, password: password)
-    }
-}
-
-private final class LocalhostRestartTrustDelegate: NSObject, URLSessionDelegate {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let host = challenge.protectionSpace.host as String?,
-           (host == "127.0.0.1" || host == "localhost" || host == "::1"),
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
-        }
-        completionHandler(.performDefaultHandling, nil)
     }
 }

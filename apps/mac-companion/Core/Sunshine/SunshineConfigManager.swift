@@ -18,6 +18,7 @@ public enum MacQualityPreset: String, Codable, CaseIterable, Sendable {
 public enum SunDeckMacPreferences {
     public static let remoteAccessIntentKey = "SunDeckRemoteAccessIntent"
     public static let qualityPresetKey = "SunDeckQualityPreset"
+    public static let allowAutoRestartWhenStreamUnknownKey = "SunDeckAllowAutoRestartWhenStreamUnknown"
 
     public static func remoteAccessIntent(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: remoteAccessIntentKey)
@@ -37,6 +38,14 @@ public enum SunDeckMacPreferences {
 
     public static func setQualityPreset(_ preset: MacQualityPreset, defaults: UserDefaults = .standard) {
         defaults.set(preset.rawValue, forKey: qualityPresetKey)
+    }
+
+    public static func allowAutoRestartWhenStreamUnknown(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: allowAutoRestartWhenStreamUnknownKey)
+    }
+
+    public static func setAllowAutoRestartWhenStreamUnknown(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: allowAutoRestartWhenStreamUnknownKey)
     }
 }
 
@@ -177,6 +186,8 @@ public struct SunshineConfigAudit: Equatable, Sendable {
     public let recognizedDevices: [SunshineRecognizedDevice]
     public let parseWarning: String?
     public let currentPingTimeout: String?
+    public let outputName: String?
+    public let configuredPort: Int?
 
     public init(
         configExists: Bool,
@@ -187,7 +198,9 @@ public struct SunshineConfigAudit: Equatable, Sendable {
         appsExcludingGlobalPrep: [String],
         recognizedDevices: [SunshineRecognizedDevice] = [],
         parseWarning: String? = nil,
-        currentPingTimeout: String? = nil
+        currentPingTimeout: String? = nil,
+        outputName: String? = nil,
+        configuredPort: Int? = nil
     ) {
         self.configExists = configExists
         self.backupExists = backupExists
@@ -198,6 +211,8 @@ public struct SunshineConfigAudit: Equatable, Sendable {
         self.recognizedDevices = recognizedDevices
         self.parseWarning = parseWarning
         self.currentPingTimeout = currentPingTimeout
+        self.outputName = outputName
+        self.configuredPort = configuredPort
     }
 }
 
@@ -386,6 +401,7 @@ public final class SunshineConfigManager: @unchecked Sendable {
         let complete = configExists && items.allSatisfy { !$0.needsChange }
         let excludedApps = inspectAppsExcludingGlobalPrep()
         let recognizedDevices = readRecognizedDevices(parsedConfig: parsedMap)
+        let extra = Self.parsePortAndOutputName(from: rawContent)
 
         return SunshineConfigAudit(
             configExists: configExists,
@@ -396,7 +412,9 @@ public final class SunshineConfigManager: @unchecked Sendable {
             appsExcludingGlobalPrep: excludedApps,
             recognizedDevices: recognizedDevices,
             parseWarning: prepInspection.parseWarning,
-            currentPingTimeout: existingPingTimeoutRaw
+            currentPingTimeout: existingPingTimeoutRaw,
+            outputName: extra.outputName,
+            configuredPort: extra.port
         )
     }
 
@@ -742,6 +760,55 @@ public final class SunshineConfigManager: @unchecked Sendable {
     }
 
     // MARK: - Lossless Config Parsing & Merging
+
+    public static func parsePortAndOutputName(from content: String) -> (port: Int?, outputName: String?) {
+        var port: Int?
+        var outputName: String?
+        for line in content.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+                continue
+            }
+            guard let eqIndex = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eqIndex].trimmingCharacters(in: .whitespaces)
+            let value = trimmed[trimmed.index(after: eqIndex)...].trimmingCharacters(in: .whitespaces)
+            if key == "port" {
+                if let parsed = Int(value), (1...65534).contains(parsed) {
+                    port = parsed
+                } else {
+                    port = nil
+                }
+            } else if key == "output_name" {
+                outputName = value.isEmpty ? nil : value
+            }
+        }
+        return (port, outputName)
+    }
+
+    public static func parseConfigFile(at url: URL) -> Result<[String: String], Error> {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .success([:])
+        }
+        do {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            var result: [String: String] = [:]
+            for line in content.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+                    continue
+                }
+                guard let eqIndex = trimmed.firstIndex(of: "=") else { continue }
+                let key = trimmed[..<eqIndex].trimmingCharacters(in: .whitespaces)
+                let value = trimmed[trimmed.index(after: eqIndex)...].trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty {
+                    result[key] = value
+                }
+            }
+            return .success(result)
+        } catch {
+            return .failure(error)
+        }
+    }
 
     public func parseKeyValues(from content: String) -> [String: String] {
         var result: [String: String] = [:]
