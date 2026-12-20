@@ -473,7 +473,12 @@ private struct OnboardingWindowView: View {
                         Button(t("Already Restarted", zh: "已重启，继续下一步")) {
                             Task { @MainActor in
                                 await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
-                                finishAutoSetup(t("Sunshine configuration checked.", zh: "已重新检查远程画面配置与启动顺序。"), requireAlignedTiming: true)
+                                let snap = delegate.sunshineCoordinator?.currentSnapshot()
+                                finishAutoSetup(
+                                    t("Sunshine configuration checked.", zh: "已重新检查远程画面配置与启动顺序。"),
+                                    requireAlignedTiming: true,
+                                    verifiedSyncSnapshot: snap
+                                )
                             }
                         }
                         Button(t("Re-enter Credentials", zh: "重新输入凭据")) {
@@ -885,7 +890,8 @@ private struct OnboardingWindowView: View {
                 tailscaleStatus = status
                 if status.isReady {
                     await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
-                    finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"), requireAlignedTiming: true)
+                    let snap = delegate.sunshineCoordinator?.currentSnapshot()
+                    finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"), requireAlignedTiming: true, verifiedSyncSnapshot: snap)
                 } else {
                     autoSetupPhase = .idle
                     startAutoSetupPipeline()
@@ -894,7 +900,8 @@ private struct OnboardingWindowView: View {
         } else {
             Task { @MainActor in
                 await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
-                finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"), requireAlignedTiming: true)
+                let snap = delegate.sunshineCoordinator?.currentSnapshot()
+                finishAutoSetup(t("Mac preparation is complete.", zh: "本机准备已完成。"), requireAlignedTiming: true, verifiedSyncSnapshot: snap)
             }
         }
     }
@@ -998,7 +1005,7 @@ private struct OnboardingWindowView: View {
         delegate.refreshDiagnostics()
         let latestDiag = SystemDiagnostics.detectSunshineInstallation()
         await delegate.sunshineCoordinator?.recheckNow(allowAutoRestart: false)
-        let syncSnap = delegate.model.sunshineSyncState
+        let syncSnap = delegate.sunshineCoordinator?.currentSnapshot() ?? delegate.model.sunshineSyncState
 
         if case .existingUserCredentialsRequired = credResult {
             autoSetupPhase = .needsExistingCredentials
@@ -1014,7 +1021,7 @@ private struct OnboardingWindowView: View {
         if !needsRestart && latestDiag.isRunning {
             switch await delegate.sunshineAPIClient.probeAuthState() {
             case .authenticated:
-                finishAutoSetup(t("Your Mac is configured and ready!", zh: "本机已自动配置完成！"), requireAlignedTiming: true)
+                finishAutoSetup(t("Your Mac is configured and ready!", zh: "本机已自动配置完成！"), requireAlignedTiming: true, verifiedSyncSnapshot: syncSnap)
                 return
             case .unauthorized:
                 presentExistingCredentialEntry(t("Local Sunshine credentials were rejected. Please re-authorize.", zh: "本机 Sunshine 管理凭据校验未通过，请重新授权。"))
@@ -1027,7 +1034,14 @@ private struct OnboardingWindowView: View {
             }
         }
 
-        await retryRestartSunshine()
+        // Automated pipeline MUST respect streamSafety (confirmedIdle) and never force-cut an active stream.
+        guard let coordinator = delegate.sunshineCoordinator else {
+            autoSetupPhase = .needsManualRestart
+            autoSetupStatusText = t("Coordinator unavailable. Please restart Sunshine manually.", zh: "协调服务暂不可用，请手动重启 Sunshine。")
+            return
+        }
+        let afterAuto = await coordinator.requestAutoRestartIfSafe(forceEvenIfAligned: configChanged)
+        handleOnboardingRestartOutcome(afterAuto)
     }
 
     @MainActor
@@ -1041,7 +1055,13 @@ private struct OnboardingWindowView: View {
             do {
                 try KeychainSunshineCredentialStore().saveCredentials(credentials)
                 existingPass = ""
-                await retryRestartSunshine()
+                if let coordinator = delegate.sunshineCoordinator {
+                    let afterAuto = await coordinator.requestAutoRestartIfSafe(forceEvenIfAligned: true)
+                    handleOnboardingRestartOutcome(afterAuto)
+                } else {
+                    autoSetupPhase = .needsManualRestart
+                    autoSetupStatusText = t("Coordinator unavailable. Please restart Sunshine manually.", zh: "协调服务暂不可用，请手动重启 Sunshine。")
+                }
             } catch {
                 autoSetupPhase = .failed(error.localizedDescription)
             }
@@ -1076,9 +1096,27 @@ private struct OnboardingWindowView: View {
         await coordinator.requestManualRestart(forceEvenIfAligned: true)
         let snap = coordinator.currentSnapshot()
         delegate.refreshDiagnostics()
+        handleOnboardingRestartOutcome(snap)
+    }
+
+    @MainActor
+    private func handleOnboardingRestartOutcome(_ snap: SunshineCoordinationSnapshot) {
+        delegate.refreshDiagnostics()
         switch snap.operationState {
         case .idle:
-            finishAutoSetup(t("Sunshine restarted and configuration verified.", zh: "远程画面服务已重启并通过校验。"), requireAlignedTiming: true)
+            if snap.alignment == .aligned {
+                finishAutoSetup(
+                    t("Sunshine restarted and configuration verified.", zh: "远程画面服务已重启并通过校验。"),
+                    requireAlignedTiming: true,
+                    verifiedSyncSnapshot: snap
+                )
+            } else {
+                autoSetupPhase = .needsManualRestart
+                autoSetupStatusText = t(
+                    "Sunshine could not be verified as aligned with the virtual display. Please check or restart Sunshine manually.",
+                    zh: "未能确认 Sunshine 已与虚拟屏对齐。请确认无活跃远程画面后手动点击重启。"
+                )
+            }
         case .restartFailed(_, _, let requiresCredentials) where requiresCredentials:
             presentExistingCredentialEntry(t("Local Sunshine admin credentials are required or rejected.", zh: "需要重新输入本机 Sunshine 管理凭据。"))
         case .restartUnverified, .restartFailed, .restarting:
@@ -1088,7 +1126,11 @@ private struct OnboardingWindowView: View {
     }
 
     @MainActor
-    private func finishAutoSetup(_ message: String, requireAlignedTiming: Bool = false) {
+    private func finishAutoSetup(
+        _ message: String,
+        requireAlignedTiming: Bool = false,
+        verifiedSyncSnapshot: SunshineCoordinationSnapshot? = nil
+    ) {
         delegate.refreshDiagnostics()
         let audit = model.diagnostics.configAudit
         guard audit.isOfficePresetComplete else {
@@ -1097,9 +1139,13 @@ private struct OnboardingWindowView: View {
             autoSetupPhase = .failed(t("Please re-apply preset. Pending keys: \(keys)", zh: "请重新应用预设。待检查的配置项：\(keys)"))
             return
         }
-        if requireAlignedTiming && model.sunshineSyncState.alignment == .sunshineOlderThanDisplay {
+        let sync = verifiedSyncSnapshot ?? delegate.sunshineCoordinator?.currentSnapshot() ?? model.sunshineSyncState
+        if requireAlignedTiming && !sync.isDisabledForTesting && sync.alignment != .aligned {
             autoSetupPhase = .needsManualRestart
-            autoSetupStatusText = t("Sunshine started before the current virtual display. Restart Sunshine to align display and mouse input.", zh: "Sunshine 早于当前虚拟屏启动，请先重启 Sunshine 以确保画面比例与鼠标正常。")
+            autoSetupStatusText = t(
+                "Sunshine is not yet aligned with the current virtual display (\(String(describing: sync.alignment))). Restart Sunshine to align display and mouse input.",
+                zh: "Sunshine 尚未与当前虚拟屏对齐，请先重启 Sunshine 并确认状态后再继续。"
+            )
             return
         }
         autoSetupPhase = .ready

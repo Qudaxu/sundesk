@@ -175,13 +175,13 @@ public final class SunshineAPIClient: @unchecked Sendable {
         credentialStore.loadCredentials() != nil
     }
 
-    private func resolveTargetBaseURL() -> Result<URL, IPCErrorResponse> {
+    private func resolveTargetEndpoint() -> Result<(baseURL: URL, process: SunshineProcessInfo?), IPCErrorResponse> {
         guard let endpointResolver else {
-            return .success(baseURL)
+            return .success((baseURL, nil))
         }
         switch endpointResolver.resolveVerifiedEndpoint() {
-        case .verified(let resolvedURL, _, _, _):
-            return .success(resolvedURL)
+        case .verified(let resolvedURL, _, let process, _):
+            return .success((resolvedURL, process))
         case .unverified(let reasonCode):
             logger?.warn(
                 "sunshine.endpoint_unverified",
@@ -199,15 +199,23 @@ public final class SunshineAPIClient: @unchecked Sendable {
         }
     }
 
+    private func resolveTargetBaseURL() -> Result<URL, IPCErrorResponse> {
+        resolveTargetEndpoint().map(\.baseURL)
+    }
+
     public func queryIdleSafety(credentials: SunshineCredentials? = nil) async -> SunshineActivityState {
         guard let creds = credentials ?? credentialStore.loadCredentials(),
-              case .success(let resolvedBaseURL) = resolveTargetBaseURL(),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .unknown
         }
         let authHeader = "Basic \(authData.base64EncodedString())"
+        var sawIdle = false
         for path in ["/api/apps", "/api/config"] {
-            guard let url = URL(string: path, relativeTo: resolvedBaseURL) else { continue }
+            // Re-verify endpoint ownership before every individual HTTP request.
+            guard case .success(let resolvedBaseURL) = resolveTargetBaseURL(),
+                  let url = URL(string: path, relativeTo: resolvedBaseURL) else {
+                return .unknown
+            }
             var request = URLRequest(url: url, timeoutInterval: 2.0)
             request.httpMethod = "GET"
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
@@ -215,13 +223,18 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 let (data, statusCode) = try await transport.send(request)
                 guard (200..<300).contains(statusCode) else { continue }
                 if let state = DefaultSunshineStatusProvider.activityState(from: data) {
-                    return state
+                    if state == .activeStream {
+                        return .activeStream
+                    }
+                    if state == .idle {
+                        sawIdle = true
+                    }
                 }
             } catch {
                 continue
             }
         }
-        return .unknown
+        return sawIdle ? .idle : .unknown
     }
 
     public func probeAuthState(credentials: SunshineCredentials? = nil) async -> SunshineAuthProbeState {
@@ -285,7 +298,8 @@ public final class SunshineAPIClient: @unchecked Sendable {
     public func restartSunshineAndVerify(
         minimumStartTime: Date,
         timeoutSeconds: TimeInterval = 10.0,
-        credentials: SunshineCredentials? = nil
+        credentials: SunshineCredentials? = nil,
+        expectedTarget: (pid: Int32, startTime: Date)? = nil
     ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
         guard let creds = credentials ?? credentialStore.loadCredentials() else {
             return .failure(IPCErrorResponse(
@@ -298,11 +312,26 @@ public final class SunshineAPIClient: @unchecked Sendable {
             ))
         }
         let resolvedBaseURL: URL
-        switch resolveTargetBaseURL() {
-        case .success(let url):
-            resolvedBaseURL = url
+        let resolvedProcess: SunshineProcessInfo?
+        switch resolveTargetEndpoint() {
+        case .success(let pair):
+            resolvedBaseURL = pair.baseURL
+            resolvedProcess = pair.process
         case .failure(let err):
             return .failure(err)
+        }
+        if let expectedTarget, let resolvedProcess {
+            guard resolvedProcess.pid == expectedTarget.pid &&
+                  abs(resolvedProcess.startTime.timeIntervalSince(expectedTarget.startTime)) <= 0.5 else {
+                return .failure(IPCErrorResponse(
+                    code: .controlApplyFailed,
+                    message: SunDeckL10n.t(
+                        "Target Sunshine process changed before restart request was sent; cancelled safely.",
+                        zh: "发送重启请求前目标 Sunshine 进程已变化，已安全取消。"
+                    ),
+                    retryable: true
+                ))
+            }
         }
         guard let url = URL(string: "/api/restart", relativeTo: resolvedBaseURL),
               let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
@@ -318,9 +347,8 @@ public final class SunshineAPIClient: @unchecked Sendable {
         let beforeDiscovery = processDiscoveryProvider?()
         let beforePIDs = runningPIDsProvider()
         let beforeProc: SunshineProcessInfo? = {
-            if case .singleActive(let proc) = beforeDiscovery {
-                return proc
-            }
+            if let resolvedProcess { return resolvedProcess }
+            if case .singleActive(let proc) = beforeDiscovery { return proc }
             return nil
         }()
 
@@ -359,7 +387,7 @@ public final class SunshineAPIClient: @unchecked Sendable {
         }
 
         let deadline = requestSentAt.addingTimeInterval(max(1.0, timeoutSeconds))
-        let requiredFloor = max(minimumStartTime, requestSentAt).addingTimeInterval(-1.0)
+        let requiredFloor = max(minimumStartTime, requestSentAt).addingTimeInterval(-0.2)
 
         for _ in 0..<restartVerifyMaxAttempts {
             if clock() >= deadline {
@@ -550,29 +578,28 @@ public final class SunshineAPIClient: @unchecked Sendable {
                 retryable: false
             ))
         }
-        let resolvedBaseURL: URL
-        switch resolveTargetBaseURL() {
-        case .success(let url):
-            resolvedBaseURL = url
-        case .failure(let err):
-            return .failure(err)
-        }
-        guard let url = URL(string: "/api/pin", relativeTo: resolvedBaseURL),
-              let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
+        guard let authData = "\(creds.username):\(creds.password)".data(using: .utf8) else {
             return .failure(IPCErrorResponse(
                 code: .protoBadRequest,
                 message: SunDeckL10n.t(
-                    "Invalid Sunshine API URL.",
-                    zh: "无效的 Sunshine API 地址。"
+                    "Invalid Sunshine API credentials.",
+                    zh: "无效的 Sunshine API 凭据。"
                 )
             ))
         }
 
+        let pairingBaseURL: URL
+        switch resolveTargetBaseURL() {
+        case .success(let url):
+            pairingBaseURL = url
+        case .failure(let err):
+            return .failure(err)
+        }
         var payload: [String: Any] = [
             "pin": pin,
             "name": trimmedName
         ]
-        switch await lookupPairingId(credentials: creds, resolvedBaseURL: resolvedBaseURL) {
+        switch await lookupPairingId(credentials: creds, resolvedBaseURL: pairingBaseURL) {
         case .success(let pairingId):
             if let pairingId {
                 payload["pairing_id"] = pairingId
@@ -581,7 +608,22 @@ public final class SunshineAPIClient: @unchecked Sendable {
             return .failure(error)
         }
 
-        var request = URLRequest(url: url, timeoutInterval: 5.0)
+        // Re-verify endpoint ownership immediately before POSTing credentials + 4-digit PIN.
+        let postBaseURL: URL
+        switch resolveTargetBaseURL() {
+        case .success(let url):
+            postBaseURL = url
+        case .failure(let err):
+            return .failure(err)
+        }
+        guard let postURL = URL(string: "/api/pin", relativeTo: postBaseURL) else {
+            return .failure(IPCErrorResponse(
+                code: .protoBadRequest,
+                message: SunDeckL10n.t("Invalid Sunshine API URL.", zh: "无效的 Sunshine API 地址。")
+            ))
+        }
+
+        var request = URLRequest(url: postURL, timeoutInterval: 5.0)
         request.httpMethod = "POST"
         request.setValue("Basic \(authData.base64EncodedString())", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

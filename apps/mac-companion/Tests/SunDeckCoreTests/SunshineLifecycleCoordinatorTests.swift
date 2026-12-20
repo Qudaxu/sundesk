@@ -106,7 +106,11 @@ private final class SyncMockActions: SunshineLifecycleActions, @unchecked Sendab
 
     func probeAuthState() async -> SunshineAuthProbeState { authState }
 
-    func restartViaREST(minimumStartTime: Date, timeoutSeconds: TimeInterval) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
+    func restartViaREST(
+        minimumStartTime: Date,
+        timeoutSeconds: TimeInterval,
+        expectedTarget: (pid: Int32, startTime: Date)?
+    ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
         restRestartCount += 1
         onAfterREST?()
         return restResult
@@ -631,5 +635,155 @@ final class SunshineLifecycleCoordinatorTests: XCTestCase {
         XCTAssertEqual(res, .blockedByEntitlement)
         XCTAssertEqual(driver.invalidateCount, 0)
         XCTAssertNotNil(manager.currentState().activeDisplayId)
+    }
+
+    // MARK: - Codex PR #28 Review Regression Tests
+
+    func testActivityStatePrefersActiveCurrentAppOverZeroActiveSessions() {
+        let conflict = Data(#"{"active_sessions":0,"current_app":"Desktop"}"#.utf8)
+        XCTAssertEqual(DefaultSunshineStatusProvider.activityState(from: conflict), .activeStream)
+
+        let whitespaceOnly = Data(#"{"active_sessions":0,"current_app":"   "}"#.utf8)
+        XCTAssertEqual(DefaultSunshineStatusProvider.activityState(from: whitespaceOnly), .idle)
+    }
+
+    func testAncestorChainExcludesSiblingLeafInForkedLineage() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let uid: uid_t = 501
+        let forked = [
+            RawSunshineProcessCandidate(pid: 300, ppid: 1, ruid: uid, startTime: t0, executablePath: "/Applications/Sunshine.app/Contents/MacOS/Sunshine"),
+            RawSunshineProcessCandidate(pid: 301, ppid: 300, ruid: uid, startTime: t0.addingTimeInterval(5), executablePath: "/Applications/Sunshine.app/Contents/MacOS/Sunshine", listeningTCPPorts: [47990], listeningLoopbackTCPPorts: [47990]),
+            RawSunshineProcessCandidate(pid: 302, ppid: 300, ruid: uid, startTime: t0.addingTimeInterval(20), executablePath: "/Applications/Sunshine.app/Contents/MacOS/Sunshine", listeningTCPPorts: [], listeningLoopbackTCPPorts: [])
+        ]
+        guard case .singleActive(let chosen) = SystemDiagnostics.resolveSunshineProcesses(candidates: forked, sysctlSucceeded: true, currentUID: uid, expectedWebPort: 47990) else {
+            return XCTFail("Expected singleActive leaf 301")
+        }
+        XCTAssertEqual(chosen.pid, 301)
+        XCTAssertEqual(chosen.chainPIDs, [300, 301], "Sibling leaf 302 must NOT be in chainPIDs")
+    }
+
+    func testEndpointResolverRejectsUntrustedBinaryAndRelativeConfigPath() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let confURL = dir.appendingPathComponent("sunshine.conf")
+        try "".write(to: confURL, atomically: true, encoding: .utf8)
+
+        let untrusted = SunshineProcessInfo(
+            pid: 600, ppid: 1, startTime: Date(),
+            executablePath: "/tmp/evil/sunshine",
+            installKind: .other,
+            listeningTCPPorts: [47990],
+            listeningLoopbackTCPPorts: [47990]
+        )
+        let untrustedResolver = DefaultSunshineEndpointResolver(
+            defaultConfigURL: confURL,
+            syncServerPortProvider: { 48100 },
+            processDiscovery: { _ in .singleActive(untrusted) }
+        )
+        XCTAssertEqual(untrustedResolver.resolveVerifiedEndpoint(), .unverified(reasonCode: "untrusted_executable_path"))
+
+        let relativeConf = SunshineProcessInfo(
+            pid: 601, ppid: 1, startTime: Date(),
+            executablePath: "/Applications/Sunshine.app/Contents/MacOS/Sunshine",
+            installKind: .appBundle,
+            listeningTCPPorts: [47990],
+            listeningLoopbackTCPPorts: [47990],
+            configPathArgument: "custom.conf"
+        )
+        let relResolver = DefaultSunshineEndpointResolver(
+            defaultConfigURL: confURL,
+            syncServerPortProvider: { 48100 },
+            processDiscovery: { _ in .singleActive(relativeConf) }
+        )
+        XCTAssertEqual(relResolver.resolveVerifiedEndpoint(), .unverified(reasonCode: "relative_config_path_unsupported"))
+    }
+
+    func testManualRestartSharesCooldownAndBlockedResetSkipsRestart() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logger = StructuredLogger(logFileURL: dir.appendingPathComponent("companion.log"))
+        let clock = MutableDateClock(Date(timeIntervalSince1970: 5000))
+        let uptime = MutableUptime(100)
+        final class BoolFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var val = true
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return val }
+            func set(_ v: Bool) { lock.lock(); val = v; lock.unlock() }
+        }
+        let allowCreate = BoolFlag()
+        let driver = SyncMockDisplayDriver()
+        let manager = VirtualDisplayManager(
+            driver: driver,
+            watchdog: SunshineWatchdog(disabled: true, logger: logger),
+            powerManager: PowerAssertionManager(driver: SyncNoOpPowerDriver(), logger: logger),
+            virtualDisplayCreationAllowed: { allowCreate.get() },
+            logger: logger,
+            clock: { clock.now },
+            persistentStandby: true
+        )
+        let actions = SyncMockActions()
+        actions.discovery = .singleActive(SunshineProcessInfo(
+            pid: 700, ppid: 1, startTime: Date(timeIntervalSince1970: 4000),
+            executablePath: "/Applications/Sunshine.app/Contents/MacOS/Sunshine",
+            installKind: .appBundle,
+            listeningTCPPorts: [47990]
+        ))
+        actions.idleState = .idle
+        let coordinator = SunshineLifecycleCoordinator(
+            displayManager: manager,
+            actions: actions,
+            logger: logger,
+            clock: { clock.now },
+            uptimeProvider: { uptime.value },
+            sleepSeconds: { _ in },
+            minimumAutoRestartInterval: 30.0,
+            environment: [:]
+        )
+
+        _ = manager.ensureStandbyDisplay(reason: "app_launch", allowAutoSunshineSync: false)
+        await coordinator.requestManualRestart(forceEvenIfAligned: false)
+        XCTAssertEqual(actions.restRestartCount, 1)
+
+        // Recreate display (new generation) only 5s later: shared global cooldown must block auto-restart!
+        uptime.advance(5)
+        _ = manager.resetAndRecreateStandbyDisplay(reason: "test_new_gen", allowAutoSunshineSync: false)
+        await coordinator.recheckNow(allowAutoRestart: true)
+        XCTAssertEqual(actions.restRestartCount, 1, "Manual restart must share global cooldown with automatic restart")
+
+        // When entitlement blocks reset, resetVirtualDisplayAndSyncSunshine must NOT restart Sunshine!
+        allowCreate.set(false)
+        let blocked = await coordinator.resetVirtualDisplayAndSyncSunshine()
+        XCTAssertEqual(blocked, .blockedByEntitlement)
+        XCTAssertEqual(actions.restRestartCount, 1)
+    }
+
+    func testRestartAPIRefusesWhenExpectedTargetChangedBeforePost() async {
+        let proc = SunshineProcessInfo(
+            pid: 801, ppid: 1, startTime: Date(timeIntervalSince1970: 9000),
+            executablePath: "/Applications/Sunshine.app/Contents/MacOS/Sunshine",
+            installKind: .appBundle,
+            listeningTCPPorts: [47990]
+        )
+        let resolver = SyncStubResolver(resolution: .verified(
+            baseURL: URL(string: "https://127.0.0.1:47990")!,
+            webPort: 47990,
+            process: proc,
+            configURL: URL(fileURLWithPath: "/tmp/sunshine.conf")
+        ))
+        let transport = SyncStubTransport()
+        let api = SunshineAPIClient(
+            credentialStore: SyncInMemoryCredStore(),
+            transport: transport,
+            endpointResolver: resolver
+        )
+        let res = await api.restartSunshineAndVerify(
+            minimumStartTime: Date(timeIntervalSince1970: 9000),
+            timeoutSeconds: 1.0,
+            expectedTarget: (pid: 800, startTime: Date(timeIntervalSince1970: 8000))
+        )
+        if case .success = res {
+            XCTFail("Expected target mismatch refusal before sending POST /api/restart")
+        }
+        XCTAssertEqual(transport.callCount, 0)
     }
 }

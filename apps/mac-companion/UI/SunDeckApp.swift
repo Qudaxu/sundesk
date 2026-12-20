@@ -162,7 +162,11 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         )
         let coordinator = SunshineLifecycleCoordinator(
             displayManager: manager,
-            actions: DefaultSunshineLifecycleActions(apiClient: apiClient, configManager: sunshineMgr),
+            actions: DefaultSunshineLifecycleActions(
+                apiClient: apiClient,
+                configManager: sunshineMgr,
+                endpointResolver: resolver
+            ),
             logger: logger
         )
         coordinator.onSnapshotChange = { [weak self] snap in
@@ -659,7 +663,10 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     func launchSunshineManually() {
         guard let coordinator = sunshineCoordinator else { return }
         Task { @MainActor [weak self] in
-            _ = await coordinator.launchSunshineManually()
+            let ok = await coordinator.launchSunshineManually()
+            if !ok {
+                self?.logger?.warn("sunshine_sync.manual_launch_failed", "Manual Sunshine launch did not succeed.")
+            }
             self?.refreshDiagnostics()
         }
     }

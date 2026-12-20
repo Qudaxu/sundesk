@@ -403,6 +403,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private var activeSessionClientSize: (width: Int, height: Int, fps: Int)?
     private var activeScaleMode: ScaleMode = .native1x
     private var isStreamingSession = false
+    private var pendingSessionStarts = 0
     private var activeSessionOrigin: SessionOrigin?
     private var displayGeneration: UInt64 = 0
     private var displayCreatedAt: Date?
@@ -492,7 +493,10 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     @discardableResult
-    public func resetAndRecreateStandbyDisplay(reason: String = "manual_reset") -> StandbyEnsureResult {
+    public func resetAndRecreateStandbyDisplay(
+        reason: String = "manual_reset",
+        allowAutoSunshineSync: Bool = false
+    ) -> StandbyEnsureResult {
         queue.sync {
             guard virtualDisplayCreationAllowed() else {
                 logger.warn(
@@ -505,7 +509,34 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             guard persistentStandby else {
                 return .standbyDisabled
             }
-            return ensureStandbyDisplayLocked(reason: reason, allowAutoSunshineSync: false)
+            return ensureStandbyDisplayLocked(reason: reason, allowAutoSunshineSync: allowAutoSunshineSync)
+        }
+    }
+
+    @discardableResult
+    public func resetAndRecreateStandbyDisplayIfUnhealthy(
+        expectedGeneration: UInt64,
+        reason: String,
+        allowAutoSunshineSync: Bool
+    ) -> StandbyEnsureResult {
+        queue.sync {
+            guard virtualDisplayCreationAllowed() else {
+                return .blockedByEntitlement
+            }
+            guard displayGeneration == expectedGeneration else {
+                return activeDisplay.map { .alreadyReady(generation: displayGeneration, displayID: Int($0.displayID)) } ?? .standbyDisabled
+            }
+            guard !isStreamingSession && pendingSessionStarts == 0 else {
+                return activeDisplay.map { .alreadyReady(generation: displayGeneration, displayID: Int($0.displayID)) } ?? .standbyDisabled
+            }
+            if let existing = activeDisplay, driver.displayHealthState(existing.displayID) == .healthy {
+                return .alreadyReady(generation: displayGeneration, displayID: Int(existing.displayID))
+            }
+            _ = destroyVirtualDisplayLocked(reason: reason, emitResetKind: true)
+            guard persistentStandby else {
+                return .standbyDisabled
+            }
+            return ensureStandbyDisplayLocked(reason: reason, allowAutoSunshineSync: allowAutoSunshineSync)
         }
     }
 
@@ -611,7 +642,65 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         enableWatchdog: Bool = true,
         origin: SessionOrigin = .ipcStream
     ) -> IPCResponse {
-        queue.sync {
+        // Immediately mark an in-flight session start under stateLock BEFORE entering queue.sync
+        // so SunshineLifecycleCoordinator Phase A cannot see a stale idle epoch during mode switch/creation.
+        stateLock.lock()
+        pendingSessionStarts += 1
+        let provisionalEpoch = cachedSnapshot.sessionEpoch &+ 1
+        let prev = cachedSnapshot
+        cachedSnapshot = VirtualDisplayStateSnapshot(
+            activeDisplayId: prev.activeDisplayId,
+            logicalWidth: prev.logicalWidth,
+            logicalHeight: prev.logicalHeight,
+            physicalWidth: prev.physicalWidth,
+            physicalHeight: prev.physicalHeight,
+            hiDPI: prev.hiDPI,
+            refreshRate: prev.refreshRate,
+            appName: prev.appName,
+            powerAssertionActive: prev.powerAssertionActive,
+            isStandby: prev.isStandby,
+            scaleMode: prev.scaleMode,
+            availableScaleModes: prev.availableScaleModes,
+            sunshineRestartHint: prev.sunshineRestartHint,
+            displayGeneration: prev.displayGeneration,
+            displayCreatedAt: prev.displayCreatedAt,
+            sessionEpoch: provisionalEpoch,
+            isStreamingSession: true,
+            sessionOrigin: origin
+        )
+        stateLock.unlock()
+
+        return queue.sync {
+            defer {
+                stateLock.lock()
+                pendingSessionStarts = max(0, pendingSessionStarts - 1)
+                let stillPending = pendingSessionStarts > 0
+                let snap = makeStateSnapshotLocked()
+                cachedSnapshot = stillPending
+                    ? VirtualDisplayStateSnapshot(
+                        activeDisplayId: snap.activeDisplayId,
+                        logicalWidth: snap.logicalWidth,
+                        logicalHeight: snap.logicalHeight,
+                        physicalWidth: snap.physicalWidth,
+                        physicalHeight: snap.physicalHeight,
+                        hiDPI: snap.hiDPI,
+                        refreshRate: snap.refreshRate,
+                        appName: snap.appName,
+                        powerAssertionActive: snap.powerAssertionActive,
+                        isStandby: snap.isStandby,
+                        scaleMode: snap.scaleMode,
+                        availableScaleModes: snap.availableScaleModes,
+                        sunshineRestartHint: snap.sunshineRestartHint,
+                        displayGeneration: snap.displayGeneration,
+                        displayCreatedAt: snap.displayCreatedAt,
+                        sessionEpoch: snap.sessionEpoch,
+                        isStreamingSession: true,
+                        sessionOrigin: snap.sessionOrigin
+                    )
+                    : snap
+                stateLock.unlock()
+            }
+            sessionEpoch &+= 1
             guard virtualDisplayCreationAllowed() else {
                 logger.warn(
                     "virtual_display.session_start_blocked_trial_expired",
@@ -681,7 +770,6 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                         activeScaleMode = effectiveMode
                         isStreamingSession = true
                         activeSessionOrigin = origin
-                        sessionEpoch &+= 1
 
                         let assertionActive = powerManager.acquireSessionAssertions(
                             reason: "SunDeck Remote Streaming Session (\(request.appName))"
@@ -768,7 +856,6 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 }
                 displayGeneration = candidateGeneration
                 displayCreatedAt = clock()
-                sessionEpoch &+= 1
                 activeDisplay = created
                 activeAppliedMode = AppliedDisplayMode(
                     logicalWidth: created.appliedLogicalWidth,
@@ -874,7 +961,28 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     public func sessionStop(_ request: SessionStopRequest) -> IPCResponse {
+        sessionStop(request, expectedSessionEpoch: nil)
+    }
+
+    public func sessionStop(_ request: SessionStopRequest, expectedSessionEpoch: UInt64?) -> IPCResponse {
         queue.sync {
+            if let expectedSessionEpoch, sessionEpoch != expectedSessionEpoch {
+                logger.info(
+                    "watchdog.stale_timeout_ignored",
+                    "Ignored stale watchdog sessionStop because sessionEpoch changed.",
+                    fields: [
+                        "expected_session_epoch": .int(Int(expectedSessionEpoch)),
+                        "current_session_epoch": .int(Int(sessionEpoch))
+                    ]
+                )
+                return .sessionStop(
+                    SessionStopResponse(
+                        destroyedDisplayId: nil,
+                        powerAssertionReleased: false,
+                        requestId: request.requestId
+                    )
+                )
+            }
             watchdog.stopMonitoring()
             let stopReason = request.reason ?? "sunshine_undo"
 
@@ -1139,19 +1247,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             let capturedEpoch = sessionEpoch
             watchdog.startMonitoring { [weak self] in
                 guard let self else { return }
-                let currentEpoch = self.currentState().sessionEpoch
-                guard currentEpoch == capturedEpoch else {
-                    self.logger.info(
-                        "watchdog.stale_timeout_ignored",
-                        "Ignored watchdog timeout because a newer session epoch started.",
-                        fields: [
-                            "expected_session_epoch": .int(Int(capturedEpoch)),
-                            "current_session_epoch": .int(Int(currentEpoch))
-                        ]
-                    )
-                    return
-                }
-                _ = self.sessionStop(SessionStopRequest(reason: "watchdog_timeout"))
+                _ = self.sessionStop(SessionStopRequest(reason: "watchdog_timeout"), expectedSessionEpoch: capturedEpoch)
             }
         } else {
             watchdog.stopMonitoring()
@@ -1264,7 +1360,30 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private func notifyStateLocked() {
         let snapshot = makeStateSnapshotLocked()
         stateLock.lock()
-        cachedSnapshot = snapshot
+        if pendingSessionStarts > 0 {
+            cachedSnapshot = VirtualDisplayStateSnapshot(
+                activeDisplayId: snapshot.activeDisplayId,
+                logicalWidth: snapshot.logicalWidth,
+                logicalHeight: snapshot.logicalHeight,
+                physicalWidth: snapshot.physicalWidth,
+                physicalHeight: snapshot.physicalHeight,
+                hiDPI: snapshot.hiDPI,
+                refreshRate: snapshot.refreshRate,
+                appName: snapshot.appName,
+                powerAssertionActive: snapshot.powerAssertionActive,
+                isStandby: snapshot.isStandby,
+                scaleMode: snapshot.scaleMode,
+                availableScaleModes: snapshot.availableScaleModes,
+                sunshineRestartHint: snapshot.sunshineRestartHint,
+                displayGeneration: snapshot.displayGeneration,
+                displayCreatedAt: snapshot.displayCreatedAt,
+                sessionEpoch: snapshot.sessionEpoch,
+                isStreamingSession: true,
+                sessionOrigin: snapshot.sessionOrigin
+            )
+        } else {
+            cachedSnapshot = snapshot
+        }
         stateLock.unlock()
         let callback = onStateChange
         DispatchQueue.main.async {

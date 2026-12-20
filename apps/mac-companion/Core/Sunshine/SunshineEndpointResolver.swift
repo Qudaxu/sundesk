@@ -60,10 +60,18 @@ public final class DefaultSunshineEndpointResolver: SunshineEndpointResolving, @
             }
         }
 
+        guard SystemDiagnostics.isTrustedOfficialInstallPath(process.executablePath) else {
+            return .unverified(reasonCode: "untrusted_executable_path")
+        }
+
         let resolvedConfigURL: URL
         if let customArg = process.configPathArgument?.trimmingCharacters(in: .whitespacesAndNewlines),
            !customArg.isEmpty {
             let expanded = (customArg as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else {
+                // Never assume SunDeck's working directory matches Sunshine's working directory.
+                return .unverified(reasonCode: "relative_config_path_unsupported")
+            }
             resolvedConfigURL = URL(fileURLWithPath: expanded, isDirectory: false)
             if !fileExists(resolvedConfigURL.path) {
                 return .unverified(reasonCode: "custom_config_missing")
@@ -97,7 +105,7 @@ public final class DefaultSunshineEndpointResolver: SunshineEndpointResolving, @
             return .unverified(reasonCode: "port_conflicts_sync_server")
         }
 
-        guard process.listeningTCPPorts.contains(webPort) else {
+        guard process.listeningLoopbackTCPPorts.contains(webPort) else {
             return .unverified(reasonCode: "port_not_owned_by_sunshine")
         }
 

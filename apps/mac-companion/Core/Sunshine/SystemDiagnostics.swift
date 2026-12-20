@@ -287,6 +287,7 @@ public struct SunshineProcessInfo: Equatable, Sendable {
     public let executablePath: String
     public let installKind: SunshineInstallKind
     public let listeningTCPPorts: [UInt16]
+    public let listeningLoopbackTCPPorts: [UInt16]
     public let chainPIDs: [Int32]
     public let configPathArgument: String?
     public let isConsoleUserMatch: Bool?
@@ -298,6 +299,7 @@ public struct SunshineProcessInfo: Equatable, Sendable {
         executablePath: String,
         installKind: SunshineInstallKind,
         listeningTCPPorts: [UInt16] = [],
+        listeningLoopbackTCPPorts: [UInt16]? = nil,
         chainPIDs: [Int32] = [],
         configPathArgument: String? = nil,
         isConsoleUserMatch: Bool? = nil
@@ -308,6 +310,7 @@ public struct SunshineProcessInfo: Equatable, Sendable {
         self.executablePath = executablePath
         self.installKind = installKind
         self.listeningTCPPorts = listeningTCPPorts
+        self.listeningLoopbackTCPPorts = listeningLoopbackTCPPorts ?? listeningTCPPorts
         self.chainPIDs = chainPIDs
         self.configPathArgument = configPathArgument
         self.isConsoleUserMatch = isConsoleUserMatch
@@ -329,6 +332,7 @@ public struct RawSunshineProcessCandidate: Equatable, Sendable {
     public let executablePath: String
     public let arguments: [String]
     public let listeningTCPPorts: [UInt16]
+    public let listeningLoopbackTCPPorts: [UInt16]
 
     public init(
         pid: Int32,
@@ -337,7 +341,8 @@ public struct RawSunshineProcessCandidate: Equatable, Sendable {
         startTime: Date,
         executablePath: String,
         arguments: [String] = [],
-        listeningTCPPorts: [UInt16] = []
+        listeningTCPPorts: [UInt16] = [],
+        listeningLoopbackTCPPorts: [UInt16]? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -346,6 +351,7 @@ public struct RawSunshineProcessCandidate: Equatable, Sendable {
         self.executablePath = executablePath
         self.arguments = arguments
         self.listeningTCPPorts = listeningTCPPorts
+        self.listeningLoopbackTCPPorts = listeningLoopbackTCPPorts ?? listeningTCPPorts
     }
 }
 
@@ -506,6 +512,34 @@ public enum SystemDiagnostics {
         return .other
     }
 
+    public static func isTrustedOfficialInstallPath(_ executablePath: String) -> Bool {
+        let normalized = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path.lowercased()
+        if normalized == "/applications/sunshine.app/contents/macos/sunshine" {
+            return true
+        }
+        if normalized.hasPrefix("/opt/homebrew/cellar/sunshine/") && normalized.hasSuffix("/sunshine") {
+            return true
+        }
+        if normalized.hasPrefix("/usr/local/cellar/sunshine/") && normalized.hasSuffix("/sunshine") {
+            return true
+        }
+        if normalized.hasPrefix("/opt/homebrew/opt/sunshine/") && normalized.hasSuffix("/sunshine") {
+            return true
+        }
+        if normalized.hasPrefix("/usr/local/opt/sunshine/") && normalized.hasSuffix("/sunshine") {
+            return true
+        }
+        return false
+    }
+
+    public static func appBundleURL(for executablePath: String) -> URL? {
+        guard let range = executablePath.range(of: ".app/Contents/MacOS/", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let bundlePath = String(executablePath[..<range.lowerBound]) + ".app"
+        return URL(fileURLWithPath: bundlePath, isDirectory: true)
+    }
+
     private static let shortLivedCLIFlags: Set<String> = [
         "--creds", "--help", "-h", "--version", "-v", "--version-only", "--list-devices"
     ]
@@ -633,6 +667,19 @@ public enum SystemDiagnostics {
         }
 
         let cand = chosen.candidate
+        // Collect ONLY strict ancestors of the chosen leaf (never sibling leaves in a forked lineage).
+        var ancestors: [Int32] = []
+        var visitedAncestors = Set<Int32>()
+        var cursorPID: Int32 = cand.pid
+        while visitedAncestors.insert(cursorPID).inserted {
+            ancestors.append(cursorPID)
+            guard let entry = byPID[cursorPID],
+                  pidSet.contains(entry.candidate.ppid),
+                  entry.candidate.ppid != cursorPID else {
+                break
+            }
+            cursorPID = entry.candidate.ppid
+        }
         let consoleMatch = consoleUserUID.map { $0 == cand.ruid }
         let info = SunshineProcessInfo(
             pid: cand.pid,
@@ -641,7 +688,8 @@ public enum SystemDiagnostics {
             executablePath: cand.executablePath,
             installKind: classifyInstallKind(executablePath: cand.executablePath),
             listeningTCPPorts: cand.listeningTCPPorts.sorted(),
-            chainPIDs: singleGroup.map(\.candidate.pid).sorted(),
+            listeningLoopbackTCPPorts: cand.listeningLoopbackTCPPorts.sorted(),
+            chainPIDs: ancestors.sorted(),
             configPathArgument: chosen.configArg,
             isConsoleUserMatch: consoleMatch
         )
@@ -704,7 +752,7 @@ public enum SystemDiagnostics {
                 continue
             }
 
-            let ports = readListeningTCPPorts(pid: pid)
+            let portInfo = readListeningTCPPorts(pid: pid)
             candidates.append(RawSunshineProcessCandidate(
                 pid: pid,
                 ppid: ppid,
@@ -712,7 +760,8 @@ public enum SystemDiagnostics {
                 startTime: startTime,
                 executablePath: executablePath,
                 arguments: args,
-                listeningTCPPorts: ports
+                listeningTCPPorts: portInfo.all,
+                listeningLoopbackTCPPorts: portInfo.loopbackOrWildcard
             ))
         }
 
@@ -765,17 +814,18 @@ public enum SystemDiagnostics {
         return args
     }
 
-    private static func readListeningTCPPorts(pid: Int32) -> [UInt16] {
+    private static func readListeningTCPPorts(pid: Int32) -> (all: [UInt16], loopbackOrWildcard: [UInt16]) {
         let estimatedBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard estimatedBytes > 0 else { return [] }
+        guard estimatedBytes > 0 else { return ([], []) }
         let stride = MemoryLayout<proc_fdinfo>.stride
         let capacity = max(1, Int(estimatedBytes) / stride)
         var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
         let filledBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(capacity * stride))
-        guard filledBytes > 0 else { return [] }
+        guard filledBytes > 0 else { return ([], []) }
         let actualCount = Int(filledBytes) / stride
 
-        var ports = Set<UInt16>()
+        var allPorts = Set<UInt16>()
+        var loopbackPorts = Set<UInt16>()
         for i in 0..<actualCount where fds[i].proc_fdtype == PROX_FDTYPE_SOCKET {
             var sock = socket_fdinfo()
             let expectedSize = Int32(MemoryLayout<socket_fdinfo>.stride)
@@ -783,14 +833,38 @@ public enum SystemDiagnostics {
             if got == expectedSize,
                sock.psi.soi_kind == SOCKINFO_TCP,
                sock.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN {
-                let rawPort = UInt16(truncatingIfNeeded: sock.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport)
+                let ini = sock.psi.soi_proto.pri_tcp.tcpsi_ini
+                let rawPort = UInt16(truncatingIfNeeded: ini.insi_lport)
                 let port = UInt16(bigEndian: rawPort)
-                if port > 0 {
-                    ports.insert(port)
+                guard port > 0 else { continue }
+                allPorts.insert(port)
+
+                let vflag = ini.insi_vflag
+                var acceptsLoopback = false
+                if (vflag & UInt8(INI_IPV4)) != 0 {
+                    let addr = ini.insi_laddr.ina_46.i46a_addr4.s_addr
+                    let hostOrder = UInt32(bigEndian: addr)
+                    if hostOrder == INADDR_ANY || (hostOrder & 0xFF00_0000) == 0x7F00_0000 {
+                        acceptsLoopback = true
+                    }
+                }
+                if (vflag & UInt8(INI_IPV6)) != 0 {
+                    let b = ini.insi_laddr.ina_6.__u6_addr.__u6_addr8
+                    let isAny = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9 | b.10 | b.11 | b.12 | b.13 | b.14 | b.15) == 0
+                    let isLoopback = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9 | b.10 | b.11 | b.12 | b.13 | b.14) == 0 && b.15 == 1
+                    let isMappedLoopback = (b.0 | b.1 | b.2 | b.3 | b.4 | b.5 | b.6 | b.7 | b.8 | b.9) == 0
+                        && b.10 == 0xFF && b.11 == 0xFF
+                        && b.12 == 127
+                    if isAny || isLoopback || isMappedLoopback {
+                        acceptsLoopback = true
+                    }
+                }
+                if acceptsLoopback {
+                    loopbackPorts.insert(port)
                 }
             }
         }
-        return Array(ports).sorted()
+        return (Array(allPorts).sorted(), Array(loopbackPorts).sorted())
     }
 
     public static func findRunningSunshinePIDs() -> [Int32] {

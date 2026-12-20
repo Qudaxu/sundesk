@@ -172,25 +172,46 @@ public protocol SunshineLifecycleActions: Sendable {
     func discoverSunshine() -> SunshineProcessDiscoveryResult
     func queryIdleSafety() async -> SunshineActivityState
     func probeAuthState() async -> SunshineAuthProbeState
-    func restartViaREST(minimumStartTime: Date, timeoutSeconds: TimeInterval) async -> Result<SunshineRestartOutcome, IPCErrorResponse>
+    func restartViaREST(
+        minimumStartTime: Date,
+        timeoutSeconds: TimeInterval,
+        expectedTarget: (pid: Int32, startTime: Date)?
+    ) async -> Result<SunshineRestartOutcome, IPCErrorResponse>
     func restartViaBrewService(timeoutSeconds: TimeInterval) async -> BoundedCommandRunner.Outcome
     func terminateAppBundle(chainPIDs: [Int32], activePID: Int32, timeoutSeconds: TimeInterval) async -> Bool
     func launchAppBundle(bundleURL: URL) async -> Bool
+    func launchSunshineViaConfigManager() async -> Bool
     func readConfigOutputName() -> String?
+}
+
+public extension SunshineLifecycleActions {
+    func restartViaREST(
+        minimumStartTime: Date,
+        timeoutSeconds: TimeInterval
+    ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
+        await restartViaREST(minimumStartTime: minimumStartTime, timeoutSeconds: timeoutSeconds, expectedTarget: nil)
+    }
+
+    func launchSunshineViaConfigManager() async -> Bool {
+        await launchAppBundle(bundleURL: URL(fileURLWithPath: "/Applications/Sunshine.app"))
+    }
 }
 
 public final class DefaultSunshineLifecycleActions: SunshineLifecycleActions, @unchecked Sendable {
     private let apiClient: SunshineAPIClient
     private let configManager: SunshineConfigManager
+    private let endpointResolver: SunshineEndpointResolving?
     private let brewLaunchAgentURL: URL
 
     public init(
         apiClient: SunshineAPIClient,
         configManager: SunshineConfigManager,
+        endpointResolver: SunshineEndpointResolving? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) {
         self.apiClient = apiClient
         self.configManager = configManager
+        self.endpointResolver = endpointResolver
         self.brewLaunchAgentURL = homeDirectory
             .appendingPathComponent("Library", isDirectory: true)
             .appendingPathComponent("LaunchAgents", isDirectory: true)
@@ -221,11 +242,13 @@ public final class DefaultSunshineLifecycleActions: SunshineLifecycleActions, @u
 
     public func restartViaREST(
         minimumStartTime: Date,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        expectedTarget: (pid: Int32, startTime: Date)?
     ) async -> Result<SunshineRestartOutcome, IPCErrorResponse> {
         await apiClient.restartSunshineAndVerify(
             minimumStartTime: minimumStartTime,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            expectedTarget: expectedTarget
         )
     }
 
@@ -281,8 +304,18 @@ public final class DefaultSunshineLifecycleActions: SunshineLifecycleActions, @u
         }
     }
 
+    public func launchSunshineViaConfigManager() async -> Bool {
+        await configManager.launchSunshineIfNeeded()
+    }
+
     public func readConfigOutputName() -> String? {
-        configManager.auditCurrentConfig().outputName
+        if let resolver = endpointResolver,
+           case .verified(_, _, _, let verifiedConfigURL) = resolver.resolveVerifiedEndpoint(),
+           case .success(let map) = SunshineConfigManager.parseConfigFile(at: verifiedConfigURL) {
+            let trimmed = map["output_name"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return configManager.auditCurrentConfig().outputName
     }
 }
 
@@ -314,6 +347,10 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
     private var attemptedAutoGenerations = Set<UInt64>()
     private var lastAutoRestartUptime: TimeInterval?
     private var lastConfirmedStreamingAt: Date?
+    private var lastConfirmedIdleAt: Date?
+    private var lastRestartRequestedAt: Date?
+    private var latestObservedDisplayGeneration: UInt64 = 0
+    private var phaseBRecoverySemaphore: DispatchSemaphore?
     private var observerToken: UUID?
     private var backgroundPollTimer: DispatchSourceTimer?
     private var standbyRetryTask: Task<Void, Never>?
@@ -405,20 +442,25 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         timer.resume()
     }
 
-    public func stop() {
-        lock.lock()
-        isShuttingDown = true
-        backgroundPollTimer?.cancel()
-        backgroundPollTimer = nil
-        standbyRetryTask?.cancel()
-        standbyRetryTask = nil
-        wakeCheckTask?.cancel()
-        wakeCheckTask = nil
-        let token = observerToken
-        observerToken = nil
-        lock.unlock()
-        if let token {
-            displayManager.removeLifecycleObserver(token)
+    public func stop(waitForRecoverySeconds: TimeInterval = 5.0) {
+        let pendingSemaphore: DispatchSemaphore? = withLock {
+            isShuttingDown = true
+            backgroundPollTimer?.cancel()
+            backgroundPollTimer = nil
+            standbyRetryTask?.cancel()
+            standbyRetryTask = nil
+            wakeCheckTask?.cancel()
+            wakeCheckTask = nil
+            let token = observerToken
+            observerToken = nil
+            if let token {
+                displayManager.removeLifecycleObserver(token)
+            }
+            return phaseBRecoverySemaphore
+        }
+        if let pendingSemaphore {
+            logger.info("sunshine_sync.awaiting_phase_b_recovery", "Waiting for in-flight Phase B Sunshine recovery before exiting.")
+            _ = pendingSemaphore.wait(timeout: .now() + max(0.5, waitForRecoverySeconds))
         }
     }
 
@@ -590,7 +632,11 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         }
 
         logger.warn("sunshine_sync.wake_rebuilding_display", "Virtual display remained unhealthy after wake grace window; rebuilding standby display.")
-        let result = displayManager.resetAndRecreateStandbyDisplay(reason: "wake_unhealthy_recovery")
+        let result = displayManager.resetAndRecreateStandbyDisplayIfUnhealthy(
+            expectedGeneration: disp.displayGeneration,
+            reason: "wake_unhealthy_recovery",
+            allowAutoSunshineSync: true
+        )
         if case .failed = result {
             updateSnapshot { current in
                 SunshineCoordinationSnapshot(
@@ -608,10 +654,31 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
 
     public func handleLifecycleEvent(_ event: VirtualDisplayLifecycleEvent) {
         guard !isDisabledForTesting, !isShuttingDownNow() else { return }
+        let isStaleEvent: Bool = withLock {
+            if event.kind == .created && event.displayGeneration < latestObservedDisplayGeneration {
+                return true
+            }
+            if event.displayGeneration > latestObservedDisplayGeneration {
+                latestObservedDisplayGeneration = event.displayGeneration
+            }
+            return false
+        }
+        guard !isStaleEvent else {
+            logger.info("sunshine_sync.stale_event_ignored", "Ignored stale virtual display lifecycle event.", fields: [
+                "kind": .string(event.kind.rawValue),
+                "event_generation": .int(Int(event.displayGeneration))
+            ])
+            return
+        }
+
         switch event.kind {
         case .created:
             Task { [weak self] in
-                await self?.recheckNow(allowAutoRestart: event.allowAutoSunshineSync)
+                guard let self else { return }
+                let current = self.displayManager.currentState()
+                // Only carry allowAutoSunshineSync forward if this event still matches the active display generation.
+                let stillCurrent = (current.displayGeneration == event.displayGeneration && current.activeDisplayId != nil)
+                await self.recheckNow(allowAutoRestart: stillCurrent && event.allowAutoSunshineSync)
             }
         case .reconfiguredInPlace:
             Task { [weak self] in
@@ -657,13 +724,17 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
                 await self?.recheckNow(allowAutoRestart: false)
             }
         case .createFailed:
-            updateSnapshot { current in
+            let current = displayManager.currentState()
+            if current.activeDisplayId != nil || current.displayGeneration > event.displayGeneration {
+                return
+            }
+            updateSnapshot { snap in
                 SunshineCoordinationSnapshot(
                     displayStatus: .createFailed(reasonCode: event.reason),
-                    sunshineInstance: current.sunshineInstance,
+                    sunshineInstance: snap.sunshineInstance,
                     alignment: .notApplicable,
-                    streamSafety: current.streamSafety,
-                    operationState: current.operationState,
+                    streamSafety: snap.streamSafety,
+                    operationState: snap.operationState,
                     configOutputNameWarning: readOutputNameWarning(),
                     isDisabledForTesting: false
                 )
@@ -686,11 +757,14 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         guard displayManager.isCreationAllowed() else {
             return .blockedByEntitlement
         }
-        let res = displayManager.resetAndRecreateStandbyDisplay(reason: "manual_reset")
-        guard handleStandbyEnsureResult(res) else {
-            return res
+        let res = displayManager.resetAndRecreateStandbyDisplay(reason: "manual_reset", allowAutoSunshineSync: false)
+        _ = handleStandbyEnsureResult(res)
+        switch res {
+        case .created, .alreadyReady:
+            await requestManualRestart(forceEvenIfAligned: true)
+        case .blockedByEntitlement, .standbyDisabled, .failed:
+            break
         }
-        await requestManualRestart(forceEvenIfAligned: true)
         return res
     }
 
@@ -701,15 +775,40 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
             await recheckNow(allowAutoRestart: false)
             return true
         }
-        if FileManager.default.fileExists(atPath: appBundleURL.path) {
-            let ok = await actions.launchAppBundle(bundleURL: appBundleURL)
-            if ok {
-                await sleepSeconds(1.0)
-                await recheckNow(allowAutoRestart: false)
-            }
-            return ok
+        let ok = await actions.launchSunshineViaConfigManager()
+        if ok {
+            await sleepSeconds(1.0)
+            await recheckNow(allowAutoRestart: false)
         }
-        return false
+        return ok
+    }
+
+    /// Safe automatic evaluation entrypoint (used by Onboarding automated steps so they respect confirmedIdle).
+    @discardableResult
+    public func requestAutoRestartIfSafe(forceEvenIfAligned: Bool = false) async -> SunshineCoordinationSnapshot {
+        guard !isDisabledForTesting else { return currentSnapshot() }
+        await recheckNow(allowAutoRestart: false)
+        let dispState = displayManager.currentState()
+        let displayStatus = withLock { computeDisplayStatusLocked(from: dispState) }
+        let instance = actions.discoverSunshine()
+        guard case .singleActive(let proc) = instance else {
+            return currentSnapshot()
+        }
+        let alignment = Self.evaluateAlignment(displayStatus: displayStatus, instance: instance)
+        if !forceEvenIfAligned && alignment != .sunshineOlderThanDisplay {
+            return currentSnapshot()
+        }
+        guard case .ready(let gen, _, let createdAt) = displayStatus else {
+            return currentSnapshot()
+        }
+        await evaluateAndMaybeAutoRestart(
+            generation: gen,
+            createdAt: createdAt,
+            sessionEpoch: dispState.sessionEpoch,
+            process: proc,
+            ignoreGenerationAttemptCap: forceEvenIfAligned
+        )
+        return currentSnapshot()
     }
 
     /// Pure kernel-based alignment check (NEVER sends HTTP Basic Auth on background polls).
@@ -717,23 +816,42 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         guard !isDisabledForTesting else { return }
 
         let dispState = displayManager.currentState()
-        let displayStatus = computeDisplayStatus(from: dispState)
         let instance = actions.discoverSunshine()
-        let alignment = Self.evaluateAlignment(displayStatus: displayStatus, instance: instance)
         let outputWarning = readOutputNameWarning()
+        let needsAuthCheckForUnverified: Bool = withLock {
+            if case .restartUnverified = snapshot.operationState,
+               case .singleActive(let proc) = instance,
+               let reqAt = lastRestartRequestedAt,
+               proc.startTime >= reqAt.addingTimeInterval(-0.2) {
+                return actions.hasSavedCredentials()
+            }
+            return false
+        }
+        let unverifiedAuthOK: Bool
+        if needsAuthCheckForUnverified {
+            unverifiedAuthOK = (await actions.probeAuthState()) == .authenticated
+        } else {
+            unverifiedAuthOK = true
+        }
 
         let (updated, shouldAttemptAuto, autoTarget): (
             SunshineCoordinationSnapshot,
             Bool,
             (generation: UInt64, createdAt: Date, sessionEpoch: UInt64, proc: SunshineProcessInfo)?
         ) = withLock {
+            let displayStatus = computeDisplayStatusLocked(from: dispState)
+            let alignment = Self.evaluateAlignment(displayStatus: displayStatus, instance: instance)
             let currentOp = snapshot.operationState
             let clearedOp: SunshineOperationState
-            if case .restartUnverified = currentOp, alignment == .aligned {
-                clearedOp = .idle
-            } else if case .restartFailed = currentOp, alignment == .aligned {
+            if case .restartUnverified = currentOp,
+               alignment == .aligned,
+               case .singleActive(let proc) = instance,
+               let reqAt = lastRestartRequestedAt,
+               proc.startTime >= reqAt.addingTimeInterval(-0.2),
+               unverifiedAuthOK {
                 clearedOp = .idle
             } else {
+                // Never auto-clear .restartFailed merely because an older aligned process is still running.
                 clearedOp = currentOp
             }
 
@@ -794,7 +912,8 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         generation: UInt64,
         createdAt: Date,
         sessionEpoch: UInt64,
-        process: SunshineProcessInfo
+        process: SunshineProcessInfo,
+        ignoreGenerationAttemptCap: Bool = false
     ) async {
         // Strict short-circuit priority for streamSafety:
         // 1) Local active session -> .confirmedStreaming (never overridable)
@@ -843,22 +962,32 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
             token: token,
             displayCreatedAt: createdAt,
             process: process,
-            isAutomatic: true
+            isAutomatic: true,
+            ignoreGenerationAttemptCap: ignoreGenerationAttemptCap
         )
     }
 
-    /// Manual user-confirmed restart entrypoint (also shared by Onboarding and Reset).
+    /// Manual user-confirmed restart entrypoint (also shared by Reset).
     public func requestManualRestart(forceEvenIfAligned: Bool = false) async {
         guard !isDisabledForTesting else { return }
         let dispState = displayManager.currentState()
-        let displayStatus = computeDisplayStatus(from: dispState)
+        let (displayStatus, currentOp): (DisplaySyncStatus, SunshineOperationState) = withLock {
+            (computeDisplayStatusLocked(from: dispState), snapshot.operationState)
+        }
         let instance = actions.discoverSunshine()
 
         guard case .singleActive(let proc) = instance else {
             await recheckNow(allowAutoRestart: false)
             return
         }
-        if !forceEvenIfAligned,
+        let hasPendingError: Bool
+        switch currentOp {
+        case .restartFailed, .restartUnverified:
+            hasPendingError = true
+        case .idle, .restarting:
+            hasPendingError = false
+        }
+        if !forceEvenIfAligned && !hasPendingError &&
            Self.evaluateAlignment(displayStatus: displayStatus, instance: instance) == .aligned {
             await recheckNow(allowAutoRestart: false)
             return
@@ -876,7 +1005,8 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
             token: token,
             displayCreatedAt: createdAt,
             process: proc,
-            isAutomatic: false
+            isAutomatic: false,
+            ignoreGenerationAttemptCap: true
         )
     }
 
@@ -884,7 +1014,8 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         token: CoordinationToken,
         displayCreatedAt: Date,
         process: SunshineProcessInfo,
-        isAutomatic: Bool
+        isAutomatic: Bool,
+        ignoreGenerationAttemptCap: Bool
     ) async {
         enum PhaseADecision {
             case skip
@@ -898,7 +1029,7 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
             guard !isOperationInFlight else {
                 return .skip
             }
-            if isAutomatic && attemptedAutoGenerations.contains(token.displayGeneration) {
+            if isAutomatic && !ignoreGenerationAttemptCap && attemptedAutoGenerations.contains(token.displayGeneration) {
                 return .skip
             }
 
@@ -934,27 +1065,47 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
             // Phase A final token verification (cancellable before issuing destructive exit/restart).
             let latestDisp = displayManager.currentState()
             let latestInstance = actions.discoverSunshine()
-            guard latestDisp.displayGeneration == token.displayGeneration,
+            guard displayManager.isCreationAllowed(),
+                  latestDisp.activeDisplayId != nil,
+                  latestDisp.displayGeneration == token.displayGeneration,
                   latestDisp.sessionEpoch == token.sessionEpoch,
                   case .singleActive(let latestProc) = latestInstance,
                   latestProc.pid == token.targetPID,
                   abs(latestProc.startTime.timeIntervalSince(token.targetStartTime)) <= 0.5 else {
                 return .cancelled
             }
-            if isAutomatic && latestDisp.isStreamingSession {
-                return .blockedStreaming
+            if isAutomatic {
+                if latestDisp.isStreamingSession {
+                    return .blockedStreaming
+                }
+                // Re-verify idle evidence TTL (<= 5s) unless user explicitly opted into unknown-state auto-restart.
+                let idleFresh: Bool
+                if let idleAt = lastConfirmedIdleAt, clock().timeIntervalSince(idleAt) <= 5.0 {
+                    idleFresh = true
+                } else {
+                    idleFresh = false
+                }
+                if case .confirmedStreaming = snapshot.streamSafety {
+                    return .blockedStreaming
+                }
+                if !idleFresh && !allowAutoRestartWhenUnknownProvider() {
+                    return .cancelled
+                }
             }
 
             isOperationInFlight = true
             attemptedAutoGenerations.insert(token.displayGeneration)
-            if isAutomatic {
-                lastAutoRestartUptime = uptimeProvider()
-            }
+            // Share cooldown across both automatic AND manual restarts so a manual restart
+            // cannot be immediately followed by an automatic restart on the next display event.
+            lastAutoRestartUptime = uptimeProvider()
+            lastRestartRequestedAt = clock()
+
+            let latestDispStatus = computeDisplayStatusLocked(from: latestDisp)
             let restartingSnap = SunshineCoordinationSnapshot(
-                displayStatus: computeDisplayStatus(from: latestDisp),
+                displayStatus: latestDispStatus,
                 sunshineInstance: .singleActive(latestProc),
                 alignment: Self.evaluateAlignment(
-                    displayStatus: computeDisplayStatus(from: latestDisp),
+                    displayStatus: latestDispStatus,
                     instance: .singleActive(latestProc)
                 ),
                 streamSafety: snapshot.streamSafety,
@@ -1004,7 +1155,11 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         switch strategy {
         case .restAPI:
             let minStart = max(displayCreatedAt, restartRequestedAt)
-            switch await actions.restartViaREST(minimumStartTime: minStart, timeoutSeconds: verifyTimeoutSeconds) {
+            switch await actions.restartViaREST(
+                minimumStartTime: minStart,
+                timeoutSeconds: verifyTimeoutSeconds,
+                expectedTarget: (pid: latestProc.pid, startTime: latestProc.startTime)
+            ) {
             case .success(.verified):
                 finalOpState = .idle
             case .success(.unverified(let reasonCode)):
@@ -1038,32 +1193,49 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
             }
 
         case .appBundleRelaunch:
-            // Phase B recovery obligation: once terminate is requested, ALWAYS attempt to relaunch Sunshine.app
-            // even if the virtual display generation changes during shutdown wait!
+            // Phase B recovery obligation: derive the EXACT bundle URL of the running instance
+            // and track a semaphore so stop() waits for relaunch if SunDeck exits mid-recovery.
+            let targetBundleURL = SystemDiagnostics.appBundleURL(for: latestProc.executablePath) ?? appBundleURL
+            let recoverySem = DispatchSemaphore(value: 0)
+            withLock {
+                phaseBRecoverySemaphore = recoverySem
+            }
+            defer {
+                withLock {
+                    if phaseBRecoverySemaphore === recoverySem {
+                        phaseBRecoverySemaphore = nil
+                    }
+                }
+                recoverySem.signal()
+            }
+
             let exited = await actions.terminateAppBundle(
                 chainPIDs: latestProc.chainPIDs,
                 activePID: latestProc.pid,
                 timeoutSeconds: 4.0
             )
-            let launched = await actions.launchAppBundle(bundleURL: appBundleURL)
-            if !launched {
-                finalOpState = .restartFailed(
-                    generation: token.displayGeneration,
-                    reasonCode: "app_relaunch_failed",
-                    requiresCredentials: false
-                )
-            } else if !exited {
+            if !exited {
+                // Do NOT double-launch while old instance is still shutting down.
                 finalOpState = .restartUnverified(
                     generation: token.displayGeneration,
                     reasonCode: "previous_process_still_alive"
                 )
             } else {
-                let verified = await waitForNewProcess(
-                    beforePID: latestProc.pid,
-                    beforeStartTime: latestProc.startTime,
-                    minimumStartTime: max(displayCreatedAt, restartRequestedAt)
-                )
-                finalOpState = verified ? .idle : .restartUnverified(generation: token.displayGeneration, reasonCode: "process_verify_timeout")
+                let launched = await actions.launchAppBundle(bundleURL: targetBundleURL)
+                if !launched {
+                    finalOpState = .restartFailed(
+                        generation: token.displayGeneration,
+                        reasonCode: "app_relaunch_failed",
+                        requiresCredentials: false
+                    )
+                } else {
+                    let verified = await waitForNewProcess(
+                        beforePID: latestProc.pid,
+                        beforeStartTime: latestProc.startTime,
+                        minimumStartTime: max(displayCreatedAt, restartRequestedAt)
+                    )
+                    finalOpState = verified ? .idle : .restartUnverified(generation: token.displayGeneration, reasonCode: "process_verify_timeout")
+                }
             }
 
         case .manualOnly:
@@ -1071,13 +1243,13 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         }
 
         let afterDisp = displayManager.currentState()
-        let afterDispStatus = computeDisplayStatus(from: afterDisp)
         let afterInstance = actions.discoverSunshine()
-        let afterAlignment = Self.evaluateAlignment(displayStatus: afterDispStatus, instance: afterInstance)
         let outputWarning = readOutputNameWarning()
 
         let completedSnap: SunshineCoordinationSnapshot = withLock {
             isOperationInFlight = false
+            let afterDispStatus = computeDisplayStatusLocked(from: afterDisp)
+            let afterAlignment = Self.evaluateAlignment(displayStatus: afterDispStatus, instance: afterInstance)
             let snap = SunshineCoordinationSnapshot(
                 displayStatus: afterDispStatus,
                 sunshineInstance: afterInstance,
@@ -1099,12 +1271,17 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         minimumStartTime: Date
     ) async -> Bool {
         let deadline = clock().addingTimeInterval(verifyTimeoutSeconds)
-        let floor = minimumStartTime.addingTimeInterval(-1.0)
+        let floor = minimumStartTime.addingTimeInterval(-0.2)
         while clock() < deadline {
             if case .singleActive(let proc) = actions.discoverSunshine() {
                 let isNew = proc.pid != beforePID || proc.startTime.timeIntervalSince(beforeStartTime) > 0.5
                 if isNew && proc.startTime >= floor {
-                    return true
+                    // Brief stability confirmation so a crash-on-launch process doesn't falsely turn green.
+                    await sleepSeconds(0.5)
+                    if case .singleActive(let stillAlive) = actions.discoverSunshine(),
+                       stillAlive.pid == proc.pid {
+                        return true
+                    }
                 }
             }
             await sleepSeconds(0.5)
@@ -1112,7 +1289,7 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         return false
     }
 
-    private func computeDisplayStatus(from state: VirtualDisplayStateSnapshot) -> DisplaySyncStatus {
+    private func computeDisplayStatusLocked(from state: VirtualDisplayStateSnapshot) -> DisplaySyncStatus {
         if !displayManager.persistentStandby {
             return .standbyDisabled
         }
@@ -1142,6 +1319,9 @@ public final class SunshineLifecycleCoordinator: @unchecked Sendable {
         updateSnapshot { current in
             if case .confirmedStreaming = newSafety {
                 lastConfirmedStreamingAt = clock()
+                lastConfirmedIdleAt = nil
+            } else if case .confirmedIdle(let checkedAt) = newSafety {
+                lastConfirmedIdleAt = checkedAt
             }
             return SunshineCoordinationSnapshot(
                 displayStatus: current.displayStatus,

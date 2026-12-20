@@ -563,8 +563,9 @@ public final class DisplayTopologyManager: Sendable {
         guard mode.width == plan.targetLogicalWidth && mode.height == plan.targetLogicalHeight else {
             return false
         }
-        let isHiDPI = mode.pixelWidth > mode.width
-        guard isHiDPI == plan.hiDPI else {
+        let expectedScale = plan.hiDPI ? 2 : 1
+        guard mode.pixelWidth == plan.targetLogicalWidth * expectedScale &&
+              mode.pixelHeight == plan.targetLogicalHeight * expectedScale else {
             return false
         }
         let targetRate = Double(plan.refreshRate)
