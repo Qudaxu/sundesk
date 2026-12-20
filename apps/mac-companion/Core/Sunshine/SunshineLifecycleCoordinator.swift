@@ -141,10 +141,11 @@ public enum BoundedCommandRunner {
             }
 
             let timeoutItem = DispatchWorkItem {
+                guard flag.claim() else { return }
                 if process.isRunning {
                     process.terminate()
                 }
-                resumeOnce(.timedOut)
+                continuation.resume(returning: .timedOut)
             }
 
             process.terminationHandler = { proc in
