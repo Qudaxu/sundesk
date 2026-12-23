@@ -72,6 +72,8 @@ foreach ($line in $envDump -split "`r?`n") {
         Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]
     }
 }
+# Preserve caller's VCPKG_ROOT in case vcvars64.bat overwrote it with Visual Studio's built-in stub vcpkg.
+$env:VCPKG_ROOT = $VcpkgRoot
 Write-Ok "MSVC environment imported from $vcvars"
 
 # ---------------------------------------------------------------------------

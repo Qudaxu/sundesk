@@ -155,6 +155,7 @@ export default function FloatingDockApp() {
   if (!state || !visibleSession) return null;
   const tasks = state.file_transfer_task_count ?? 0;
   const panelItem = items.find((item) => item.id === panel);
+  const showCursorHint = Boolean(state.local_cursor?.show_hotkey_hint);
 
   function chooseItem(item: Item) {
     if (item === 'files') {
@@ -346,6 +347,16 @@ export default function FloatingDockApp() {
             );
           })()}
         </nav>
+      )}
+
+      {showCursorHint && (
+        <div
+          data-dock-hit
+          role="status"
+          className="sd-dock-surface shrink-0 self-center px-3 py-1.5 text-[12px] font-medium whitespace-nowrap text-[var(--tone-ink)]"
+        >
+          {t('Press Ctrl+Alt+Shift+C for 0ms cursor', '按 Ctrl+Alt+Shift+C 开启 0ms 原生光标')}
+        </div>
       )}
 
       <CollapsedStrip

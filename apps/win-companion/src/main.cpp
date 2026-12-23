@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "clipboard/ClipboardService.hpp"
+#include "cursor/LocalCursorClientController.hpp"
 #include "hook/FocusMonitor.hpp"
 #include "hook/MoonlightDetector.hpp"
 #include "hook/MoonlightWindowController.hpp"
@@ -86,6 +87,10 @@ struct AppContext {
     std::set<std::string> notifiedTransfers;
     nlohmann::json transferJobs = nlohmann::json::array();
     std::unique_ptr<sundeck::win::FloatingDockWindow> dock;
+    std::unique_ptr<sundeck::cursor::LocalCursorClientController> localCursor;
+    bool localCursorSyncEnabled = false;
+    sundeck::cursor::LocalCursorUiState localCursorState{};
+    std::string companionSessionId;
     std::unique_ptr<sundeck::sync::SyncClientService> sync;
     sundeck::clipboard::ClipboardService clipboard;
     std::filesystem::path settingsPath;
@@ -802,6 +807,16 @@ nlohmann::json AppContext::BuildStateJson() const {
             {"tailscale_relay", tailscaleRelay},
             {"network_profile", networkProfile},
             {"monitor_refresh_hz", monitorMetrics.refresh_hz},
+            {"display_current_refresh_hz", monitorMetrics.refresh_hz},
+            {"display_max_refresh_hz", monitorMetrics.max_refresh_hz},
+            {"local_cursor", {
+                {"enabled", localCursorSyncEnabled},
+                {"phase", localCursorState.phase},
+                {"host_supported", localCursorState.host_supported},
+                {"show_hotkey_hint", localCursorState.show_hotkey_hint},
+                {"dock_edge_warning", localCursorState.dock_edge_warning},
+                {"last_reason", localCursorState.last_reason}
+            }},
             {"gpu_capability", {{"hevc_hw_decode", gpuCapability.hevc_hw_decode},
                                  {"hevc_444_hw_decode", gpuCapability.hevc_444_hw_decode},
                                  {"adapter_name", gpuCapability.adapter_name},
@@ -856,7 +871,8 @@ bool SaveSettings(const AppContext& ctx) {
                                   {"quality_preset", ctx.qualityPreset},
                                   {"refresh_policy", ctx.refreshPolicy},
                                   {"vsync_override", ctx.vsyncOverride},
-                                  {"frame_pacing_override", ctx.framePacingOverride}};
+                                  {"frame_pacing_override", ctx.framePacingOverride},
+                                  {"local_cursor_sync_enabled", ctx.localCursorSyncEnabled}};
     auto temporary = ctx.settingsPath;
     temporary += L".tmp";
     {
@@ -887,6 +903,7 @@ void LoadSettings(AppContext& ctx) {
         if (ctx.refreshPolicy != "auto_high" && ctx.refreshPolicy != "lock_60") ctx.refreshPolicy = "auto_high";
         ctx.vsyncOverride = value.value("vsync_override", false);
         ctx.framePacingOverride = value.value("frame_pacing_override", false);
+        ctx.localCursorSyncEnabled = value.value("local_cursor_sync_enabled", false);
         if (value.contains("moonlight_path") && value.at("moonlight_path").is_string()) {
             ctx.moonlightPath = Utf8ToWide(value.at("moonlight_path").get<std::string>());
         }
@@ -933,6 +950,32 @@ void SetClipboardPaused(AppContext& ctx, bool paused) {
     ctx.clipboardPaused = paused;
     ctx.clipboard.SetPaused(paused);
     if (ctx.sync) ctx.sync->SetClipboardPaused(paused);
+    SaveSettings(ctx);
+    RefreshUi(ctx);
+}
+
+void SyncLocalCursorBinding(AppContext& ctx) {
+    if (!ctx.localCursor) return;
+    sundeck::cursor::LocalCursorSessionBinding binding;
+    if (ctx.sync && ctx.paired && ctx.syncState == "connected") {
+        binding.credentials = ctx.sync->CurrentCredentialsCopy();
+    }
+    binding.active_route = ctx.activeStreamRoute;
+    binding.session_id = ctx.companionSessionId;
+    binding.session_confirmed = (ctx.companionSessionStatus == "confirmed" && ctx.syncState == "connected");
+    binding.remote_data_paused = sundeck::sync::JsonBool(ctx.remoteState, "remote_data_paused", false);
+    binding.target_hwnd = ctx.MatchedStream();
+    binding.dock_hwnd = ctx.dock ? ctx.dock->hwnd() : nullptr;
+    ctx.localCursor->UpdateBinding(binding);
+}
+
+void SetLocalCursorEnabled(AppContext& ctx, bool enabled) {
+    ctx.localCursorSyncEnabled = enabled;
+    ctx.localCursorState.enabled = enabled;
+    if (ctx.localCursor) {
+        ctx.localCursor->SetEnabled(enabled);
+    }
+    SyncLocalCursorBinding(ctx);
     SaveSettings(ctx);
     RefreshUi(ctx);
 }
@@ -1301,6 +1344,8 @@ void LaunchOrReconnectRemoteStream(AppContext& ctx, bool isReconnect) {
 
     const auto exePath = ctx.moonlightPath;
     const auto opts = CurrentPresetOptions(ctx);
+    // Re-query current monitor refresh rate right before stream start/reconnect (no stale 60Hz cache).
+    ctx.monitorMetrics = sundeck::setup::MoonlightConfigurator::ReadPrimaryMonitorMetrics();
     const auto monitor = ctx.monitorMetrics;
     const auto gpu = ctx.gpuCapability;
     SpawnSetupWorker(ctx, [&ctx, exePath, opts, monitor, gpu, generation, credentials = *credentials] {
@@ -1462,6 +1507,8 @@ void HandleUiCommand(AppContext& ctx, const nlohmann::json& message) {
             RefreshUi(ctx);
         } else if (type == "set_dock_enabled") {
             SetDockEnabled(ctx, message.at("enabled").get<bool>());
+        } else if (type == "set_local_cursor_enabled") {
+            SetLocalCursorEnabled(ctx, message.at("enabled").get<bool>());
         } else if (type == "remote_control_update") {
             sundeck::sync::RemoteControlChanges changes;
             const auto& c = message.at("changes");
@@ -1647,6 +1694,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         ctx.deviceChanging = false;
     } else if (type == "credentials") {
         ctx.companionSessionStatus.clear();
+        ctx.companionSessionId.clear();
         ctx.streamPid = 0;
         ctx.streamWindow = nullptr;
         ctx.picturePreviouslyConfirmed = false;
@@ -1750,12 +1798,18 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
         }
         if (previousSyncState != ctx.syncState || code == "PROTO_UNSUPPORTED_VERSION")
             NotifyTransferScopeChanged(ctx);
+        SyncLocalCursorBinding(ctx);
     } else if (type == "sync_rtt") {
         ctx.rttMs = JsonInt(event, "rtt_ms", 0);
     } else if (type == "companion_session") {
         const auto status = JsonString(event, "status");
         if (status == "confirmed") ctx.picturePreviouslyConfirmed = true;
-        if (status == "ended" || status.empty()) ctx.picturePreviouslyConfirmed = false;
+        if (status == "ended" || status.empty()) {
+            ctx.picturePreviouslyConfirmed = false;
+            ctx.companionSessionId.clear();
+        } else if (event.contains("session_id") && event.at("session_id").is_string()) {
+            ctx.companionSessionId = JsonString(event, "session_id");
+        }
         if (status == "ended" && JsonString(event, "reason") == "host_reclaim") {
             ctx.reconnectPending = false;
             ctx.companionSessionStatus = "host_reclaim";
@@ -1763,6 +1817,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.companionSessionStatus = status;
         }
         SyncDockVisibility(ctx);
+        SyncLocalCursorBinding(ctx);
     } else if (type == "remote_state_sync") {
         const bool wasPaused = JsonBool(ctx.remoteState, "remote_data_paused", false);
         ctx.remoteState = JsonValueOrNull(event, "state");
@@ -1798,6 +1853,7 @@ void HandleSyncEvent(AppContext& ctx, const nlohmann::json& event) {
             ctx.remoteControlFeedback = nullptr;
         }
         sundeck::sync::ClearRecoveredRemoteControlError(status, ctx.lastErrorCode, ctx.lastError);
+        SyncLocalCursorBinding(ctx);
     } else if (type == "error") {
         ctx.lastErrorCode = JsonString(event, "code", "PROTO_INTERNAL_ERROR");
         ctx.lastError = ConnectionAction(ctx.lastErrorCode);
@@ -1976,6 +2032,9 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     }
                     RefreshLanReturnState(*ctx);
                     SyncDockVisibility(*ctx);
+                    if (changed) {
+                        SyncLocalCursorBinding(*ctx);
+                    }
                     if (changed || prevLanReturn != ctx->lanReturnAvailable ||
                         (ctx->dock && previousDockMode != ctx->dock->mode())) {
                         RefreshUi(*ctx);
@@ -2140,6 +2199,19 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     ctx.lanDiscovery.Start();
     ctx.sync->Start();
+    ctx.localCursorState.enabled = ctx.localCursorSyncEnabled;
+    ctx.localCursor = std::make_unique<sundeck::cursor::LocalCursorClientController>(
+        [&ctx](const sundeck::cursor::LocalCursorUiState& nextState) {
+            PostMainTask(ctx, [&ctx, nextState] {
+                if (ctx.shuttingDown.load()) return;
+                if (ctx.localCursorState != nextState) {
+                    ctx.localCursorState = nextState;
+                    RefreshUi(ctx);
+                }
+            });
+        });
+    ctx.localCursor->Start();
+    ctx.localCursor->SetEnabled(ctx.localCursorSyncEnabled);
     if (const auto moonlightInfo = sundeck::win::FindMoonlightWindow()) {
         ctx.moonlightRunning = true;
         ctx.moonlightStreaming = moonlightInfo->streaming;
@@ -2174,6 +2246,7 @@ int RunSundeck(HINSTANCE instance, PWSTR cmdLine) {
     }
     if (ctx.onboardingProbeWorker.joinable()) ctx.onboardingProbeWorker.join();
     if (ctx.macScanWorker.joinable()) ctx.macScanWorker.join();
+    ctx.localCursor.reset();
     ctx.dock.reset();
     ctx.settings.reset();
     ctx.transferQueue.reset();

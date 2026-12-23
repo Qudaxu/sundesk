@@ -1,6 +1,7 @@
 ; SunDeck Windows Companion Installer (Inno Setup 6)
 ; Strictly packages ONLY SunDeck commercial companion artifacts:
 ;   - SunDeckWinCompanion.exe
+;   - SunDeckCursorHelper.exe
 ;   - WebView2Loader.dll and the linked runtime DLLs, with their license notices
 ;   - ui\* (React frontend static assets)
 ; NEVER bundles Sunshine, Moonlight, Tailscale, or any GPL-3.0 upstream binary.
@@ -54,6 +55,7 @@ Name: "autostart"; Description: "登录 Windows 时自动启动 SunDeck"; GroupD
 
 [Files]
 Source: "{#BuildDir}\SunDeckWinCompanion.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\SunDeckCursorHelper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\fmt.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libcrypto-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion

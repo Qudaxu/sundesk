@@ -19,6 +19,10 @@ find_package(OpenSSL REQUIRED)
 
 add_library(sundeck_sync_core STATIC
     src/clipboard/ClipboardAntiLoop.cpp
+    src/cursor/CursorBitmapMath.cpp
+    src/cursor/CursorHelperProtocol.cpp
+    src/cursor/CursorIsolationPolicy.cpp
+    src/cursor/CursorProtocol.cpp
     src/logging/Redactor.cpp
     src/setup/EndpointSelector.cpp
     src/setup/MoonlightPresetLogic.cpp
@@ -88,11 +92,15 @@ if(WIN32)
     find_package(boost_beast CONFIG REQUIRED)
     target_sources(sundeck_win_tests PRIVATE
         tests/CredentialStoreTests.cpp
+        tests/LocalCursorTests.cpp
         tests/LocalFileBrowserTests.cpp
         tests/MoonlightConfiguratorTests.cpp
         tests/MoonlightDetectorTests.cpp
         tests/SyncClientServiceTests.cpp
         tests/SyncHttpClientTests.cpp
+        src/cursor/CursorDeflate.cpp
+        src/cursor/CursorWin32.cpp
+        src/cursor/LocalCursorClientController.cpp
         src/hook/MoonlightDetector.cpp
         src/license/LicenseStore.cpp
         src/logging/AsyncLogger.cpp
@@ -109,7 +117,7 @@ if(WIN32)
         Boost::beast
         OpenSSL::SSL
         spdlog::spdlog
-        ws2_32 crypt32 bcrypt psapi advapi32 user32 winhttp iphlpapi dnsapi shell32 ole32 uuid
+        ws2_32 crypt32 bcrypt psapi advapi32 user32 gdi32 winhttp iphlpapi dnsapi shell32 ole32 uuid
     )
     target_compile_definitions(sundeck_win_tests PRIVATE
         SUNDECK_LEGACY_LICENSE_FIXTURES
@@ -146,6 +154,9 @@ if(WIN32)
         src/setup/MoonlightConfigurator.cpp
         src/clipboard/ClipboardService.cpp
         src/clipboard/ImageCodecWic.cpp
+        src/cursor/CursorDeflate.cpp
+        src/cursor/CursorWin32.cpp
+        src/cursor/LocalCursorClientController.cpp
         src/sync/ConnectionRoutes.cpp
         src/sync/CredentialStore.cpp
         src/sync/LocalFileBrowser.cpp
@@ -167,7 +178,7 @@ if(WIN32)
         WIL::WIL
         ${SUNDECK_WEBVIEW2_TARGET}
         nlohmann_json::nlohmann_json
-        user32 shell32 ole32 shlwapi advapi32 dwmapi uuid
+        user32 gdi32 shell32 ole32 shlwapi advapi32 dwmapi uuid
         ws2_32 crypt32 windowscodecs bcrypt oleaut32 psapi
         dnsapi d3d11 dxgi winhttp iphlpapi
     )
@@ -177,6 +188,22 @@ if(WIN32)
     target_compile_definitions(SunDeckWinCompanion PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_compile_options(SunDeckWinCompanion PRIVATE /W4 /utf-8 /permissive-)
+
+    add_executable(SunDeckCursorHelper WIN32
+        src/cursor/CursorHelperMain.cpp
+        src/cursor/CursorDeflate.cpp
+        src/cursor/CursorWin32.cpp
+        src/cursor/cursor_helper.manifest
+    )
+    target_link_libraries(SunDeckCursorHelper PRIVATE
+        SunDeck::SyncCore
+        Boost::beast
+        nlohmann_json::nlohmann_json
+        user32 gdi32 advapi32 shell32
+    )
+    target_compile_definitions(SunDeckCursorHelper PRIVATE
+        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_compile_options(SunDeckCursorHelper PRIVATE /W4 /utf-8 /permissive-)
 
     if(WEBVIEW2_LOADER_DLL)
         add_custom_command(TARGET SunDeckWinCompanion POST_BUILD

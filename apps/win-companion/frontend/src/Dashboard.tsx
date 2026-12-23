@@ -62,6 +62,9 @@ export function Dashboard({
   const name = formatMacDisplayName(state.server_name, lang) || t('Choose a Mac', '选择 Mac');
   const tasks = state.file_transfer_task_count ?? 0;
   const sunshineUnavailable = setup.sunshine_reachable === false;
+  const currentHz = state.display_current_refresh_hz ?? state.monitor_refresh_hz;
+  const maxHz = state.display_max_refresh_hz ?? currentHz;
+  const showRefreshHint = maxHz >= 120 && currentHz < 120;
 
   const routeLabel = (route?: string, tier?: string) =>
     route === 'lan'
@@ -283,6 +286,18 @@ export function Dashboard({
           {state.last_error && (
             <p className="mt-3 text-[13px] text-[var(--tone-danger-ink)]" role="status">
               {state.last_error}
+            </p>
+          )}
+
+          {showRefreshHint && (
+            <p
+              role="status"
+              className="mt-3 rounded-[var(--tone-radius-md)] border border-[var(--tone-border)] bg-[var(--tone-bg-subtle)] px-3 py-2 text-[12px] leading-relaxed text-[var(--tone-ink-secondary)]"
+            >
+              {t(
+                `Your display supports ${maxHz} Hz but is currently running at ${currentHz} Hz. Switching to ${maxHz} Hz in Windows Display Settings reduces perceived cursor latency.`,
+                `当前屏幕支持 ${maxHz} Hz，但当前运行在 ${currentHz} Hz。在 Windows 显示设置中切换至 ${maxHz} Hz 可进一步降低光标体感延迟。`,
+              )}
             </p>
           )}
 

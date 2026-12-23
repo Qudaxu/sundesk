@@ -1,5 +1,5 @@
 import { AlertTriangle, AppWindow, CheckCircle2 } from 'lucide-react';
-import { openSettingsWindow, setClipboardPaused, type SundeckState } from '../bridge';
+import { openSettingsWindow, setClipboardPaused, setLocalCursorEnabled, type SundeckState } from '../bridge';
 import { ToneBadge, ToneButton, ToneSwitch } from '../components/tone/TonePrimitives';
 import { hostEntitlementLabel } from '../hostLicense';
 import { formatMacDisplayName, useLanguage } from '../i18n';
@@ -26,6 +26,17 @@ export function SessionPanel({ state }: { state: SundeckState }) {
   const connected = state.sync_state === 'connected';
   const expired = connected && state.license.tier === 'expired';
   const badgeTone = !connected || !state.paired || expired || state.license.tier === 'unknown' ? 'warning' : 'success';
+  const localCursor = state.local_cursor;
+  const cursorEnabled = localCursor?.enabled === true;
+  const cursorStatus = !cursorEnabled
+    ? t('Off by default. Requires Mac host toggle as well.', '默认关闭，需同时在 Mac 端开启实验开关。')
+    : !localCursor?.host_supported
+      ? t('This Mac version does not support 0ms cursor sync.', '当前 Mac 版本不支持 0ms 光标同步。')
+      : localCursor.phase === 'active'
+        ? t('Active. Brief dual cursor may appear at the Mac Dock edge.', '已启用；鼠标停留在 Mac 底部 Dock 区域时可能短暂出现双光标。')
+        : localCursor.phase === 'preparing' || localCursor.phase === 'connecting'
+          ? t('Connecting to Mac cursor channel…', '正在连接 Mac 光标通道…')
+          : t('Waiting for Moonlight foreground and arrow cursor.', '等待 Moonlight 前台且处于默认箭头状态。');
 
   return (
     <section className="space-y-3 text-[13px]" aria-label={t('Session', '会话')}>
@@ -61,6 +72,22 @@ export function SessionPanel({ state }: { state: SundeckState }) {
         </div>
         <p role="status" className="mt-1.5 text-[13px] text-[var(--tone-ink-secondary)]">
           {clipboardStatus}
+        </p>
+      </div>
+
+      <div className="border-b border-[var(--tone-border)] pb-3">
+        <div className="flex items-center justify-between gap-3">
+          <span className="font-medium text-[var(--tone-ink)]">
+            {t('0ms native cursor (Beta)', '0ms 原生光标（实验）')}
+          </span>
+          <ToneSwitch
+            checked={cursorEnabled}
+            onCheckedChange={(checked) => setLocalCursorEnabled(checked)}
+            label={t('0ms native cursor (Beta)', '0ms 原生光标（实验）')}
+          />
+        </div>
+        <p role="status" className="mt-1.5 text-[12px] leading-relaxed text-[var(--tone-ink-secondary)]">
+          {cursorStatus}
         </p>
       </div>
 

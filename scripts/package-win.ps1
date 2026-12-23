@@ -31,6 +31,7 @@ if (-not $SkipBuild) {
 
 $required = @(
     (Join-Path $BuildDir 'SunDeckWinCompanion.exe'),
+    (Join-Path $BuildDir 'SunDeckCursorHelper.exe'),
     (Join-Path $BuildDir 'WebView2Loader.dll'),
     (Join-Path $BuildDir 'fmt.dll'),
     (Join-Path $BuildDir 'libcrypto-3-x64.dll'),

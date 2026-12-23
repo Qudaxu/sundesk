@@ -160,6 +160,15 @@ export interface SetupStatusSummary {
   discovered_lan_macs: DiscoveredLanMac[];
 }
 
+export interface LocalCursorState {
+  enabled: boolean;
+  phase: 'inactive' | 'connecting' | 'preparing' | 'active' | 'unsupported' | 'error';
+  host_supported: boolean;
+  show_hotkey_hint: boolean;
+  dock_edge_warning: boolean;
+  last_reason: string;
+}
+
 export type DockModeName = 'hidden' | 'collapsed' | 'expanded' | 'panel';
 
 export interface SundeckState {
@@ -216,6 +225,9 @@ export interface SundeckState {
   tailscale_relay?: string;
   network_profile: NetworkProfile | null;
   monitor_refresh_hz: number;
+  display_current_refresh_hz?: number;
+  display_max_refresh_hz?: number;
+  local_cursor?: LocalCursorState;
   gpu_capability: GpuCapabilitySummary;
   setup_status: SetupStatusSummary;
 }
@@ -254,6 +266,8 @@ export const openFileTransfers = (): void => post({ type: 'open_file_transfers' 
 export const openMoonlight = (): void => post({ type: 'open_moonlight' });
 export const setDockEnabled = (enabled: boolean): void =>
   post({ type: 'set_dock_enabled', enabled });
+export const setLocalCursorEnabled = (enabled: boolean): void =>
+  post({ type: 'set_local_cursor_enabled', enabled });
 export const sendRemoteControlUpdate = (changes: RemoteControlChanges): void =>
   post({ type: 'remote_control_update', changes });
 export const refreshRemoteControlState = (): void =>
@@ -415,6 +429,16 @@ export const browserPreviewState: SundeckState = {
     public_ipv6_hosts: [],
   },
   monitor_refresh_hz: 120,
+  display_current_refresh_hz: 120,
+  display_max_refresh_hz: 120,
+  local_cursor: {
+    enabled: false,
+    phase: 'inactive',
+    host_supported: true,
+    show_hotkey_hint: false,
+    dock_edge_warning: true,
+    last_reason: '',
+  },
   gpu_capability: {
     hevc_hw_decode: true,
     hevc_444_hw_decode: true,

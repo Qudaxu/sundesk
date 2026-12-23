@@ -94,16 +94,7 @@ export function ToneSwitch({
       data-tone={tone}
       className="tone-switch tone-focus shrink-0"
     >
-      <BaseSwitch.Thumb
-        render={(props) => (
-          <motion.span
-            {...(props as Record<string, unknown>)}
-            layout
-            transition={{ type: 'spring', stiffness: 520, damping: 32, mass: 0.8 }}
-            className="tone-switch-thumb"
-          />
-        )}
-      />
+      <BaseSwitch.Thumb className="tone-switch-thumb" />
     </BaseSwitch.Root>
   );
 }
