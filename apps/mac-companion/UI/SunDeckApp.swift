@@ -20,6 +20,8 @@ final class SunDeckCompanionModel: ObservableObject {
     @Published var appearancePreference: SunDeckAppearancePreference = SunDeckAppearancePreference.load()
     @Published var languagePreference: SunDeckLanguagePreference = SunDeckLanguagePreference.load()
     @Published var allowAutoRestartWhenStreamUnknown: Bool = SunDeckMacPreferences.allowAutoRestartWhenStreamUnknown()
+    @Published var localCursorSyncEnabled: Bool = SunDeckMacPreferences.localCursorSyncEnabled()
+    @Published var localCursorRecoveryNeeded: Bool = false
     @Published var launchAtLoginEnabled: Bool = (SMAppService.mainApp.status == .enabled)
     @Published private(set) var onboardingCompleted: Bool = UserDefaults.standard.bool(forKey: OnboardingPolicy.completedOrSkippedDefaultsKey)
 
@@ -83,6 +85,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var logger: StructuredLogger?
     private var displayManager: VirtualDisplayManager?
     private var inputInterceptor: MacInputInterceptor?
+    private var localCursorController: LocalCursorHostController?
     private var ipcServer: IPCServer?
     private var syncServer: SyncServer?
     private var licenseManager: LicenseManager?
@@ -107,6 +110,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     private var trialCheckTimer: DispatchSourceTimer?
     private var wakeObserver: NSObjectProtocol?
     private var hadActiveVirtualDisplay = false
+    private var lastVirtualDisplaySessionEpoch: UInt64 = 0
 
     private var currentBundleCLIPath: String {
         let bundleURL = Bundle.main.bundleURL
@@ -199,6 +203,9 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 self.model.updateLicenseState(state)
                 self.inputInterceptor?.setUUOfficeAllowed(state.entitlements.uuOfficeKeymap)
                 self.inputInterceptor?.setTrialSuspended(!state.entitlements.keymapEnabled)
+                if !state.entitlements.keymapEnabled {
+                    self.localCursorController?.handleContextInvalidated(reason: .licenseExpired)
+                }
 
                 // A running stream retains its display and session power assertion at expiry.
                 if state.entitlements.virtualDisplayEnabled,
@@ -238,13 +245,16 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let hasActiveVirtualDisplay = (snapshot.activeDisplayId != nil && !snapshot.isStandby)
-                if self.hadActiveVirtualDisplay && !hasActiveVirtualDisplay {
+                if (self.hadActiveVirtualDisplay && !hasActiveVirtualDisplay) ||
+                    (self.hadActiveVirtualDisplay && snapshot.sessionEpoch != self.lastVirtualDisplaySessionEpoch) {
                     self.inputInterceptor?.flushSyntheticKeys(reason: "session_ended")
+                    self.localCursorController?.handleContextInvalidated(reason: .sessionEnded)
                 }
                 if !hasActiveVirtualDisplay || snapshot.activeDisplayId != self.model.displayState.activeDisplayId {
                     self.remoteHotkeyHUD.dismiss()
                 }
                 self.hadActiveVirtualDisplay = hasActiveVirtualDisplay
+                self.lastVirtualDisplaySessionEpoch = snapshot.sessionEpoch
                 self.model.updateDisplayState(snapshot)
                 self.syncServer?.broadcastHostState(reason: .sessionChanged)
             }
@@ -267,6 +277,31 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
         self.settingsWindowController = SettingsWindowController()
         self.onboardingWindowController = OnboardingWindowController()
         self.quickPinWindowController = SunshinePinApprovalWindowController()
+
+        let cursorController = LocalCursorHostController(
+            enabled: SunDeckMacPreferences.localCursorSyncEnabled(),
+            logger: logger
+        )
+        cursorController.setCursorGuardSuppressed = { [weak interceptor] suppressed in
+            interceptor?.setCursorGuardSuppressedForLocalCursor(suppressed)
+        }
+        cursorController.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.model.localCursorRecoveryNeeded = state.recoveryNeededOnLaunch
+            }
+        }
+        interceptor.onPhysicalInputObserved = { [weak cursorController] in
+            cursorController?.handlePhysicalInput()
+        }
+        interceptor.onSunshineMouseActivity = { [weak cursorController] _ in
+            cursorController?.handleSunshineActivity()
+        }
+        interceptor.onSunshineKeyActivity = { [weak cursorController] in
+            cursorController?.handleSunshineActivity()
+        }
+        cursorController.recoverFromCrashFlagIfNeeded()
+        self.localCursorController = cursorController
+
         if initialLicense.entitlements.keymapEnabled {
             _ = interceptor.start()
         } else {
@@ -327,6 +362,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
             self.wakeObserver = nil
         }
         sunshineCoordinator?.stop()
+        localCursorController?.shutdown()
         syncServer?.stop()
         inputInterceptor?.stop()
         ipcServer?.stop()
@@ -372,6 +408,40 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
             sync.allowSingleActiveCompanionControl = true
+            if let cursorController = self.localCursorController {
+                cursorController.contextProvider = { [weak sync, weak manager, weak interceptor] clientId, sessionId in
+                    let disp = manager?.currentState()
+                    let inputSnap = interceptor?.currentSnapshot()
+                    let isRealActive = (disp?.activeDisplayId != nil && disp?.isStandby == false)
+                    let isTest = (disp?.sessionOrigin == .localMenuTest)
+                    let scale: Double = (disp?.hiDPI == true) ? 2.0 : 1.0
+                    let binding = sync?.confirmedControlBinding(clientId: clientId, sessionId: sessionId)
+                    return LocalCursorHostController.SessionContext(
+                        hasRealActiveVirtualDisplay: isRealActive,
+                        isTestSession: isTest,
+                        sessionEpoch: Int(disp?.sessionEpoch ?? 0),
+                        backingScale: scale,
+                        controlBinding: binding,
+                        inputEngineReady: inputSnap?.tapRunning ?? false,
+                        accessibilityGranted: inputSnap?.accessibilityTrusted ?? false
+                    )
+                }
+                cursorController.sendMessage = { [weak sync] message, connId in
+                    sync?.sendCursorMessage(message, to: connId)
+                }
+                sync.onCursorInboundMessage = { [weak cursorController] msg, connId, clientId in
+                    cursorController?.handleInbound(msg, cursorConnectionId: connId, clientId: clientId)
+                }
+                sync.onCursorChannelDisconnected = { [weak cursorController] connId, reason in
+                    cursorController?.handleCursorChannelDisconnected(connectionId: connId, reason: reason)
+                }
+                sync.onCursorContextInvalidated = { [weak cursorController] reason in
+                    cursorController?.handleContextInvalidated(reason: reason)
+                }
+                sync.onCursorControlConnectionClosed = { [weak cursorController] connId, reason in
+                    cursorController?.handleControlConnectionClosed(connectionId: connId, reason: reason)
+                }
+            }
             sync.onGenerationMismatch = { [weak self] in
                 Task { @MainActor [weak self] in self?.model.controllerUpdateNeeded = true }
             }
@@ -516,6 +586,12 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
     func toggleCursorGuard() {
         let current = model.inputState.cursorGuardEnabled
         inputInterceptor?.setCursorGuard(!current)
+    }
+
+    func setLocalCursorSyncEnabled(_ enabled: Bool) {
+        SunDeckMacPreferences.setLocalCursorSyncEnabled(enabled)
+        model.localCursorSyncEnabled = enabled
+        localCursorController?.setEnabled(enabled)
     }
 
     func openAccessibilitySettings() {
@@ -829,6 +905,19 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+struct SunDeckAppEntry {
+    static func main() {
+        let args = CommandLine.arguments
+        if args.count >= 4,
+           args[1] == "--cursor-recovery-watchdog",
+           let parentPid = pid_t(args[2]),
+           parentPid > 1 {
+            exit(ProcessCursorCrashWatchdog.runWatchdogLoop(parentPid: parentPid, flagPath: args[3]))
+        }
+        SunDeckApp.main()
+    }
+}
+
 struct SunDeckApp: App {
     @NSApplicationDelegateAdaptor(SunDeckAppDelegate.self) private var appDelegate
 

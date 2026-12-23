@@ -310,6 +310,21 @@ private struct MacPreferencesView: View {
                 SDDivider()
 
                 preferenceSwitchRow(
+                    title: t("0ms local hardware cursor (Experimental)", zh: "0ms 原生本地硬件光标（实验）"),
+                    subtitle: t(
+                        "Off by default. When paired with a Windows companion that confirms readiness, hides the host pointer in stream and syncs macOS cursor bitmaps over /api/v1/cursor/ws. Brief dual cursor remains expected over the Dock.",
+                        zh: "默认关闭。与已确认就绪的 Windows 控制伴侣配合时，隐藏视频流内宿主机光标并通过 /api/v1/cursor/ws 同步 Mac 光标样式（底部 Dock 区域仍可能出现短暂双光标）。"
+                    ),
+                    isOn: Binding(
+                        get: { model.localCursorSyncEnabled },
+                        set: { delegate.setLocalCursorSyncEnabled($0) }
+                    ),
+                    disabled: !model.licenseState.entitlements.keymapEnabled
+                )
+
+                SDDivider()
+
+                preferenceSwitchRow(
                     title: t("Auto-restart Sunshine when idle state is unknown", zh: "无法确认空闲时仍自动同步重启 Sunshine"),
                     subtitle: t(
                         "Advanced: disabled by default. If turned on, restarting SunDeck during an active unverified remote session may interrupt your stream.",

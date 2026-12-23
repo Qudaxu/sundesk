@@ -35,6 +35,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Carbon"),
+                .linkedLibrary("compression"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ColorSync"),
                 .linkedFramework("CoreImage"),

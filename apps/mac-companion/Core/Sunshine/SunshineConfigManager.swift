@@ -19,6 +19,7 @@ public enum SunDeckMacPreferences {
     public static let remoteAccessIntentKey = "SunDeckRemoteAccessIntent"
     public static let qualityPresetKey = "SunDeckQualityPreset"
     public static let allowAutoRestartWhenStreamUnknownKey = "SunDeckAllowAutoRestartWhenStreamUnknown"
+    public static let localCursorSyncEnabledKey = "SunDeckLocalCursorSyncEnabled"
 
     public static func remoteAccessIntent(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: remoteAccessIntentKey)
@@ -46,6 +47,14 @@ public enum SunDeckMacPreferences {
 
     public static func setAllowAutoRestartWhenStreamUnknown(_ enabled: Bool, defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: allowAutoRestartWhenStreamUnknownKey)
+    }
+
+    public static func localCursorSyncEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: localCursorSyncEnabledKey)
+    }
+
+    public static func setLocalCursorSyncEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: localCursorSyncEnabledKey)
     }
 }
 
