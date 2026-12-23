@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sundeck.local/schemas/v1/g2/cursor.schema.json",
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "PixelFormat": {
+      "type": "string",
+      "enum": ["rgba8_premul", "bgra8_premul"]
+    },
+    "CursorShapeMode": {
+      "type": "string",
+      "enum": ["mac_bitmap", "host_reset", "unknown_visibility"]
+    },
+    "HostCursorVisibility": {
+      "type": "string",
+      "enum": ["visible", "app_hidden", "unknown"]
+    },
+    "CursorRevokeReason": {
+      "type": "string",
+      "enum": [
+        "host_reclaim",
+        "license_expired",
+        "revoked",
+        "session_ended",
+        "physical_input",
+        "lease_timeout",
+        "client_released",
+        "client_disconnected",
+        "feature_disabled",
+        "not_owner",
+        "replaced",
+        "system_error"
+      ]
+    },
+    "CursorShapeUpdate": {
+      "type": "object",
+      "required": [
+        "type",
+        "seq",
+        "lease_id",
+        "lease_epoch",
+        "mode",
+        "host_cursor_visibility"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_shape_update"},
+        "seq": {"type": "integer", "minimum": 1},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "mode": {"$ref": "#/$defs/CursorShapeMode"},
+        "host_cursor_visibility": {"$ref": "#/$defs/HostCursorVisibility"},
+        "hash_sha256": {"$ref": "#/$defs/Sha256Hex"},
+        "width": {"type": "integer", "minimum": 1, "maximum": 128},
+        "height": {"type": "integer", "minimum": 1, "maximum": 128},
+        "hotspot_x": {"type": "number", "minimum": 0, "maximum": 128},
+        "hotspot_y": {"type": "number", "minimum": 0, "maximum": 128},
+        "mac_backing_scale": {"type": "number", "minimum": 0.5, "maximum": 4.0},
+        "pixel_format": {"$ref": "#/$defs/PixelFormat"},
+        "alpha_premultiplied": {"type": "boolean"},
+        "bitmap_deflate_base64": {"type": "string", "minLength": 1, "maxLength": 90000}
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"mode": {"const": "mac_bitmap"}}
+          },
+          "then": {
+            "required": [
+              "hash_sha256",
+              "width",
+              "height",
+              "hotspot_x",
+              "hotspot_y",
+              "mac_backing_scale",
+              "pixel_format",
+              "alpha_premultiplied"
+            ]
+          }
+        }
+      ]
+    },
+    "CursorPrepare": {
+      "type": "object",
+      "required": [
+        "type",
+        "req_seq",
+        "session_id",
+        "win_dpi",
+        "cursor_base_size",
+        "max_bitmap_dim"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_prepare"},
+        "req_seq": {"type": "integer", "minimum": 1},
+        "session_id": {"type": "string", "format": "uuid"},
+        "win_dpi": {"type": "integer", "minimum": 48, "maximum": 576},
+        "cursor_base_size": {"type": "integer", "minimum": 16, "maximum": 256},
+        "max_bitmap_dim": {"type": "integer", "minimum": 16, "maximum": 128}
+      }
+    },
+    "CursorPrepareAck": {
+      "type": "object",
+      "required": [
+        "type",
+        "req_seq",
+        "lease_id",
+        "lease_epoch",
+        "session_epoch",
+        "ttl_ms",
+        "dock_edge_warning"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_prepare_ack"},
+        "req_seq": {"type": "integer", "minimum": 1},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "session_epoch": {"type": "integer", "minimum": 0},
+        "ttl_ms": {"type": "integer", "minimum": 1000, "maximum": 15000},
+        "dock_edge_warning": {"type": "boolean"},
+        "initial_shape": {"$ref": "#/$defs/CursorShapeUpdate"}
+      }
+    },
+    "CursorReady": {
+      "type": "object",
+      "required": ["type", "req_seq", "lease_id", "lease_epoch"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_ready"},
+        "req_seq": {"type": "integer", "minimum": 1},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "initial_hash_sha256": {"$ref": "#/$defs/Sha256Hex"}
+      }
+    },
+    "CursorActivated": {
+      "type": "object",
+      "required": ["type", "lease_id", "lease_epoch", "ttl_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_activated"},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "ttl_ms": {"type": "integer", "minimum": 1000, "maximum": 15000}
+      }
+    },
+    "CursorLeaseRenew": {
+      "type": "object",
+      "required": ["type", "req_seq", "lease_id", "lease_epoch"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_lease_renew"},
+        "req_seq": {"type": "integer", "minimum": 1},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1}
+      }
+    },
+    "CursorLeaseRenewAck": {
+      "type": "object",
+      "required": ["type", "req_seq", "lease_id", "lease_epoch", "ttl_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_lease_renew_ack"},
+        "req_seq": {"type": "integer", "minimum": 1},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "ttl_ms": {"type": "integer", "minimum": 1000, "maximum": 15000}
+      }
+    },
+    "CursorLeaseRelease": {
+      "type": "object",
+      "required": ["type", "lease_id", "lease_epoch", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_lease_release"},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "reason": {"$ref": "#/$defs/CursorRevokeReason"}
+      }
+    },
+    "CursorLeaseRevoked": {
+      "type": "object",
+      "required": ["type", "lease_id", "lease_epoch", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_lease_revoked"},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "reason": {"$ref": "#/$defs/CursorRevokeReason"},
+        "message": {"type": "string", "maxLength": 256}
+      }
+    },
+    "CursorShapeAck": {
+      "type": "object",
+      "required": ["type", "seq", "lease_id", "lease_epoch", "hash_sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_shape_ack"},
+        "seq": {"type": "integer", "minimum": 1},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "hash_sha256": {"$ref": "#/$defs/Sha256Hex"}
+      }
+    },
+    "CursorBitmapRequest": {
+      "type": "object",
+      "required": ["type", "lease_id", "lease_epoch", "hash_sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_bitmap_request"},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "hash_sha256": {"$ref": "#/$defs/Sha256Hex"}
+      }
+    },
+    "CursorResync": {
+      "type": "object",
+      "required": ["type", "lease_id", "lease_epoch", "known_hashes"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "cursor_resync"},
+        "lease_id": {"type": "string", "format": "uuid"},
+        "lease_epoch": {"type": "integer", "minimum": 1},
+        "known_hashes": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/Sha256Hex"}
+        }
+      }
+    },
+    "CursorWsEnvelope": {
+      "oneOf": [
+        {"$ref": "#/$defs/CursorPrepare"},
+        {"$ref": "#/$defs/CursorPrepareAck"},
+        {"$ref": "#/$defs/CursorReady"},
+        {"$ref": "#/$defs/CursorActivated"},
+        {"$ref": "#/$defs/CursorLeaseRenew"},
+        {"$ref": "#/$defs/CursorLeaseRenewAck"},
+        {"$ref": "#/$defs/CursorLeaseRelease"},
+        {"$ref": "#/$defs/CursorLeaseRevoked"},
+        {"$ref": "#/$defs/CursorShapeUpdate"},
+        {"$ref": "#/$defs/CursorShapeAck"},
+        {"$ref": "#/$defs/CursorBitmapRequest"},
+        {"$ref": "#/$defs/CursorResync"}
+      ]
+    }
+  }
+}

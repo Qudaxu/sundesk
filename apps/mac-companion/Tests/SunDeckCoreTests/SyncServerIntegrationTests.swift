@@ -1552,6 +1552,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         private let lock = NSLock()
         private var messageQueue: [Data] = []
         private let msgSem = DispatchSemaphore(value: 0)
+        private let closeSem = DispatchSemaphore(value: 0)
+        private var closedCode: UInt16?
 
         init(conn: NWConnection, initialBytes: Data) {
             self.conn = conn
@@ -1582,6 +1584,15 @@ final class SyncServerIntegrationTests: XCTestCase {
             return messageQueue.removeFirst()
         }
 
+        func receiveNextCloseCode(timeout: TimeInterval) -> UInt16? {
+            if closeSem.wait(timeout: .now() + timeout) == .timedOut {
+                return nil
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return closedCode
+        }
+
         func close() {
             conn.cancel()
         }
@@ -1600,11 +1611,21 @@ final class SyncServerIntegrationTests: XCTestCase {
 
         private func feedIncoming(_ data: Data) {
             if case .success(let frames) = codec.feed(data, requireMasking: false) {
-                for frame in frames where frame.opcode == .text {
-                    lock.lock()
-                    messageQueue.append(frame.payload)
-                    lock.unlock()
-                    msgSem.signal()
+                for frame in frames {
+                    if frame.opcode == .text {
+                        lock.lock()
+                        messageQueue.append(frame.payload)
+                        lock.unlock()
+                        msgSem.signal()
+                    } else if frame.opcode == .close {
+                        let code: UInt16? = frame.payload.count >= 2
+                            ? (UInt16(frame.payload[frame.payload.startIndex]) << 8) | UInt16(frame.payload[frame.payload.startIndex + 1])
+                            : nil
+                        lock.lock()
+                        if closedCode == nil { closedCode = code }
+                        lock.unlock()
+                        closeSem.signal()
+                    }
                 }
             }
         }
@@ -1614,7 +1635,8 @@ final class SyncServerIntegrationTests: XCTestCase {
         port: UInt16,
         expectedCertSHA256: String,
         token: String,
-        clientId: String
+        clientId: String,
+        path: String = "/api/v1/ws"
     ) throws -> LoopbackWSClient {
         let params = makePinnedTLSParameters(expectedCertSHA256: expectedCertSHA256)
         let conn = NWConnection(
@@ -1640,7 +1662,7 @@ final class SyncServerIntegrationTests: XCTestCase {
 
         let key = Data((0..<16).map { UInt8($0) }).base64EncodedString()
         let upgradeReq =
-            "GET /api/v1/ws HTTP/1.1\r\n" +
+            "GET \(path) HTTP/1.1\r\n" +
             "Host: 127.0.0.1:\(port)\r\n" +
             "Upgrade: websocket\r\nX-SunDeck-Generation: 2\r\n" +
             "Connection: Upgrade\r\n" +
@@ -1887,6 +1909,46 @@ extension SyncServerIntegrationTests {
         try sendSessionIntent(wsB, serverId: server.config.serverId, clientId: clientB, sessionId: sid3)
         XCTAssertEqual(try readObject(wsB)["status"] as? String, "pending")
         XCTAssertEqual(try readObject(wsB)["status"] as? String, "unknown")
+    }
+
+    func testDualControlAndCursorChannelsIsolateReplacementAndCloseWith1000() throws {
+        let (server, root) = try makeSessionServer()
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        server.allowSingleActiveCompanionControl = true
+        let port = server.currentListeningPort(), fp = server.identityBundle.certSHA256
+        let clientId = UUID().uuidString.lowercased()
+        let token = try pairSessionClient(server, id: clientId)
+
+        let controlWS = try connectWebSocket(port: port, expectedCertSHA256: fp, token: token, clientId: clientId, path: "/api/v1/ws")
+        defer { controlWS.close() }
+        _ = try readObject(controlWS) // initial remote_state_sync
+
+        let sid = UUID().uuidString.lowercased()
+        try sendSessionIntent(controlWS, serverId: server.config.serverId, clientId: clientId, sessionId: sid)
+        XCTAssertEqual(try readObject(controlWS)["status"] as? String, "pending")
+        XCTAssertEqual(try readObject(controlWS)["status"] as? String, "confirmed")
+
+        let cursorWS1 = try connectWebSocket(port: port, expectedCertSHA256: fp, token: token, clientId: clientId, path: "/api/v1/cursor/ws")
+        defer { cursorWS1.close() }
+
+        // Connecting a second cursor WS replaces only cursorWS1 with close code 1000 (never 1008)
+        let cursorWS2 = try connectWebSocket(port: port, expectedCertSHA256: fp, token: token, clientId: clientId, path: "/api/v1/cursor/ws")
+        defer { cursorWS2.close() }
+
+        XCTAssertEqual(cursorWS1.receiveNextCloseCode(timeout: 3.0), 1000)
+
+        // Control WS and confirmed session binding must remain untouched and alive
+        let binding = server.confirmedControlBinding(clientId: clientId, sessionId: sid)
+        XCTAssertNotNil(binding)
+        XCTAssertTrue(server.isControlConnectionActive(binding!.controlConnectionId))
+
+        // Revoking the paired client must tear down BOTH channels
+        server.revokePairedClient(clientId: clientId)
+        XCTAssertEqual(controlWS.receiveNextCloseCode(timeout: 3.0), 1008)
+        XCTAssertNotNil(cursorWS2.receiveNextCloseCode(timeout: 3.0))
     }
 
     func testLoopbackTransfersExactlyFourGiB() throws {

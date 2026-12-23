@@ -261,6 +261,8 @@ public final class SyncServer: @unchecked Sendable {
     private var clipboardDelivery: (connectionId: UUID, epoch: UUID)?
     // An older confirmed run cannot regain authority after its query result ages out.
     private var previouslyConfirmedSessionIds: Set<String> = []
+    private var explicitConfirmedSessionIds: Set<String> = []
+    private static let queueKey = DispatchSpecificKey<Bool>()
     // Test fixtures may inject an independent observation before starting the server.
     var sessionOwnershipEvidence: (@Sendable (SessionIntent, UUID) -> Bool)?
     /// Allows a single authenticated companion to claim session control when no other paired
@@ -271,6 +273,22 @@ public final class SyncServer: @unchecked Sendable {
     public var onGenerationMismatch: (@Sendable () -> Void)?
     public var onRemoteClientRevoked: (@Sendable (String) -> Void)?
     public var onSnapshotChange: ((SyncServerSnapshot) -> Void)?
+    public var onCursorInboundMessage: (@Sendable (CursorWSInboundMessage, UUID, String) -> Void)?
+    public var onCursorChannelDisconnected: (@Sendable (UUID, CursorRevokeReason) -> Void)?
+    public var onCursorContextInvalidated: (@Sendable (CursorRevokeReason) -> Void)?
+    public var onCursorControlConnectionClosed: (@Sendable (UUID, CursorRevokeReason) -> Void)?
+
+    public enum WebSocketChannelKind: Sendable {
+        case control
+        case cursor
+    }
+
+    public struct ConfirmedControlBinding: Equatable, Sendable {
+        public let controlConnectionId: UUID
+        public let clientId: String
+        public let sessionId: String
+        public let usedExplicitEvidence: Bool
+    }
 
     public init(
         config: SyncServerConfig? = nil,
@@ -288,6 +306,7 @@ public final class SyncServer: @unchecked Sendable {
         advertiseBonjour: Bool = true
     ) throws {
         self.configURL = configURL
+        queue.setSpecific(key: Self.queueKey, value: true)
         self.sharedFolder = SharedFolderAccess(
             storage: configURL.deletingLastPathComponent().appendingPathComponent("shared-folder.json"))
         let resolvedConfig = config ?? SyncServerConfigStore.loadOrCreate(at: configURL)
@@ -467,7 +486,7 @@ public final class SyncServer: @unchecked Sendable {
         }
         lock.lock()
         let targets = connections.values.filter { connection in
-            guard connection.isWebSocketActive, let id = connection.authenticatedClientId else { return false }
+            guard connection.isControlWebSocketActive, let id = connection.authenticatedClientId else { return false }
             return clientIds?.contains(id.lowercased()) ?? true
         }
         let serverId = config.serverId
@@ -500,9 +519,11 @@ public final class SyncServer: @unchecked Sendable {
         }
         invalidateConfirmedSession()
         remoteControlBridge?.setKeymapPausedForReclaim(true)
+        onCursorContextInvalidated?(.hostReclaim)
+        closeAllCursorChannels(reason: "Host paused remote data", closeCode: 1000)
 
         // Keep the authenticated control channel open for truthful feedback and requery.
-        for connection in currentConnections where connection.isWebSocketActive {
+        for connection in currentConnections where connection.isControlWebSocketActive {
             if let result = sessionResults.last(where: { $0.connectionId == connection.id }) {
                 connection.sendSessionState(result.state)
             }
@@ -561,9 +582,77 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     private func stopRevokedClient(_ clientId: String) {
-        disconnectClient(clientId: clientId, reason: "Token revoked")
+        disconnectClient(clientId: clientId, reason: "Token revoked", cursorRevokeReason: .revoked)
         onRemoteClientRevoked?(clientId)
         emitSnapshot()
+    }
+
+    public func sendCursorMessage(_ message: CursorWSOutboundMessage, to connectionId: UUID) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let target = self.connections[connectionId]
+            self.lock.unlock()
+            guard let target, target.isCursorWebSocketActive else { return }
+            target.sendCursorMessage(message)
+        }
+    }
+
+    public func closeCursorChannel(connectionId: UUID, reason: String, closeCode: UInt16 = 1000) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let target = self.connections[connectionId]
+            self.lock.unlock()
+            guard let target, target.isCursorWebSocketActive else { return }
+            target.close(sendWSClose: true, reason: reason, closeCode: closeCode)
+        }
+    }
+
+    private func closeAllCursorChannels(reason: String, closeCode: UInt16 = 1000) {
+        lock.lock()
+        let targets = connections.values.filter { $0.isCursorWebSocketActive }
+        lock.unlock()
+        for target in targets {
+            target.close(sendWSClose: true, reason: reason, closeCode: closeCode)
+        }
+    }
+
+    public func confirmedControlBinding(clientId: String, sessionId: String) -> ConfirmedControlBinding? {
+        var result: ConfirmedControlBinding?
+        let work = {
+            guard self.remoteDataTicket() != nil,
+                  self.currentLicenseInfo().tier != "expired",
+                  let entry = self.sessionResults.first(where: {
+                      $0.state.status == .confirmed &&
+                      $0.state.identity.clientId.caseInsensitiveCompare(clientId) == .orderedSame &&
+                      $0.state.identity.sessionId.caseInsensitiveCompare(sessionId) == .orderedSame
+                  }) else {
+                return
+            }
+            self.lock.lock()
+            let owner = self.connections[entry.connectionId]
+            self.lock.unlock()
+            guard let owner, owner.isControlWebSocketActive else { return }
+            result = ConfirmedControlBinding(
+                controlConnectionId: entry.connectionId,
+                clientId: entry.state.identity.clientId,
+                sessionId: entry.state.identity.sessionId,
+                usedExplicitEvidence: self.explicitConfirmedSessionIds.contains(entry.state.identity.sessionId.lowercased())
+            )
+        }
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            work()
+        } else {
+            queue.sync(execute: work)
+        }
+        return result
+    }
+
+    public func isControlConnectionActive(_ connectionId: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return connections[connectionId]?.isControlWebSocketActive == true
     }
 
     public func currentSnapshot() -> SyncServerSnapshot {
@@ -577,7 +666,7 @@ public final class SyncServer: @unchecked Sendable {
         let conflict = portConflictError
         let clipEnabled = config.clipboardSyncEnabled
         let dataPaused = remoteDataPaused
-        let activeSessions = connections.values.filter { $0.isWebSocketActive }
+        let activeSessions = connections.values.filter { $0.isControlWebSocketActive }
         let wsCount = activeSessions.count
         let connectedIds = Set(activeSessions.compactMap { $0.authenticatedClientId })
         let activity = localActivity
@@ -721,8 +810,18 @@ public final class SyncServer: @unchecked Sendable {
         emitSnapshot()
     }
 
-    fileprivate func removeSession(id: UUID, wasWebSocketActive: Bool) {
+    fileprivate func removeSession(id: UUID, wasWebSocketActive: Bool, channelKind: WebSocketChannelKind) {
+        if channelKind == .cursor {
+            if wasWebSocketActive {
+                onCursorChannelDisconnected?(id, .clientDisconnected)
+            }
+            lock.lock()
+            connections.removeValue(forKey: id)
+            lock.unlock()
+            return
+        }
         invalidateConfirmedSession(connectionId: id)
+        onCursorControlConnectionClosed?(id, .clientDisconnected)
         lock.lock()
         let existed = connections.removeValue(forKey: id)
         let hadFileTransfer = activeFileTransfers.removeValue(forKey: id) != nil
@@ -736,8 +835,28 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     fileprivate func markWebSocketActivated(session: SyncConnectionSession) {
+        if session.channelKind == .cursor {
+            if let id = session.authenticatedClientId {
+                disconnectClient(
+                    clientId: id,
+                    except: session.id,
+                    webSocketsOnly: true,
+                    channelKind: .cursor,
+                    reason: "Cursor WebSocket replaced",
+                    closeCode: 1000
+                )
+            }
+            return
+        }
         if let id = session.authenticatedClientId {
-            disconnectClient(clientId: id, except: session.id, webSocketsOnly: true, reason: "WebSocket replaced")
+            disconnectClient(
+                clientId: id,
+                except: session.id,
+                webSocketsOnly: true,
+                channelKind: .control,
+                reason: "WebSocket replaced",
+                closeCode: 1008
+            )
         }
         let state = currentHostState()
         lock.lock()
@@ -809,17 +928,34 @@ public final class SyncServer: @unchecked Sendable {
     }
 
     fileprivate func disconnectClient(
-        clientId: String, except connectionId: UUID? = nil, webSocketsOnly: Bool = false, reason: String
+        clientId: String,
+        except connectionId: UUID? = nil,
+        webSocketsOnly: Bool = false,
+        channelKind: WebSocketChannelKind? = nil,
+        reason: String,
+        closeCode: UInt16 = 1008,
+        cursorRevokeReason: CursorRevokeReason = .replaced
     ) {
         lock.lock()
-        let matching = connections.values.filter {
-            $0.id != connectionId && (!webSocketsOnly || $0.isWebSocketActive) &&
-                $0.authenticatedClientId?.caseInsensitiveCompare(clientId) == .orderedSame
+        let matching = connections.values.filter { conn in
+            guard conn.id != connectionId,
+                  conn.authenticatedClientId?.caseInsensitiveCompare(clientId) == .orderedSame else {
+                return false
+            }
+            if webSocketsOnly && !conn.isWebSocketActive { return false }
+            if let channelKind, conn.channelKind != channelKind { return false }
+            return true
         }
         lock.unlock()
         for session in matching {
-            invalidateConfirmedSession(connectionId: session.id)
-            session.close(sendWSClose: true, reason: reason)
+            if session.channelKind == .control {
+                invalidateConfirmedSession(connectionId: session.id)
+                onCursorControlConnectionClosed?(session.id, cursorRevokeReason)
+                session.close(sendWSClose: true, reason: reason, closeCode: closeCode)
+            } else {
+                onCursorChannelDisconnected?(session.id, cursorRevokeReason)
+                session.close(sendWSClose: true, reason: reason, closeCode: channelKind == .cursor ? 1000 : closeCode)
+            }
         }
     }
 
@@ -851,7 +987,7 @@ public final class SyncServer: @unchecked Sendable {
     /// Called on the network queue. Publish only identities that still have an active transport.
     private func updateLocalActivity() {
         lock.lock()
-        let activeResults = sessionResults.filter { connections[$0.connectionId]?.isWebSocketActive == true }
+        let activeResults = sessionResults.filter { connections[$0.connectionId]?.isControlWebSocketActive == true }
         let confirmed = activeResults.first { $0.state.status == .confirmed }
         let next = LocalActivity(
             viewingClientId: confirmed?.state.identity.clientId,
@@ -869,7 +1005,7 @@ public final class SyncServer: @unchecked Sendable {
         lock.lock()
         let owner = connections[result.connectionId]
         lock.unlock()
-        guard let owner, owner.isWebSocketActive else { return nil }
+        guard let owner, owner.isControlWebSocketActive else { return nil }
         return owner
     }
 
@@ -1041,7 +1177,7 @@ public final class SyncServer: @unchecked Sendable {
 
         let hasExplicitEvidence = sessionOwnershipEvidence?(intent, session.id) == true
         let activeClients = Set(connections.values.compactMap {
-            $0.isWebSocketActive ? $0.authenticatedClientId?.lowercased() : nil
+            $0.isControlWebSocketActive ? $0.authenticatedClientId?.lowercased() : nil
         })
         let singleActiveCompanion = allowSingleActiveCompanionControl &&
             activeClients.count == 1 &&
@@ -1052,6 +1188,9 @@ public final class SyncServer: @unchecked Sendable {
            !sessionResults.contains(where: { $0.state.status == .confirmed }),
            (hasExplicitEvidence || singleActiveCompanion) {
             previouslyConfirmedSessionIds.insert(sessionId)
+            if hasExplicitEvidence {
+                explicitConfirmedSessionIds.insert(sessionId)
+            }
             state.status = .confirmed
         } else {
             state.status = .unknown
@@ -1069,13 +1208,15 @@ public final class SyncServer: @unchecked Sendable {
         guard let index = sessionResults.firstIndex(where: {
             $0.state.status == .confirmed && (connectionId == nil || $0.connectionId == connectionId)
         }) else { return }
+        let invalidatedConnId = sessionResults[index].connectionId
         sessionResults[index].state.status = .unknown
+        onCursorControlConnectionClosed?(invalidatedConnId, .sessionEnded)
         refreshClipboardDelivery()
         remoteControlBridge?.restoreSessionBaseline(currentLicenseInfo())
     }
 
     private func isConfirmedSessionOwner(_ session: SyncConnectionSession, sessionId: String? = nil) -> Bool {
-        session.isWebSocketActive && sessionResults.contains {
+        session.isControlWebSocketActive && sessionResults.contains {
             $0.connectionId == session.id && $0.state.status == .confirmed &&
             (sessionId == nil || $0.state.identity.sessionId.lowercased() == sessionId?.lowercased())
         }
@@ -1212,7 +1353,7 @@ public final class SyncServer: @unchecked Sendable {
 
         lock.lock()
         let targets = connections.values.filter { session in
-            guard session.isWebSocketActive else { return false }
+            guard session.isControlWebSocketActive else { return false }
             if let excluded = excludingClientId,
                let cid = session.authenticatedClientId,
                cid.caseInsensitiveCompare(excluded) == .orderedSame {
@@ -1247,7 +1388,7 @@ public final class SyncServer: @unchecked Sendable {
     private func sweepAndPingWebSockets() {
         let now = Date()
         lock.lock()
-        let wsSessions = connections.values.filter { $0.isWebSocketActive }
+        let wsSessions = connections.values.filter { $0.isControlWebSocketActive }
         lock.unlock()
 
         for session in wsSessions {
@@ -1311,9 +1452,12 @@ private final class SyncConnectionSession: @unchecked Sendable {
 
     private var mode: Mode = .readingHead
     private var headBuffer = Data()
-    private let wsCodec = WebSocketCodec()
+    private var wsCodec = WebSocketCodec()
 
+    private(set) var channelKind: SyncServer.WebSocketChannelKind = .control
     private(set) var isWebSocketActive = false
+    var isControlWebSocketActive: Bool { isWebSocketActive && channelKind == .control }
+    var isCursorWebSocketActive: Bool { isWebSocketActive && channelKind == .cursor }
     private(set) var isRemoteDataRequest = false
     private(set) var isSharedFolderRequest = false
     private var clipboardBlobEpoch: UUID?
@@ -1365,17 +1509,22 @@ private final class SyncConnectionSession: @unchecked Sendable {
         sendRaw(WebSocketCodec.encodeServerFrame(opcode: .text, payload: data))
     }
 
+    func sendCursorMessage(_ message: CursorWSOutboundMessage) {
+        guard isCursorWebSocketActive, let data = try? message.encode() else { return }
+        sendRaw(WebSocketCodec.encodeServerFrame(opcode: .text, payload: data))
+    }
+
     func sendPing() {
         guard isWebSocketActive else { return }
         sendRaw(WebSocketCodec.encodeServerFrame(opcode: .ping))
     }
 
-    func close(sendWSClose: Bool, reason: String) {
+    func close(sendWSClose: Bool, reason: String, closeCode: UInt16 = 1008) {
         let wasWS = isWebSocketActive
         isWebSocketActive = false
         if sendWSClose && wasWS {
             mode = .closing
-            var payload = Data([0x03, 0xF0]) // 1008 Policy Violation
+            var payload = Data([UInt8((closeCode >> 8) & 0xFF), UInt8(closeCode & 0xFF)])
             payload.append(contentsOf: reason.utf8.prefix(120))
             let closeFrame = WebSocketCodec.encodeServerFrame(opcode: .close, payload: payload)
             connection.send(content: closeFrame, completion: .contentProcessed({ [weak self] _ in
@@ -1398,7 +1547,7 @@ private final class SyncConnectionSession: @unchecked Sendable {
         mode = .closed
         isWebSocketActive = false
         connection.cancel()
-        server?.removeSession(id: id, wasWebSocketActive: wasWS)
+        server?.removeSession(id: id, wasWebSocketActive: wasWS, channelKind: channelKind)
     }
 
     private func receiveNext() {
@@ -1523,7 +1672,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
         }
 
         if head.method == "GET" && head.path == "/api/v1/ws" {
-            handleWebSocketUpgrade(head: head, trailingBytes: initialBody)
+            handleWebSocketUpgrade(head: head, trailingBytes: initialBody, kind: .control)
+            return
+        }
+        if head.method == "GET" && head.path == "/api/v1/cursor/ws" {
+            handleWebSocketUpgrade(head: head, trailingBytes: initialBody, kind: .cursor)
             return
         }
 
@@ -2016,7 +2169,11 @@ private final class SyncConnectionSession: @unchecked Sendable {
         return false
     }
 
-    private func handleWebSocketUpgrade(head: HTTPRequestHead, trailingBytes: Data) {
+    private func handleWebSocketUpgrade(
+        head: HTTPRequestHead,
+        trailingBytes: Data,
+        kind: SyncServer.WebSocketChannelKind
+    ) {
         guard let server else {
             cleanup()
             return
@@ -2046,6 +2203,10 @@ private final class SyncConnectionSession: @unchecked Sendable {
             return
         }
 
+        channelKind = kind
+        if kind == .cursor {
+            wsCodec = WebSocketCodec(maxFrameBytes: CursorProtocolConstants.maxCursorWebSocketFrameBytes)
+        }
         let accept = WebSocketCodec.acceptKey(for: key)
         mode = .webSocket
         isWebSocketActive = true
@@ -2069,6 +2230,21 @@ private final class SyncConnectionSession: @unchecked Sendable {
         case .close:
             close(sendWSClose: false, reason: "Peer closed")
         case .text:
+            if channelKind == .cursor {
+                guard let clientId = authenticatedClientId else {
+                    close(sendWSClose: true, reason: "Unauthorized cursor channel", closeCode: 1000)
+                    return
+                }
+                do {
+                    let message = try CursorWSInboundMessage.decodeStrict(from: frame.payload)
+                    server?.onCursorInboundMessage?(message, id, clientId)
+                } catch let err as SyncProtocolError {
+                    close(sendWSClose: true, reason: err.response.error.message, closeCode: 1003)
+                } catch {
+                    close(sendWSClose: true, reason: "Invalid cursor WebSocket message.", closeCode: 1003)
+                }
+                return
+            }
             do {
                 let message = try ClipboardWSMessage.decodeStrict(from: frame.payload)
                 server?.handleIncomingClientMessage(message, from: self)
@@ -2082,6 +2258,10 @@ private final class SyncConnectionSession: @unchecked Sendable {
                 ))))
             }
         case .binary, .continuation:
+            if channelKind == .cursor {
+                close(sendWSClose: true, reason: "Binary frames are not supported on cursor channel.", closeCode: 1003)
+                return
+            }
             sendWebSocketMessage(.error(WsErrorFrame(error: IPCErrorDetail(
                 code: .protoBadRequest,
                 message: "Binary WebSocket frames are not supported; use HTTP Blob endpoints.",

@@ -59,6 +59,16 @@
 
 在仓库根运行 `uv run --with jsonschema==4.26.0 scripts/verify-protocol.py`。macOS 27.2.1 arm64 离线复核 19 个 Schema、全部引用与 [59 个正反样例](../packages/protocol-schemas/samples/)。模拟密钥仅测格式。样例验证消息形状，时序、加密、授权执行、磁盘和真实传输另需双端回归。冻结版本以首次引入 g2/protocol.schema.json 的提交为准。
 
+## 可选实验通道：原生 0ms 本地硬件光标（`/api/v1/cursor/ws`）
+
+在不改变冻结 G2 `GET /api/v1/protocol`（`generation: 2`、`features: ["host_license", "session_owner", "fs"]`）与 `remote-control.schema.json` 写入白名单的前提下，可选新增独立认证 WSS 端点 **`GET /api/v1/cursor/ws`**，消息体定义见 [g2/cursor.schema.json](../packages/protocol-schemas/g2/cursor.schema.json)：
+
+- **鉴权与代际**：必须携带唯一的 `X-SunDeck-Generation: 2`、`Authorization: Bearer <token>` 并通过已绑定 `cert_sha256` TLS Pinning 校验。单帧与分片累计上限独立限制为 `128 KiB`。
+- **精确混版降级语义**：**仅 `/api/v1/cursor/ws` 返回 HTTP `404`** 时，控制伴侣静默禁用本地光标同步（不重试、不影响配对或主控制通道）。探测 `404`、证书错误、`401`/`403`、超时或协议错误均按既有错误语义处理。
+- **双通道隔离**：`control` 与 `cursor` WebSocket 独立管理，仅同类型连接互相替换；`cursor` 通道关闭/替换/拒绝/租约过期**严禁**触发主控制通道 `1008` 撤销配对逻辑，也不得使已确认会话失效。
+- **两阶段租约与压缩格式**：客户端须先 `cursor_prepare` → 服务端返回 `cursor_prepare_ack`（不隐藏宿主机光标）→ 客户端确认目标 Moonlight 窗口、本地光标、`SunDeckCursorHelper.exe` 与首帧位图全部就绪后发送 `cursor_ready` → 服务端返回 `cursor_activated` 并开始隐身。客户端每 `1.5s` 发送 `cursor_lease_renew`（双端单调时钟 TTL `5s`）。位图压缩固定采用 **RFC 1951 raw DEFLATE**（与 Apple `COMPRESSION_ZLIB` 及 `boost::beast::zlib` 互通），禁止混用 RFC 1950 zlib 头；解压输出上限 `65,536` 字节（最大 `128×128` 32bpp）。
+- **隐私与可见性区分**：绝不通过主控制通道 `broadcast()` 下发光标数据，仅单播给绑定 `(control_connection_id, cursor_connection_id, client_id, session_id, session_epoch)` 的唯一租约持有者。`host_cursor_visibility` 严格区分应用隐藏与 SunDeck 主动隐身（未知时传 `unknown`，绝不把主动 `SLSObscureCursor` 报成 `app_hidden`）。
+
 ---
 
 # 历史存档 · beta 跨端通信与本地 IPC 协议规范

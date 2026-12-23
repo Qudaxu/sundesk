@@ -273,11 +273,14 @@ public struct WebSocketFrame: Equatable, Sendable {
 public final class WebSocketCodec {
     private static let magicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+    private let maxFrameBytes: Int
     private var buffer = Data()
     private var fragmentedOpcode: WebSocketOpcode?
     private var fragmentedPayload = Data()
 
-    public init() {}
+    public init(maxFrameBytes: Int = SyncProtocolConstants.maxWebSocketFrameBytes) {
+        self.maxFrameBytes = maxFrameBytes
+    }
 
     public static func acceptKey(for clientKey: String) -> String {
         let combined = clientKey.trimmingCharacters(in: .whitespacesAndNewlines) + magicGUID
@@ -364,15 +367,15 @@ public final class WebSocketCodec {
                 for i in 0..<8 {
                     val = (val << 8) | UInt64(buffer[buffer.startIndex + 2 + i])
                 }
-                guard val <= UInt64(SyncProtocolConstants.maxWebSocketFrameBytes) else {
-                    return .failure(IPCErrorResponse(code: .clipboardPayloadTooLarge, message: "WebSocket frame exceeds 2 MiB limit."))
+                guard val <= UInt64(maxFrameBytes) else {
+                    return .failure(IPCErrorResponse(code: .clipboardPayloadTooLarge, message: "WebSocket frame exceeds limit."))
                 }
                 payloadLen = Int(val)
                 headerLen = 10
             }
 
-            if payloadLen > SyncProtocolConstants.maxWebSocketFrameBytes {
-                return .failure(IPCErrorResponse(code: .clipboardPayloadTooLarge, message: "WebSocket frame exceeds 2 MiB limit."))
+            if payloadLen > maxFrameBytes {
+                return .failure(IPCErrorResponse(code: .clipboardPayloadTooLarge, message: "WebSocket frame exceeds limit."))
             }
 
             let maskLen = masked ? 4 : 0
@@ -406,7 +409,7 @@ public final class WebSocketCodec {
                 guard let activeOpcode = fragmentedOpcode else {
                     return .failure(IPCErrorResponse(code: .protoBadRequest, message: "Unexpected continuation frame."))
                 }
-                if fragmentedPayload.count + payload.count > SyncProtocolConstants.maxWebSocketFrameBytes {
+                if fragmentedPayload.count + payload.count > maxFrameBytes {
                     return .failure(IPCErrorResponse(code: .clipboardPayloadTooLarge, message: "Fragmented WebSocket message exceeds limit."))
                 }
                 fragmentedPayload.append(payload)
@@ -419,6 +422,9 @@ public final class WebSocketCodec {
                 if fin {
                     frames.append(WebSocketFrame(opcode: opcode, payload: payload))
                 } else {
+                    if payload.count > maxFrameBytes {
+                        return .failure(IPCErrorResponse(code: .clipboardPayloadTooLarge, message: "Fragmented WebSocket message exceeds limit."))
+                    }
                     fragmentedOpcode = opcode
                     fragmentedPayload = payload
                 }
