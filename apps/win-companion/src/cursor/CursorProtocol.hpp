@@ -114,7 +114,7 @@ using InboundMessage = std::variant<PrepareAck, Activated, RenewAck, LeaseRevoke
     std::int64_t reqSeq,
     const std::string& leaseId,
     std::int64_t leaseEpoch,
-    const std::optional<std::string>& initialHashSha256 = std::nullopt);
+    const std::string& initialHashSha256);
 
 [[nodiscard]] std::string EncodeRenew(
     std::int64_t reqSeq,

@@ -183,8 +183,8 @@ final class LocalCursorHostControllerTests: XCTestCase {
             return XCTFail("Expected cursor_prepare_ack")
         }
         XCTAssertEqual(ack.sessionEpoch, 7)
-        XCTAssertNotNil(ack.initialShape?.bitmapDeflateBase64)
-        XCTAssertEqual(ack.initialShape?.hostCursorVisibility, .unknown)
+        XCTAssertNotNil(ack.initialShape.bitmapDeflateBase64)
+        XCTAssertEqual(ack.initialShape.hostCursorVisibility, .unknown)
 
         // Now send cursor_ready -> host obscures cursor and activates watchdog on worker queue
         let ready = CursorReady(
@@ -192,7 +192,7 @@ final class LocalCursorHostControllerTests: XCTestCase {
             reqSeq: 2,
             leaseId: ack.leaseId,
             leaseEpoch: ack.leaseEpoch,
-            initialHashSHA256: ack.initialShape?.hashSHA256
+            initialHashSHA256: try XCTUnwrap(ack.initialShape.hashSHA256)
         )
         controller.handleInbound(.ready(ready), cursorConnectionId: cursorConnId, clientId: clientId)
         waitUntil { controller.currentSnapshot().phase == .active }
@@ -209,7 +209,7 @@ final class LocalCursorHostControllerTests: XCTestCase {
             reqSeq: 3,
             leaseId: UUID().uuidString.lowercased(),
             leaseEpoch: 99,
-            initialHashSHA256: nil
+            initialHashSHA256: String(repeating: "b", count: 64)
         )
         controller.handleInbound(.ready(bogusReady), cursorConnectionId: UUID(), clientId: UUID().uuidString.lowercased())
         XCTAssertEqual(controller.currentSnapshot().phase, .active)
@@ -248,7 +248,7 @@ final class LocalCursorHostControllerTests: XCTestCase {
         let p = CursorPrepare(type: "cursor_prepare", reqSeq: 1, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
         controller.handleInbound(.prepare(p), cursorConnectionId: cursorConnId, clientId: clientId)
         guard case .prepareAck(let ack) = try XCTUnwrap(sent().last) else { return XCTFail() }
-        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: ack.initialShape?.hashSHA256)
+        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: try XCTUnwrap(ack.initialShape.hashSHA256))
         controller.handleInbound(.ready(r), cursorConnectionId: cursorConnId, clientId: clientId)
 
         waitUntil { controller.currentSnapshot().phase == .inactive }
@@ -323,7 +323,7 @@ final class LocalCursorHostControllerTests: XCTestCase {
         let p = CursorPrepare(type: "cursor_prepare", reqSeq: 1, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
         controller.handleInbound(.prepare(p), cursorConnectionId: cursorConnId, clientId: clientId)
         guard case .prepareAck(let ack) = try XCTUnwrap(sent().last) else { return XCTFail() }
-        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: ack.initialShape?.hashSHA256)
+        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: try XCTUnwrap(ack.initialShape.hashSHA256))
         controller.handleInbound(.ready(r), cursorConnectionId: cursorConnId, clientId: clientId)
         waitUntil { controller.currentSnapshot().phase == .active }
         XCTAssertEqual(controller.currentSnapshot().phase, .active)
@@ -332,5 +332,109 @@ final class LocalCursorHostControllerTests: XCTestCase {
         controller.tickActiveLoop()
         XCTAssertEqual(controller.currentSnapshot().phase, .inactive)
         XCTAssertEqual(controller.currentSnapshot().lastRevokeReason, .leaseTimeout)
+    }
+
+    func testSessionEpochRebindRejected() throws {
+        let sys = MockCursorSystem()
+        let flags = MockFlagStore()
+        let wd = MockWatchdog()
+        let epochBox = SendableBox<Int>(7)
+        let (controller, sent) = makeController(system: sys, flags: flags, watchdog: wd)
+        let capturedControlConnId = controlConnId
+        controller.contextProvider = { cid, sid in
+            LocalCursorHostController.SessionContext(
+                hasRealActiveVirtualDisplay: true,
+                isTestSession: false,
+                sessionEpoch: epochBox.get(),
+                backingScale: 2.0,
+                controlBinding: SyncServer.ConfirmedControlBinding(
+                    controlConnectionId: capturedControlConnId,
+                    clientId: cid,
+                    sessionId: sid,
+                    usedExplicitEvidence: true
+                ),
+                inputEngineReady: true,
+                accessibilityGranted: true
+            )
+        }
+
+        let p1 = CursorPrepare(type: "cursor_prepare", reqSeq: 1, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
+        controller.handleInbound(.prepare(p1), cursorConnectionId: cursorConnId, clientId: clientId)
+        guard case .prepareAck(let ack1) = try XCTUnwrap(sent().last) else { return XCTFail() }
+        XCTAssertEqual(ack1.sessionEpoch, 7)
+
+        controller.revokeActiveLease(reason: .sessionEnded, synchronous: true)
+        epochBox.set(8)
+
+        let p2 = CursorPrepare(type: "cursor_prepare", reqSeq: 2, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
+        controller.handleInbound(.prepare(p2), cursorConnectionId: cursorConnId, clientId: clientId)
+        guard case .revoked(let rev) = try XCTUnwrap(sent().last) else {
+            return XCTFail("Expected cursor_lease_revoked when reusing session_id on new display epoch")
+        }
+        XCTAssertEqual(rev.reason, .notOwner)
+    }
+
+    func testStaleBitmapRequestConvergesToCurrentShape() throws {
+        let sys = MockCursorSystem()
+        let flags = MockFlagStore()
+        let wd = MockWatchdog()
+        let nowBox = SendableBox<TimeInterval>(10.0)
+        let (controller, sent) = makeController(system: sys, flags: flags, watchdog: wd, now: { nowBox.get() })
+
+        let p = CursorPrepare(type: "cursor_prepare", reqSeq: 1, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
+        controller.handleInbound(.prepare(p), cursorConnectionId: cursorConnId, clientId: clientId)
+        guard case .prepareAck(let ack) = try XCTUnwrap(sent().last) else { return XCTFail() }
+        let hashA = try XCTUnwrap(ack.initialShape.hashSHA256)
+        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: hashA)
+        controller.handleInbound(.ready(r), cursorConnectionId: cursorConnId, clientId: clientId)
+        waitUntil { controller.currentSnapshot().phase == .active }
+
+        // Advance to shape B.
+        let cursorB = CapturedMacCursor(
+            seed: 101,
+            width: 8,
+            height: 8,
+            hotspotX: 2,
+            hotspotY: 2,
+            backingScale: 2.0,
+            pixels: Data(repeating: 0x11, count: 8 * 8 * 4)
+        )
+        let hashB = cursorB.sha256Hex
+        XCTAssertNotEqual(hashA, hashB)
+        sys.capturedCursor = cursorB
+        sys.seed = 101
+        nowBox.set(11.0)
+        controller.tickActiveLoop()
+
+        // Delayed request for obsolete hash A must NOT emit hash A.
+        let beforeCount = sent().count
+        let req = CursorBitmapRequest(type: "cursor_bitmap_request", leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, hashSHA256: hashA)
+        controller.handleInbound(.bitmapRequest(req), cursorConnectionId: cursorConnId, clientId: clientId)
+        XCTAssertGreaterThan(sent().count, beforeCount)
+        if case .shapeUpdate(let update) = sent().last {
+            XCTAssertEqual(update.hashSHA256, hashB)
+            XCTAssertNotNil(update.bitmapDeflateBase64)
+        } else {
+            XCTFail("Expected shapeUpdate for latest hash B")
+        }
+    }
+
+    func testNormalReleaseInsideDockClearsCrashFlag() throws {
+        let sys = MockCursorSystem()
+        let flags = MockFlagStore()
+        let wd = MockWatchdog()
+        let (controller, sent) = makeController(system: sys, flags: flags, watchdog: wd)
+
+        let p = CursorPrepare(type: "cursor_prepare", reqSeq: 1, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
+        controller.handleInbound(.prepare(p), cursorConnectionId: cursorConnId, clientId: clientId)
+        guard case .prepareAck(let ack) = try XCTUnwrap(sent().last) else { return XCTFail() }
+        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: try XCTUnwrap(ack.initialShape.hashSHA256))
+        controller.handleInbound(.ready(r), cursorConnectionId: cursorConnId, clientId: clientId)
+        waitUntil { controller.currentSnapshot().phase == .active }
+
+        sys.pointer = CGPoint(x: 500, y: 1000) // inside Dock rect
+        controller.revokeActiveLease(reason: .clientReleased, synchronous: true)
+        XCTAssertEqual(sys.revealCalls, 1)
+        XCTAssertNil(flags.read())
     }
 }

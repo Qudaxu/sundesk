@@ -615,6 +615,7 @@ public final class LocalCursorHostController: @unchecked Sendable {
         let maxBitmapDim: Int
         var expiresAt: TimeInterval
         var expectedInitialHash: String?
+        var currentShapeHash: String
         var nextShapeSeq: Int = 1
         var ackedHashes: Set<String> = []
         var sentHashes: Set<String> = []
@@ -632,6 +633,7 @@ public final class LocalCursorHostController: @unchecked Sendable {
     private let leaseTTLSeconds: TimeInterval
     private let physicalCooldownSeconds: TimeInterval
     private let workerQueue = DispatchQueue(label: "com.sundeck.cursor.host", qos: .userInteractive)
+    private static let workerQueueKey = DispatchSpecificKey<Bool>()
 
     public var contextProvider: (@Sendable (String, String) -> SessionContext)?
     public var sendMessage: (@Sendable (CursorWSOutboundMessage, UUID) -> Void)?
@@ -650,6 +652,8 @@ public final class LocalCursorHostController: @unchecked Sendable {
     private var pollTimer: DispatchSourceTimer?
     private var isFlushingShape = false
     private var flagURL: URL
+    private var boundDisplayEpochBySessionId: [String: Int] = [:]
+    private var boundSessionOrder: [String] = []
 
     public init(
         enabled: Bool = false,
@@ -671,6 +675,17 @@ public final class LocalCursorHostController: @unchecked Sendable {
         self.leaseTTLSeconds = leaseTTLSeconds
         self.physicalCooldownSeconds = physicalCooldownSeconds
         self.clock = clock
+        workerQueue.setSpecific(key: Self.workerQueueKey, value: true)
+    }
+
+    private func runOnWorkerQueue(sync: Bool = false, _ work: @escaping @Sendable () -> Void) {
+        if DispatchQueue.getSpecific(key: Self.workerQueueKey) != nil {
+            work()
+        } else if sync {
+            workerQueue.sync(execute: work)
+        } else {
+            workerQueue.async(execute: work)
+        }
     }
 
     /// Runs ONLY on startup when a persisted `obscured.flag` proves a prior abnormal exit.
@@ -792,7 +807,7 @@ public final class LocalCursorHostController: @unchecked Sendable {
     }
 
     public func shutdown() {
-        revokeActiveLease(reason: .sessionEnded)
+        revokeActiveLease(reason: .sessionEnded, synchronous: true)
     }
 
     // MARK: - Two-Phase Lease Handlers
@@ -845,12 +860,25 @@ public final class LocalCursorHostController: @unchecked Sendable {
 
         // Release any previous lease cleanly before preparing the new one.
         if currentSnapshot().leaseId != nil {
-            revokeActiveLease(reason: .replaced)
+            revokeActiveLease(reason: .replaced, synchronous: true)
         }
 
+        let sidKey = binding.sessionId.lowercased()
         lock.lock()
+        if let prevEpoch = boundDisplayEpochBySessionId[sidKey], prevEpoch != ctx.sessionEpoch {
+            lock.unlock()
+            sendRevoked(leaseId: newLeaseId, epoch: provisionalEpoch, reason: .notOwner, to: cursorConnectionId)
+            return
+        }
         let epoch = nextLeaseEpoch
         nextLeaseEpoch += 1
+        boundDisplayEpochBySessionId[sidKey] = ctx.sessionEpoch
+        boundSessionOrder.removeAll { $0 == sidKey }
+        boundSessionOrder.append(sidKey)
+        while boundSessionOrder.count > 128 {
+            let evicted = boundSessionOrder.removeFirst()
+            boundDisplayEpochBySessionId.removeValue(forKey: evicted)
+        }
         var newLease = Lease(
             leaseId: newLeaseId,
             leaseEpoch: epoch,
@@ -861,7 +889,8 @@ public final class LocalCursorHostController: @unchecked Sendable {
             cursorConnectionId: cursorConnectionId,
             maxBitmapDim: maxDim,
             expiresAt: now + leaseTTLSeconds,
-            expectedInitialHash: encoded.effectiveCursor.sha256Hex
+            expectedInitialHash: encoded.effectiveCursor.sha256Hex,
+            currentShapeHash: encoded.effectiveCursor.sha256Hex
         )
         let finalShape = CursorShapeUpdate(
             seq: 1,
@@ -898,6 +927,10 @@ public final class LocalCursorHostController: @unchecked Sendable {
             dockEdgeWarning: true,
             initialShape: finalShape
         )
+        lock.lock()
+        let stillPreparing = (enabled && phase == .preparing && lease?.leaseId == newLeaseId && lease?.leaseEpoch == epoch)
+        lock.unlock()
+        guard stillPreparing else { return }
         sendMessage?(.prepareAck(ack), cursorConnectionId)
         startPollTimer()
         emitState()
@@ -1011,6 +1044,14 @@ public final class LocalCursorHostController: @unchecked Sendable {
                 self.revokeLeaseIfMatches(leaseId: leaseId, leaseEpoch: leaseEpoch, reason: .systemError)
                 return
             }
+            // Re-verify after obscuring so a concurrent revoke queued right behind us
+            // never sees `.activated` emitted after `.revoked`.
+            self.lock.lock()
+            let stillActive = (self.phase == .active &&
+                               self.lease?.leaseId == leaseId &&
+                               self.lease?.leaseEpoch == leaseEpoch)
+            self.lock.unlock()
+            guard stillActive else { return }
             self.sendMessage?(.activated(CursorActivated(
                 leaseId: leaseId,
                 leaseEpoch: leaseEpoch,
@@ -1086,10 +1127,17 @@ public final class LocalCursorHostController: @unchecked Sendable {
     private func handleBitmapRequest(_ req: CursorBitmapRequest, cursorConnectionId: UUID) {
         lock.lock()
         guard var current = lease,
+              phase == .active,
               current.cursorConnectionId == cursorConnectionId,
               current.leaseId == req.leaseId,
-              current.leaseEpoch == req.leaseEpoch,
-              let cached = current.knownBitmaps[req.hashSHA256] else {
+              current.leaseEpoch == req.leaseEpoch else {
+            lock.unlock()
+            return
+        }
+        // Only replay the current shape hash (or converge to the latest shape) so a delayed
+        // request for an obsolete bitmap can never overwrite a newer cursor shape with a higher seq.
+        let targetHash = current.currentShapeHash
+        guard let cached = (req.hashSHA256 == targetHash ? current.knownBitmaps[req.hashSHA256] : current.knownBitmaps[targetHash]) else {
             lock.unlock()
             return
         }
@@ -1109,6 +1157,10 @@ public final class LocalCursorHostController: @unchecked Sendable {
             maxBitmapDim: maxDim,
             includeBitmap: true
         ) {
+            lock.lock()
+            let stillValid = (phase == .active && lease?.leaseId == leaseId && lease?.leaseEpoch == leaseEpoch)
+            lock.unlock()
+            guard stillValid else { return }
             sendMessage?(.shapeUpdate(encoded.update), cursorConnectionId)
         }
     }
@@ -1224,6 +1276,7 @@ public final class LocalCursorHostController: @unchecked Sendable {
         }
         // Single-slot latest-state-wins coalescing ONLY for cursor_shape_update.
         current.pendingShape = captured
+        current.currentShapeHash = captured.sha256Hex
         let shouldFlush = !isFlushingShape && (now - current.lastShapeSentAt >= (1.0 / 30.0) || current.ackedHashes.contains(captured.sha256Hex) || forceSendBitmap)
         if shouldFlush {
             isFlushingShape = true
@@ -1266,22 +1319,29 @@ public final class LocalCursorHostController: @unchecked Sendable {
                 includeBitmap: includeBitmap
             ) {
                 lock.lock()
-                if var active = lease, active.leaseId == leaseId, active.leaseEpoch == leaseEpoch {
+                var shouldSend = false
+                if var active = lease, phase == .active, active.leaseId == leaseId, active.leaseEpoch == leaseEpoch {
                     if includeBitmap {
                         active.sentHashes.insert(encoded.effectiveCursor.sha256Hex)
                     }
+                    if active.currentShapeHash == next.sha256Hex {
+                        active.currentShapeHash = encoded.effectiveCursor.sha256Hex
+                    }
                     storeBitmapLocked(encoded.effectiveCursor, in: &active)
                     lease = active
+                    shouldSend = true
                 }
                 lock.unlock()
-                sendMessage?(.shapeUpdate(encoded.update), connId)
+                if shouldSend {
+                    sendMessage?(.shapeUpdate(encoded.update), connId)
+                }
             }
         }
     }
 
     // MARK: - Revoke & Restore
 
-    public func revokeActiveLease(reason: CursorRevokeReason) {
+    public func revokeActiveLease(reason: CursorRevokeReason, synchronous: Bool = false) {
         stopPollTimer()
 
         lock.lock()
@@ -1295,10 +1355,12 @@ public final class LocalCursorHostController: @unchecked Sendable {
         lock.unlock()
 
         guard let hadLease else { return }
-        performTeardown(hadLease: hadLease, wasActive: wasActive, reason: reason, allowDockBounce: reason != .physicalInput)
+        runOnWorkerQueue(sync: synchronous) { [weak self] in
+            self?.performTeardown(hadLease: hadLease, wasActive: wasActive, reason: reason, allowDockBounce: reason != .physicalInput)
+        }
     }
 
-    private func revokeLeaseIfMatches(leaseId: String, leaseEpoch: Int, reason: CursorRevokeReason) {
+    private func revokeLeaseIfMatches(leaseId: String, leaseEpoch: Int, reason: CursorRevokeReason, synchronous: Bool = false) {
         lock.lock()
         guard let current = lease, current.leaseId == leaseId, current.leaseEpoch == leaseEpoch else {
             lock.unlock()
@@ -1313,17 +1375,22 @@ public final class LocalCursorHostController: @unchecked Sendable {
         lock.unlock()
 
         stopPollTimer()
-        performTeardown(hadLease: current, wasActive: wasActive, reason: reason, allowDockBounce: reason != .physicalInput)
+        runOnWorkerQueue(sync: synchronous) { [weak self] in
+            self?.performTeardown(hadLease: current, wasActive: wasActive, reason: reason, allowDockBounce: reason != .physicalInput)
+        }
     }
 
     private func performTeardown(hadLease: Lease, wasActive: Bool, reason: CursorRevokeReason, allowDockBounce: Bool) {
         if wasActive {
-            _ = system.revealCursor()
+            let revealed = system.revealCursor()
             // Never move the physical user's pointer back during physical takeover.
             if allowDockBounce, let vis = system.isCursorVisible(), !vis {
                 _ = system.performDockBounceRecovery()
             }
-            if system.isCursorVisible() == true {
+            let visNow = system.isCursorVisible()
+            if reason == .physicalInput || (revealed && visNow == true) {
+                flagStore.clear()
+            } else if visNow == true {
                 let ptr = system.currentPointerLocation()
                 let inDock = system.dockRectCG()?.contains(ptr) ?? false
                 if !inDock {

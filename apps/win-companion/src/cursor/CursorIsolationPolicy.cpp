@@ -4,7 +4,8 @@ namespace sundeck::cursor {
 
 bool CanApplyLocalCursor(const IsolationInputs& in) noexcept {
     if (!in.feature_enabled || !in.lease_active || !in.helper_ready) return false;
-    if (!in.target_window_foreground) return false;
+    const bool fgOk = in.target_window_foreground || (in.dock_window_foreground && in.target_window_visible);
+    if (!fgOk) return false;
     if (!in.cursor_showing || !in.cursor_slot_is_arrow) return false;
     if (!in.point_hits_target_window || !in.point_inside_target_client_rect || in.point_over_floating_dock) {
         return false;

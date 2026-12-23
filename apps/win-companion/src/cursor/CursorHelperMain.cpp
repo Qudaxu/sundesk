@@ -174,18 +174,20 @@ bool HasSwappedFlag() {
     return std::filesystem::exists(SwappedFlagPath(), ec) && !ec;
 }
 
-void WriteSwappedFlag() {
+bool WriteSwappedFlag() {
     const auto path = SwappedFlagPath();
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        const char marker[] = "1";
-        DWORD written = 0;
-        (void)::WriteFile(h, marker, 1, &written, nullptr);
-        ::FlushFileBuffers(h);
-        ::CloseHandle(h);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
     }
+    const char marker[] = "1";
+    DWORD written = 0;
+    const BOOL wrote = ::WriteFile(h, marker, 1, &written, nullptr);
+    const BOOL flushed = wrote && (written == 1) ? ::FlushFileBuffers(h) : FALSE;
+    ::CloseHandle(h);
+    return wrote != FALSE && written == 1 && flushed != FALSE;
 }
 
 void ClearSwappedFlag() {
@@ -213,8 +215,13 @@ public:
         // Recover from a prior hard kill before capturing savedOrigArrow_, so a leftover
         // Mac cursor in OCR_NORMAL can never poison our original Windows arrow backup.
         if (HasSwappedFlag()) {
-            (void)::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
-            ClearSwappedFlag();
+            if (::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0) != FALSE) {
+                ClearSwappedFlag();
+                RefreshOriginalArrow();
+            }
+            // If SPI_SETCURSORS failed, keep savedOrigArrow_ == nullptr so IsReady() == false
+            // and we never back up a potentially leftover Mac cursor as original arrow.
+            return;
         }
         RefreshOriginalArrow();
     }
@@ -259,14 +266,26 @@ public:
             leaseActive_ = cmd.value("lease_active", false);
             if (!leaseActive_) {
                 lastAppliedCacheKey_.clear();
+                lastAppliedDpi_ = 0;
+                lastAppliedBaseSize_ = 0;
                 RestoreLockedIfSwapped();
             }
+            return BuildStatusJson();
+        }
+        if (op == "restore_shape") {
+            std::lock_guard lock(mutex_);
+            lastAppliedCacheKey_.clear();
+            lastAppliedDpi_ = 0;
+            lastAppliedBaseSize_ = 0;
+            RestoreLockedIfSwapped();
             return BuildStatusJson();
         }
         if (op == "restore") {
             std::lock_guard lock(mutex_);
             leaseActive_ = false;
             lastAppliedCacheKey_.clear();
+            lastAppliedDpi_ = 0;
+            lastAppliedBaseSize_ = 0;
             RestoreLockedIfSwapped();
             return BuildStatusJson();
         }
@@ -305,10 +324,24 @@ public:
                 }
             }
             // Fast re-apply when pointer leaves FloatingDock menu back onto target Moonlight client rect.
-            if (leaseActive_ && !lastAppliedCacheKey_.empty() && IsReady() &&
-                IsPointerStrictlyInsideTarget() && IsCursorSlotArrowForInitialTakeover()) {
+            if (leaseActive_ && !lastAppliedCacheKey_.empty() && IsReady()) {
+                const UINT winDpi = targetHwnd_ ? ::GetDpiForWindow(targetHwnd_) : 96;
+                const int currentDpi = static_cast<int>(winDpi ? winDpi : 96);
+                const int currentBaseSize = sundeck::cursor::ReadWindowsCursorBaseSize();
+                if (currentDpi != lastAppliedDpi_ || currentBaseSize != lastAppliedBaseSize_) {
+                    lastAppliedCacheKey_.clear();
+                    lastAppliedDpi_ = 0;
+                    lastAppliedBaseSize_ = 0;
+                    return;
+                }
+                const auto iso = BuildIsolationInputsLocked(leaseId_, leaseEpoch_);
+                if (!sundeck::cursor::CanApplyLocalCursor(iso)) {
+                    return;
+                }
                 if (sundeck::cursor::IsAnimatedArrowCursorScheme()) {
                     lastAppliedCacheKey_.clear();
+                    lastAppliedDpi_ = 0;
+                    lastAppliedBaseSize_ = 0;
                     RefreshOriginalArrow();
                     cache_.Clear();
                     return;
@@ -317,7 +350,10 @@ public:
                     entry && entry->master && !entry->fingerprint.empty()) {
                     if (HCURSOR copy = ::CopyIcon(entry->master)) {
                         const bool wasSwapped = isSwapped_;
-                        if (!wasSwapped) WriteSwappedFlag();
+                        if (!wasSwapped && !WriteSwappedFlag()) {
+                            ::DestroyIcon(copy);
+                            return;
+                        }
                         if (::SetSystemCursor(copy, OCR_NORMAL)) {
                             const auto applied = sundeck::cursor::DescribeCursorHandle(::LoadCursorW(nullptr, IDC_ARROW));
                             if (applied.valid && !applied.fingerprint_sha256.empty()) {
@@ -376,6 +412,57 @@ private:
         origArrowSnap_ = sundeck::cursor::DescribeCursorHandle(savedOrigArrow_);
     }
 
+    sundeck::cursor::IsolationInputs BuildIsolationInputsLocked(
+        const std::string& incomingLeaseId,
+        std::int64_t incomingLeaseEpoch) const {
+        sundeck::cursor::IsolationInputs in;
+        in.feature_enabled = true;
+        in.lease_active = leaseActive_;
+        in.helper_ready = IsReady();
+        in.active_lease_id = leaseId_;
+        in.active_lease_epoch = leaseEpoch_;
+        in.incoming_lease_id = incomingLeaseId;
+        in.incoming_lease_epoch = incomingLeaseEpoch;
+        if (!targetHwnd_ || !::IsWindow(targetHwnd_)) return in;
+
+        const HWND fg = ::GetForegroundWindow();
+        in.target_window_foreground = (fg == targetHwnd_);
+        in.dock_window_foreground = (dockHwnd_ && ::IsWindow(dockHwnd_) && fg == dockHwnd_);
+        in.target_window_visible = (::IsWindowVisible(targetHwnd_) != FALSE && !::IsIconic(targetHwnd_));
+
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (!::GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) {
+            return in;
+        }
+        in.cursor_showing = true;
+
+        HWND hit = ::WindowFromPoint(ci.ptScreenPos);
+        if (hit) {
+            in.point_over_floating_dock = (dockHwnd_ && (hit == dockHwnd_ || ::IsChild(dockHwnd_, hit)));
+            in.point_hits_target_window = (hit == targetHwnd_ || ::IsChild(targetHwnd_, hit));
+        }
+
+        RECT client{};
+        if (::GetClientRect(targetHwnd_, &client)) {
+            POINT tl{client.left, client.top};
+            POINT br{client.right, client.bottom};
+            ::ClientToScreen(targetHwnd_, &tl);
+            ::ClientToScreen(targetHwnd_, &br);
+            in.point_inside_target_client_rect =
+                ci.ptScreenPos.x >= tl.x && ci.ptScreenPos.x < br.x &&
+                ci.ptScreenPos.y >= tl.y && ci.ptScreenPos.y < br.y;
+        }
+
+        if (isSwapped_) {
+            in.cursor_slot_is_arrow = true;
+        } else if (origArrowSnap_.valid) {
+            const auto cur = sundeck::cursor::DescribeCursorHandle(ci.hCursor);
+            in.cursor_slot_is_arrow = cur.valid && cur.fingerprint_sha256 == origArrowSnap_.fingerprint_sha256;
+        }
+        return in;
+    }
+
     bool IsPointerStrictlyInsideTarget() const {
         if (!leaseActive_ || !targetHwnd_ || !::IsWindow(targetHwnd_)) return false;
         const HWND fg = ::GetForegroundWindow();
@@ -425,19 +512,22 @@ private:
             }
         }
         if (!restored) {
-            (void)::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+            restored = (::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0) != FALSE);
         }
-        isSwapped_ = false;
-        lastAppliedFingerprint_.clear();
-        ClearSwappedFlag();
+        if (restored) {
+            isSwapped_ = false;
+            lastAppliedFingerprint_.clear();
+            ClearSwappedFlag();
+        }
     }
 
     void RestoreOrSystemResetLocked() {
         if (RestoreLockedIfSwapped() == RestoreOutcome::RetryableFailure) {
-            (void)::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
-            isSwapped_ = false;
-            lastAppliedFingerprint_.clear();
-            ClearSwappedFlag();
+            if (::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0) != FALSE) {
+                isSwapped_ = false;
+                lastAppliedFingerprint_.clear();
+                ClearSwappedFlag();
+            }
         }
     }
 
@@ -487,30 +577,52 @@ private:
         if (leaseId != leaseId_ || leaseEpoch != leaseEpoch_ || !leaseActive_) {
             return {{"ok", false}, {"error", "stale_lease"}};
         }
-        if (!IsPointerStrictlyInsideTarget()) {
-            (void)RestoreLockedIfSwapped();
-            return {{"ok", false}, {"error", "outside_target"}};
+        const auto iso = BuildIsolationInputsLocked(leaseId, leaseEpoch);
+        if (!sundeck::cursor::CanApplyLocalCursor(iso)) {
+            if (!iso.point_hits_target_window || !iso.point_inside_target_client_rect ||
+                iso.point_over_floating_dock ||
+                !(iso.target_window_foreground || (iso.dock_window_foreground && iso.target_window_visible)) ||
+                !iso.cursor_showing) {
+                lastAppliedCacheKey_.clear();
+                lastAppliedDpi_ = 0;
+                lastAppliedBaseSize_ = 0;
+                (void)RestoreLockedIfSwapped();
+                return {{"ok", false}, {"error", "outside_target"}};
+            }
+            if (!isSwapped_ && !iso.cursor_slot_is_arrow) {
+                lastAppliedCacheKey_.clear();
+                lastAppliedDpi_ = 0;
+                lastAppliedBaseSize_ = 0;
+                return {{"ok", false}, {"error", "not_arrow_slot"}};
+            }
+            return {{"ok", false}, {"error", "stale_lease"}};
         }
         if (isSwapped_) {
             const auto current = sundeck::cursor::DescribeCursorHandle(::LoadCursorW(nullptr, IDC_ARROW));
-            if (!current.valid || lastAppliedFingerprint_.empty() ||
-                current.fingerprint_sha256 != lastAppliedFingerprint_) {
-                // External theme change while swapped: relinquish ownership without overwriting.
+            if (!current.valid || lastAppliedFingerprint_.empty()) {
+                // Transient read failure: never relinquish ownership or overwrite savedOrigArrow_.
+                return {{"ok", false}, {"error", "fingerprint_failed"}};
+            }
+            if (current.fingerprint_sha256 != lastAppliedFingerprint_) {
+                // Confirmed external theme change while swapped: relinquish ownership without overwriting.
                 isSwapped_ = false;
                 lastAppliedFingerprint_.clear();
                 lastAppliedCacheKey_.clear();
+                lastAppliedDpi_ = 0;
+                lastAppliedBaseSize_ = 0;
+                ClearSwappedFlag();
                 RefreshOriginalArrow();
                 cache_.Clear();
                 return {{"ok", false}, {"error", "theme_changed"}};
             }
         } else {
             if (sundeck::cursor::IsAnimatedArrowCursorScheme()) {
+                lastAppliedCacheKey_.clear();
+                lastAppliedDpi_ = 0;
+                lastAppliedBaseSize_ = 0;
                 RefreshOriginalArrow();
                 cache_.Clear();
                 return {{"ok", false}, {"error", "helper_not_ready"}};
-            }
-            if (!IsCursorSlotArrowForInitialTakeover()) {
-                return {{"ok", false}, {"error", "not_arrow_slot"}};
             }
         }
 
@@ -536,7 +648,8 @@ private:
             const auto fmt = (fmtStr == "bgra8_premul") ? sundeck::cursor::PixelFormat::Bgra8Premul
                                                         : sundeck::cursor::PixelFormat::Rgba8Premul;
             const auto b64 = cmd.at("bitmap_deflate_base64").get<std::string>();
-            const auto compressed = sundeck::cursor::DecodeBase64Strict(b64, sundeck::cursor::kMaxCursorDecompressedBytes);
+            constexpr std::size_t kMaxCompressedBytes = (sundeck::cursor::kMaxCursorDeflateBase64Chars / 4) * 3;
+            const auto compressed = sundeck::cursor::DecodeBase64Strict(b64, kMaxCompressedBytes);
             if (!compressed || metaW < 1 || metaH < 1 || metaW > 128 || metaH > 128) {
                 return {{"ok", false}, {"error", "invalid_bitmap"}};
             }
@@ -568,7 +681,10 @@ private:
         HCURSOR copy = ::CopyIcon(entry->master);
         if (!copy) return {{"ok", false}, {"error", "copy_icon_failed"}};
         const bool wasSwapped = isSwapped_;
-        if (!wasSwapped) WriteSwappedFlag();
+        if (!wasSwapped && !WriteSwappedFlag()) {
+            ::DestroyIcon(copy);
+            return {{"ok", false}, {"error", "swapped_flag_failed"}};
+        }
         if (!::SetSystemCursor(copy, OCR_NORMAL)) {
             ::DestroyIcon(copy);
             if (!wasSwapped) ClearSwappedFlag();
@@ -585,6 +701,8 @@ private:
         isSwapped_ = true;
         lastAppliedFingerprint_ = applied.fingerprint_sha256;
         lastAppliedCacheKey_ = cacheKey;
+        lastAppliedDpi_ = dpi;
+        lastAppliedBaseSize_ = baseSize;
         return {{"ok", true}, {"swapped", true}, {"hash_sha256", hash}};
     }
 
@@ -616,6 +734,8 @@ private:
     bool isSwapped_ = false;
     std::string lastAppliedFingerprint_;
     std::string lastAppliedCacheKey_;
+    int lastAppliedDpi_ = 0;
+    int lastAppliedBaseSize_ = 0;
     HWND targetHwnd_ = nullptr;
     HWND dockHwnd_ = nullptr;
     std::string leaseId_;

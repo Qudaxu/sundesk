@@ -226,17 +226,14 @@ std::string EncodeReady(
     std::int64_t reqSeq,
     const std::string& leaseId,
     std::int64_t leaseEpoch,
-    const std::optional<std::string>& initialHashSha256) {
-    nlohmann::json j = {
+    const std::string& initialHashSha256) {
+    return nlohmann::json{
         {"type", "cursor_ready"},
         {"req_seq", reqSeq},
         {"lease_id", leaseId},
-        {"lease_epoch", leaseEpoch}
-    };
-    if (initialHashSha256 && IsLowercaseSha256(*initialHashSha256)) {
-        j["initial_hash_sha256"] = *initialHashSha256;
-    }
-    return j.dump();
+        {"lease_epoch", leaseEpoch},
+        {"initial_hash_sha256", initialHashSha256}
+    }.dump();
 }
 
 std::string EncodeRenew(std::int64_t reqSeq, const std::string& leaseId, std::int64_t leaseEpoch) {
@@ -332,11 +329,13 @@ std::optional<InboundMessage> ParseInboundMessage(std::string_view rawJson, std:
         ack.ttl_ms = obj.at("ttl_ms").get<int>();
         if (ack.ttl_ms < 1000 || ack.ttl_ms > 15000) return std::nullopt;
         ack.dock_edge_warning = obj.at("dock_edge_warning").get<bool>();
-        if (obj.contains("initial_shape") && !obj.at("initial_shape").is_null()) {
-            auto shape = ParseShapeUpdateObject(obj.at("initial_shape"), errorOut);
-            if (!shape) return std::nullopt;
-            ack.initial_shape = std::move(*shape);
+        if (!obj.contains("initial_shape") || obj.at("initial_shape").is_null()) {
+            if (errorOut) *errorOut = "cursor_prepare_ack missing required initial_shape";
+            return std::nullopt;
         }
+        auto shape = ParseShapeUpdateObject(obj.at("initial_shape"), errorOut);
+        if (!shape) return std::nullopt;
+        ack.initial_shape = std::move(*shape);
         return ack;
     }
 

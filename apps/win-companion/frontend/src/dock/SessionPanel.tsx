@@ -28,6 +28,7 @@ export function SessionPanel({ state }: { state: SundeckState }) {
   const badgeTone = !connected || !state.paired || expired || state.license.tier === 'unknown' ? 'warning' : 'success';
   const localCursor = state.local_cursor;
   const cursorEnabled = localCursor?.enabled === true;
+  const cursorReason = localCursor?.last_reason ?? '';
   const cursorStatus = !cursorEnabled
     ? t('Off by default. Requires Mac host toggle as well.', '默认关闭，需同时在 Mac 端开启实验开关。')
     : !localCursor?.host_supported
@@ -36,7 +37,23 @@ export function SessionPanel({ state }: { state: SundeckState }) {
         ? t('Active. Brief dual cursor may appear at the Mac Dock edge.', '已启用；鼠标停留在 Mac 底部 Dock 区域时可能短暂出现双光标。')
         : localCursor.phase === 'preparing' || localCursor.phase === 'connecting'
           ? t('Connecting to Mac cursor channel…', '正在连接 Mac 光标通道…')
-          : t('Waiting for Moonlight foreground and arrow cursor.', '等待 Moonlight 前台且处于默认箭头状态。');
+          : cursorReason === 'feature_disabled'
+            ? t('Enable the 0ms cursor beta toggle on your Mac.', '请在 Mac 端同步开启「0ms 原生光标（实验）」。')
+            : cursorReason === 'animated_cursor_scheme'
+              ? t('Animated Windows cursor schemes are not supported.', '当前 Windows 使用动画光标主题，暂不支持替换。')
+              : cursorReason === 'helper_unavailable'
+                ? t('Cursor helper process is unavailable.', '光标辅助进程不可用，请尝试重启伴侣。')
+                : cursorReason === 'helper_not_ready'
+                  ? t('Cursor helper is not ready yet.', '光标辅助进程尚未就绪。')
+                  : cursorReason === 'unauthorized'
+                    ? t('Cursor channel authorization failed. Check pairing.', '光标通道鉴权失败，请检查配对状态。')
+                    : cursorReason === 'not_owner'
+                      ? t('Waiting for confirmed control of the current stream.', '等待确认当前串流控制权。')
+                      : cursorReason === 'physical_input'
+                        ? t('Paused briefly after physical mouse/keyboard input on Mac.', 'Mac 本机发生物理输入，已短暂恢复原生光标。')
+                        : cursorReason === 'host_reclaim' || cursorReason === 'license_expired' || cursorReason === 'revoked'
+                          ? t('Cursor lease was revoked by the Mac host.', '光标租约已被 Mac 端收回。')
+                          : t('Waiting for Moonlight foreground and arrow cursor.', '等待 Moonlight 前台且处于默认箭头状态。');
 
   return (
     <section className="space-y-3 text-[13px]" aria-label={t('Session', '会话')}>

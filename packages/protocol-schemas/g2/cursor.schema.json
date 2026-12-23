@@ -112,7 +112,8 @@
         "lease_epoch",
         "session_epoch",
         "ttl_ms",
-        "dock_edge_warning"
+        "dock_edge_warning",
+        "initial_shape"
       ],
       "additionalProperties": false,
       "properties": {
@@ -128,7 +129,7 @@
     },
     "CursorReady": {
       "type": "object",
-      "required": ["type", "req_seq", "lease_id", "lease_epoch"],
+      "required": ["type", "req_seq", "lease_id", "lease_epoch", "initial_hash_sha256"],
       "additionalProperties": false,
       "properties": {
         "type": {"const": "cursor_ready"},

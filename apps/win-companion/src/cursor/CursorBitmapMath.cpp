@@ -32,9 +32,22 @@ TargetCursorSize ComputeTargetCursorSize(
     const double safeBase = static_cast<double>(std::clamp(winCursorBaseSize, 16, 256));
     const double factor = (safeDpi / 96.0) * (safeBase / 32.0) / safeScale;
 
+    const double rawW = static_cast<double>(macWidthPx) * factor;
+    const double rawH = static_cast<double>(macHeightPx) * factor;
+    const double rawMax = std::max(rawW, rawH);
+    const double rawMin = std::min(rawW, rawH);
+    double clampScale = 1.0;
+    if (rawMax > static_cast<double>(maxDim) && rawMax > 0.0) {
+        clampScale = static_cast<double>(maxDim) / rawMax;
+    } else if (rawMin < static_cast<double>(minDim) && rawMin > 0.0) {
+        clampScale = std::min(
+            static_cast<double>(minDim) / rawMin,
+            static_cast<double>(maxDim) / rawMax);
+    }
+
     TargetCursorSize out;
-    out.width = std::clamp(static_cast<int>(std::lround(static_cast<double>(macWidthPx) * factor)), minDim, maxDim);
-    out.height = std::clamp(static_cast<int>(std::lround(static_cast<double>(macHeightPx) * factor)), minDim, maxDim);
+    out.width = std::clamp(static_cast<int>(std::lround(rawW * clampScale)), 1, maxDim);
+    out.height = std::clamp(static_cast<int>(std::lround(rawH * clampScale)), 1, maxDim);
 
     const double sx = macWidthPx > 0 ? static_cast<double>(out.width) / static_cast<double>(macWidthPx) : 1.0;
     const double sy = macHeightPx > 0 ? static_cast<double>(out.height) / static_cast<double>(macHeightPx) : 1.0;

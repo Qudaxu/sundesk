@@ -412,7 +412,7 @@ public:
             }
 
             if (helper_.IsConnected() && binding_.target_hwnd != nullptr) {
-                (void)SendHelperContext(!leaseId_.empty() && phase_ == "active");
+                (void)SendHelperContext(!leaseId_.empty() && (phase_ == "preparing" || phase_ == "active"));
             }
             EvaluateState();
         });
@@ -502,13 +502,37 @@ private:
             ci.cbSize = sizeof(ci);
             showingNow = ::GetCursorInfo(&ci) && ((ci.flags & CURSOR_SHOWING) != 0);
         }
-        const bool showHint = enabled_ && hostSupported_ && binding_.session_confirmed &&
+        std::string currentReason;
+        {
+            std::lock_guard lock(stateMutex_);
+            currentReason = uiState_.last_reason;
+        }
+        const bool suppressHint =
+            phase_ == "error" ||
+            currentReason == "feature_disabled" ||
+            currentReason == "animated_cursor_scheme" ||
+            currentReason == "unauthorized" ||
+            currentReason == "helper_unavailable" ||
+            currentReason == "host_reclaim" ||
+            currentReason == "license_expired" ||
+            currentReason == "revoked";
+        const bool showHint = enabled_ && hostSupported_ && !suppressHint && binding_.session_confirmed &&
                               !binding_.remote_data_paused &&
                               ShouldShowLocalCursorHint(true, targetFg, showingNow,
                                                         helper_.IsConnected() ? helperArrow : true);
         UpdateShowHint(showHint);
 
         const auto now = SteadyClock::now();
+        if (phase_ == "preparing" && prepareSentAt_ != SteadyClock::time_point::min() &&
+            (now - prepareSentAt_) >= std::chrono::milliseconds(3000)) {
+            sundeck::log::Log()->warn("cursor: prepare handshake timed out; resetting transport");
+            ReleaseLeaseAndRestore("lease_timeout", true);
+            CloseTransport();
+            if (HasEligibleForegroundSession()) {
+                ScheduleReconnect();
+            }
+            return;
+        }
         if (!leaseId_.empty()) {
             if (now >= leaseExpiresAt_) {
                 sundeck::log::Log()->warn("cursor: local lease expired (lease={})", leaseId_);
@@ -519,9 +543,10 @@ private:
                 SendWsText(EncodeRenew(nextReqSeq_++, leaseId_, leaseEpoch_));
                 nextRenewAt_ = now + std::chrono::milliseconds(kLeaseRenewIntervalMs);
             }
-            // If pointer re-entered Moonlight while Helper restored orig arrow, request resync.
+            // If pointer re-entered Moonlight while Helper restored orig arrow or skipped a shape update, request resync.
             if (phase_ == "active" && helperPingOk && helperReady && helperShowing &&
-                helperArrow && helperInside && !helperSwapped && wsConnected_) {
+                helperArrow && helperInside && (!helperSwapped || pendingResyncOnReenter_) && wsConnected_) {
+                pendingResyncOnReenter_ = false;
                 std::vector<std::string> known(knownHashes_.begin(), knownHashes_.end());
                 SendWsText(EncodeResync(leaseId_, leaseEpoch_, known));
             }
@@ -588,6 +613,7 @@ private:
         }
         const UINT dpi = binding_.target_hwnd ? ::GetDpiForWindow(binding_.target_hwnd) : 96;
         const int baseSize = ReadWindowsCursorBaseSize();
+        prepareSentAt_ = SteadyClock::now();
         phase_ = "preparing";
         SetPhase("preparing", "", true, false);
         SendWsText(EncodePrepare(nextReqSeq_++, binding_.session_id, static_cast<int>(dpi ? dpi : 96), baseSize, kMaxCursorBitmapDim));
@@ -627,6 +653,8 @@ private:
         leaseTtlMs_ = std::max(1000, ack.ttl_ms);
         dockEdgeWarning_ = ack.dock_edge_warning;
         lastShapeSeq_ = 0;
+        pendingResyncOnReenter_ = false;
+        prepareSentAt_ = SteadyClock::time_point::min();
         knownHashes_.clear();
         leaseExpiresAt_ = SteadyClock::now() + std::chrono::milliseconds(leaseTtlMs_);
 
@@ -659,7 +687,7 @@ private:
             cooldownUntil_ = SteadyClock::now() + std::chrono::milliseconds(700);
             return;
         }
-        const std::optional<std::string> appliedInitialHash = *ack.initial_shape->hash_sha256;
+        const std::string appliedInitialHash = *ack.initial_shape->hash_sha256;
 
         SendWsText(EncodeReady(nextReqSeq_++, leaseId_, leaseEpoch_, appliedInitialHash));
     }
@@ -668,6 +696,16 @@ private:
         if (leaseId_.empty() || act.lease_id != leaseId_ || act.lease_epoch != leaseEpoch_) {
             return;
         }
+        if (!SendHelperContext(true)) {
+            ReleaseLeaseAndRestore("system_error", true);
+            return;
+        }
+        auto status = helper_.SendCommand({{"op", "ping"}}, 300);
+        if (!status || !status->value("ready", false) || !status->value("cursor_showing", false)) {
+            ReleaseLeaseAndRestore("system_error", true);
+            return;
+        }
+        prepareSentAt_ = SteadyClock::time_point::min();
         leaseTtlMs_ = std::max(1000, act.ttl_ms);
         const auto now = SteadyClock::now();
         leaseExpiresAt_ = now + std::chrono::milliseconds(leaseTtlMs_);
@@ -715,7 +753,7 @@ private:
 
         if (update.mode == ShapeMode::HostReset || update.mode == ShapeMode::UnknownVisibility) {
             if (helper_.IsConnected()) {
-                (void)helper_.SendCommand({{"op", "restore"}}, 250);
+                (void)helper_.SendCommand({{"op", "restore_shape"}}, 250);
             }
             return;
         }
@@ -747,6 +785,7 @@ private:
             return false;
         }
         if (resp->value("ok", false)) {
+            pendingResyncOnReenter_ = false;
             RememberHash(*update.hash_sha256);
             if (sendAck && wsConnected_) {
                 SendWsText(EncodeShapeAck(update.seq, leaseId_, leaseEpoch_, *update.hash_sha256));
@@ -759,10 +798,14 @@ private:
             return true;
         }
         if (err == "outside_target" || err == "not_arrow_slot") {
+            if (phase_ == "active") {
+                pendingResyncOnReenter_ = true;
+            }
             return false;
         }
         if (sendAck && (err == "theme_changed" || err == "helper_not_ready" || err == "set_system_cursor_failed" ||
-                        err == "deflate_failed" || err == "invalid_bitmap" || err == "fingerprint_failed")) {
+                        err == "deflate_failed" || err == "invalid_bitmap" || err == "fingerprint_failed" ||
+                        err == "stale_lease" || err == "applied_fingerprint_failed" || err == "swapped_flag_failed")) {
             ReleaseLeaseAndRestore("system_error", true);
         }
         return false;
@@ -783,6 +826,8 @@ private:
         const std::string oldLease = std::exchange(leaseId_, {});
         const std::int64_t oldEpoch = std::exchange(leaseEpoch_, 0);
         lastShapeSeq_ = 0;
+        pendingResyncOnReenter_ = false;
+        prepareSentAt_ = SteadyClock::time_point::min();
         knownHashes_.clear();
         if (helper_.IsConnected()) {
             (void)helper_.SendCommand({{"op", "restore"}}, 250);
@@ -1036,6 +1081,7 @@ private:
         wsConnected_ = false;
         wsConnecting_ = false;
         writing_ = false;
+        prepareSentAt_ = SteadyClock::time_point::min();
         writes_.clear();
         connectTimer_.cancel();
         ++attemptSerial_;
@@ -1139,6 +1185,8 @@ private:
     SteadyClock::time_point leaseExpiresAt_ = SteadyClock::time_point::min();
     SteadyClock::time_point nextRenewAt_ = SteadyClock::time_point::min();
     SteadyClock::time_point cooldownUntil_ = SteadyClock::time_point::min();
+    SteadyClock::time_point prepareSentAt_ = SteadyClock::time_point::min();
+    bool pendingResyncOnReenter_ = false;
     std::deque<std::string> knownHashes_;
 };
 

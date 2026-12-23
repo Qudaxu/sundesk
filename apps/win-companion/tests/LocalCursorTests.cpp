@@ -36,7 +36,24 @@ TEST_CASE("Cursor protocol encode/parse round-trip and strict bounds", "[cursor]
         "lease_epoch": 3,
         "session_epoch": 7,
         "ttl_ms": 5000,
-        "dock_edge_warning": true
+        "dock_edge_warning": true,
+        "initial_shape": {
+            "type": "cursor_shape_update",
+            "seq": 1,
+            "lease_id": "550e8400-e29b-41d4-a716-446655440000",
+            "lease_epoch": 3,
+            "mode": "mac_bitmap",
+            "host_cursor_visibility": "unknown",
+            "hash_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "width": 28,
+            "height": 40,
+            "hotspot_x": 5,
+            "hotspot_y": 5,
+            "mac_backing_scale": 1.0,
+            "pixel_format": "rgba8_premul",
+            "alpha_premultiplied": true,
+            "bitmap_deflate_base64": "AwA="
+        }
     })";
     auto parsed = ParseInboundMessage(ackJson);
     REQUIRE(parsed.has_value());
@@ -46,6 +63,23 @@ TEST_CASE("Cursor protocol encode/parse round-trip and strict bounds", "[cursor]
     CHECK(ack.lease_epoch == 3);
     CHECK(ack.ttl_ms == 5000);
     CHECK(ack.dock_edge_warning);
+    CHECK(ack.initial_shape.has_value());
+
+    // Reject cursor_prepare_ack missing required initial_shape.
+    const std::string ackMissingShape = R"({
+        "type": "cursor_prepare_ack",
+        "req_seq": 1,
+        "lease_id": "550e8400-e29b-41d4-a716-446655440000",
+        "lease_epoch": 3,
+        "session_epoch": 7,
+        "ttl_ms": 5000,
+        "dock_edge_warning": true
+    })";
+    CHECK_FALSE(ParseInboundMessage(ackMissingShape).has_value());
+
+    // Verify EncodeReady always carries initial_hash_sha256.
+    const auto readyJson = EncodeReady(2, kTestLeaseId, 3, kTestHash);
+    CHECK(readyJson.find("\"initial_hash_sha256\"") != std::string::npos);
 
     // Reject unknown fields.
     const std::string badUnknown = R"({"type":"cursor_activated","lease_id":"550e8400-e29b-41d4-a716-446655440000","lease_epoch":1,"ttl_ms":5000,"extra":1})";
@@ -84,6 +118,17 @@ TEST_CASE("Cursor raw DEFLATE matches Mac COMPRESSION_ZLIB and blocks bombs", "[
     auto truncated = *compressed;
     truncated.pop_back();
     CHECK_FALSE(InflateRawDeflate(truncated, expected.size(), kMaxCursorDecompressedBytes).has_value());
+
+    // High-entropy raw DEFLATE payload slightly larger than 65,536 bytes must pass base64 decode
+    // under the compressed wire limit (67,500B), while InflateRawDeflate guards 65,536B output.
+    constexpr std::size_t kMaxCompressedBytes = (kMaxCursorDeflateBase64Chars / 4) * 3;
+    const std::size_t slightlyOverRaw = kMaxCursorDecompressedBytes + 5;
+    REQUIRE(slightlyOverRaw <= kMaxCompressedBytes);
+    const std::string b64OverRaw((slightlyOverRaw / 3) * 4, 'A');
+    const auto decodedOverRaw = DecodeBase64Strict(b64OverRaw, kMaxCompressedBytes);
+    REQUIRE(decodedOverRaw.has_value());
+    CHECK(decodedOverRaw->size() == slightlyOverRaw);
+    CHECK_FALSE(DecodeBase64Strict(b64OverRaw, kMaxCursorDecompressedBytes).has_value());
 }
 
 TEST_CASE("Cursor premultiplied bitmap math, DPI scaling, and AND mask", "[cursor]") {
@@ -100,6 +145,13 @@ TEST_CASE("Cursor premultiplied bitmap math, DPI scaling, and AND mask", "[curso
     CHECK(logicalSize.height == 80);
     CHECK(logicalSize.hotspot_x == 10);
     CHECK(logicalSize.hotspot_y == 10);
+
+    // Non-square cursor hitting maxDim (128) must scale uniformly to preserve aspect ratio.
+    const auto clampedMax = ComputeTargetCursorSize(28, 40, 5.0, 5.0, 1.0, 192, 64);
+    CHECK(clampedMax.width == 90);
+    CHECK(clampedMax.height == 128);
+    CHECK(clampedMax.hotspot_x == 16);
+    CHECK(clampedMax.hotspot_y == 16);
 
     // 2x2 RGBA premul: pixel(0,0) red opaque, pixel(1,0) transparent, pixel(0,1) semi-premul, pixel(1,1) blue opaque.
     const std::vector<std::uint8_t> src = {
@@ -192,6 +244,18 @@ TEST_CASE("Cursor 5-condition isolation rejects IBEAM, dock hover, and stale epo
     auto dockHover = base;
     dockHover.point_over_floating_dock = true;
     CHECK_FALSE(CanApplyLocalCursor(dockHover));
+
+    // FloatingDock holding foreground focus with visible Moonlight allows apply when pointer is over Moonlight.
+    auto dockFocused = base;
+    dockFocused.target_window_foreground = false;
+    dockFocused.dock_window_foreground = true;
+    dockFocused.target_window_visible = true;
+    CHECK(CanApplyLocalCursor(dockFocused));
+
+    // Hidden/minimized Moonlight with dock focused must be rejected.
+    auto dockFocusedHidden = dockFocused;
+    dockFocusedHidden.target_window_visible = false;
+    CHECK_FALSE(CanApplyLocalCursor(dockFocusedHidden));
 
     auto staleEpoch = base;
     staleEpoch.incoming_lease_epoch = 3;

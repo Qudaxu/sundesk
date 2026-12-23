@@ -111,23 +111,30 @@ CursorHandleSnapshot DescribeCursorHandle(HCURSOR cursor) {
     int w = 0, h = 0;
     std::vector<std::uint8_t> colorBytes;
     std::vector<std::uint8_t> maskBytes;
-    bool ok = false;
+    bool ok = (ii.hbmColor != nullptr || ii.hbmMask != nullptr);
+    bool haveDims = false;
     if (ii.hbmColor) {
-        ok = ReadDIBBytes(hdc, ii.hbmColor, w, h, colorBytes);
+        if (!ReadDIBBytes(hdc, ii.hbmColor, w, h, colorBytes)) {
+            ok = false;
+        } else {
+            haveDims = true;
+        }
     }
-    if (ii.hbmMask) {
+    if (ok && ii.hbmMask) {
         int mw = 0, mh = 0;
-        if (ReadDIBBytes(hdc, ii.hbmMask, mw, mh, maskBytes) && !ok) {
+        if (!ReadDIBBytes(hdc, ii.hbmMask, mw, mh, maskBytes)) {
+            ok = false;
+        } else if (!haveDims) {
             w = mw;
             h = mh;
-            ok = true;
+            haveDims = true;
         }
     }
     ::ReleaseDC(nullptr, hdc);
     if (ii.hbmMask) ::DeleteObject(ii.hbmMask);
     if (ii.hbmColor) ::DeleteObject(ii.hbmColor);
 
-    if (!ok || w <= 0 || h <= 0) return snap;
+    if (!ok || !haveDims || w <= 0 || h <= 0) return snap;
     snap.valid = true;
     snap.width = w;
     snap.height = h;

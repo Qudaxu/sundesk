@@ -136,7 +136,7 @@ public struct CursorPrepareAck: Codable, Equatable, Sendable {
     public let sessionEpoch: Int
     public let ttlMs: Int
     public let dockEdgeWarning: Bool
-    public let initialShape: CursorShapeUpdate?
+    public let initialShape: CursorShapeUpdate
 
     enum CodingKeys: String, CodingKey {
         case type
@@ -156,7 +156,7 @@ public struct CursorPrepareAck: Codable, Equatable, Sendable {
         sessionEpoch: Int,
         ttlMs: Int,
         dockEdgeWarning: Bool,
-        initialShape: CursorShapeUpdate?
+        initialShape: CursorShapeUpdate
     ) {
         self.type = "cursor_prepare_ack"
         self.reqSeq = reqSeq
@@ -174,7 +174,7 @@ public struct CursorReady: Codable, Equatable, Sendable {
     public let reqSeq: Int
     public let leaseId: String
     public let leaseEpoch: Int
-    public let initialHashSHA256: String?
+    public let initialHashSHA256: String
 
     enum CodingKeys: String, CodingKey {
         case type
@@ -182,6 +182,20 @@ public struct CursorReady: Codable, Equatable, Sendable {
         case leaseId = "lease_id"
         case leaseEpoch = "lease_epoch"
         case initialHashSHA256 = "initial_hash_sha256"
+    }
+
+    public init(
+        type: String = "cursor_ready",
+        reqSeq: Int,
+        leaseId: String,
+        leaseEpoch: Int,
+        initialHashSHA256: String
+    ) {
+        self.type = type
+        self.reqSeq = reqSeq
+        self.leaseId = leaseId
+        self.leaseEpoch = leaseEpoch
+        self.initialHashSHA256 = initialHashSHA256
     }
 }
 
@@ -387,7 +401,7 @@ public enum CursorWSInboundMessage: Equatable, Sendable {
             _ = try requirePositiveInt("req_seq")
             _ = try requireUUID("lease_id")
             _ = try requirePositiveInt("lease_epoch")
-            if let h = msg.initialHashSHA256, !SyncValidation.isValidLowercaseSHA256(h) {
+            guard SyncValidation.isValidLowercaseSHA256(msg.initialHashSHA256) else {
                 throw SyncProtocolError(code: .protoBadRequest, message: "Invalid initial_hash_sha256.")
             }
             return .ready(msg)

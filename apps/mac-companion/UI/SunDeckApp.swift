@@ -248,6 +248,7 @@ final class SunDeckAppDelegate: NSObject, NSApplicationDelegate {
                 if (self.hadActiveVirtualDisplay && !hasActiveVirtualDisplay) ||
                     (self.hadActiveVirtualDisplay && snapshot.sessionEpoch != self.lastVirtualDisplaySessionEpoch) {
                     self.inputInterceptor?.flushSyntheticKeys(reason: "session_ended")
+                    self.syncServer?.retireCursorAuthorityForEndedDisplaySession()
                     self.localCursorController?.handleContextInvalidated(reason: .sessionEnded)
                 }
                 if !hasActiveVirtualDisplay || snapshot.activeDisplayId != self.model.displayState.activeDisplayId {

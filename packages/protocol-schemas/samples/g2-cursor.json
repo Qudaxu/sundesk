@@ -182,5 +182,30 @@
       "lease_epoch": 1,
       "reason": "client_released"
     }
+  },
+  {
+    "name": "invalid cursor_prepare_ack missing initial_shape",
+    "schema": "g2/cursor.schema.json#/$defs/CursorWsEnvelope",
+    "valid": false,
+    "payload": {
+      "type": "cursor_prepare_ack",
+      "req_seq": 1,
+      "lease_id": "22222222-2222-4222-8222-222222222222",
+      "lease_epoch": 1,
+      "session_epoch": 3,
+      "ttl_ms": 5000,
+      "dock_edge_warning": true
+    }
+  },
+  {
+    "name": "invalid cursor_ready missing initial_hash_sha256",
+    "schema": "g2/cursor.schema.json#/$defs/CursorWsEnvelope",
+    "valid": false,
+    "payload": {
+      "type": "cursor_ready",
+      "req_seq": 2,
+      "lease_id": "22222222-2222-4222-8222-222222222222",
+      "lease_epoch": 1
+    }
   }
 ]

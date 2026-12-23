@@ -10,6 +10,8 @@ struct IsolationInputs {
     bool lease_active = false;
     bool helper_ready = false;
     bool target_window_foreground = false;
+    bool dock_window_foreground = false;
+    bool target_window_visible = true;
     bool cursor_showing = false;
     /// True when the active cursor belongs to the default arrow slot (or our currently swapped arrow).
     /// Must be FALSE when Windows/Moonlight is showing IDC_IBEAM / other non-arrow cursor before swap.

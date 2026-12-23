@@ -254,6 +254,7 @@ public final class SyncServer: @unchecked Sendable {
     private struct SessionResult {
         let connectionId: UUID
         var state: SessionState
+        var cursorAuthorityRetired: Bool = false
     }
 
     // Accessed on the network queue. Keep recent results for reconnect queries.
@@ -618,6 +619,19 @@ public final class SyncServer: @unchecked Sendable {
         }
     }
 
+    public func retireCursorAuthorityForEndedDisplaySession() {
+        let work = {
+            for index in self.sessionResults.indices where self.sessionResults[index].state.status == .confirmed {
+                self.sessionResults[index].cursorAuthorityRetired = true
+            }
+        }
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            work()
+        } else {
+            queue.async(execute: work)
+        }
+    }
+
     public func confirmedControlBinding(clientId: String, sessionId: String) -> ConfirmedControlBinding? {
         var result: ConfirmedControlBinding?
         let work = {
@@ -625,6 +639,7 @@ public final class SyncServer: @unchecked Sendable {
                   self.currentLicenseInfo().tier != "expired",
                   let entry = self.sessionResults.first(where: {
                       $0.state.status == .confirmed &&
+                      !$0.cursorAuthorityRetired &&
                       $0.state.identity.clientId.caseInsensitiveCompare(clientId) == .orderedSame &&
                       $0.state.identity.sessionId.caseInsensitiveCompare(sessionId) == .orderedSame
                   }) else {
@@ -1388,7 +1403,7 @@ public final class SyncServer: @unchecked Sendable {
     private func sweepAndPingWebSockets() {
         let now = Date()
         lock.lock()
-        let wsSessions = connections.values.filter { $0.isControlWebSocketActive }
+        let wsSessions = connections.values.filter { $0.isControlWebSocketActive || $0.isCursorWebSocketActive }
         lock.unlock()
 
         for session in wsSessions {
