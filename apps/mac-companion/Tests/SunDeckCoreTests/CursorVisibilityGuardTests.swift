@@ -229,4 +229,74 @@ final class CursorVisibilityGuardTests: XCTestCase {
             .hide
         ])
     }
+
+    func testDisableMidBounceStillReturnsCursorWithoutActivatingOverlay() {
+        let visibility = MockVisibilityChecker(responses: [false, false])
+        let bouncer = MockDockBouncePerformer()
+        let overlay = MockOverlayController()
+        let clock = MockClock(100.0)
+        let dockPt = CGPoint(x: 960, y: 1068)
+        var capturedWork: (@Sendable () -> Void)?
+
+        let guardObj = CursorVisibilityGuard(
+            enabled: true,
+            visibilityChecker: visibility,
+            dockBouncePerformer: bouncer,
+            overlayController: overlay,
+            dockPointProvider: { dockPt },
+            clock: { clock.current() },
+            cooldownSeconds: 0.08,
+            bounceDelaySeconds: 0.02,
+            scheduler: { work in capturedWork = work }
+        )
+
+        guardObj.handleMouseMove(location: CGPoint(x: 400, y: 300))
+        let exp = expectation(description: "bounce completes")
+        DispatchQueue.global().async {
+            capturedWork?()
+            exp.fulfill()
+        }
+        // Disable during the 20ms sleep without physical takeover
+        Thread.sleep(forTimeInterval: 0.005)
+        guardObj.setEnabled(false)
+        wait(for: [exp], timeout: 1.0)
+
+        XCTAssertEqual(bouncer.moves, [dockPt, CGPoint(x: 400, y: 300)])
+        XCTAssertTrue(overlay.events.isEmpty)
+    }
+
+    func testPhysicalTakeoverMidBounceAbortsReturnAndDropsOverlay() {
+        let visibility = MockVisibilityChecker(responses: [false, false])
+        let bouncer = MockDockBouncePerformer()
+        let overlay = MockOverlayController()
+        let clock = MockClock(100.0)
+        let dockPt = CGPoint(x: 960, y: 1068)
+        var capturedWork: (@Sendable () -> Void)?
+
+        let guardObj = CursorVisibilityGuard(
+            enabled: true,
+            visibilityChecker: visibility,
+            dockBouncePerformer: bouncer,
+            overlayController: overlay,
+            dockPointProvider: { dockPt },
+            clock: { clock.current() },
+            cooldownSeconds: 0.08,
+            bounceDelaySeconds: 0.03,
+            scheduler: { work in capturedWork = work }
+        )
+
+        guardObj.handleMouseMove(location: CGPoint(x: 400, y: 300))
+        let exp = expectation(description: "bounce completes")
+        DispatchQueue.global().async {
+            capturedWork?()
+            exp.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.005)
+        guardObj.notifyPhysicalInput()
+        wait(for: [exp], timeout: 1.0)
+
+        // Must NOT warp back to remote (400, 300) once local physical input took over!
+        XCTAssertEqual(bouncer.moves, [dockPt])
+        XCTAssertTrue(overlay.events.isEmpty)
+    }
 }

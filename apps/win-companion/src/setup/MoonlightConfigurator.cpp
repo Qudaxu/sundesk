@@ -386,7 +386,20 @@ MonitorMetrics MoonlightConfigurator::ReadPrimaryMonitorMetrics() {
     if (::EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) {
         if (dm.dmPelsWidth >= 640) metrics.width = static_cast<int>(dm.dmPelsWidth);
         if (dm.dmPelsHeight >= 480) metrics.height = static_cast<int>(dm.dmPelsHeight);
-        if (dm.dmDisplayFrequency >= 30) metrics.refresh_hz = static_cast<int>(dm.dmDisplayFrequency);
+        if (dm.dmDisplayFrequency >= 30) {
+            metrics.refresh_hz = static_cast<int>(dm.dmDisplayFrequency);
+            metrics.max_refresh_hz = metrics.refresh_hz;
+        }
+    }
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    for (DWORD i = 0; ::EnumDisplaySettingsW(nullptr, i, &mode); ++i) {
+        if (mode.dmPelsWidth == static_cast<DWORD>(metrics.width) &&
+            mode.dmPelsHeight == static_cast<DWORD>(metrics.height) &&
+            mode.dmDisplayFrequency >= 30 &&
+            static_cast<int>(mode.dmDisplayFrequency) > metrics.max_refresh_hz) {
+            metrics.max_refresh_hz = static_cast<int>(mode.dmDisplayFrequency);
+        }
     }
     return metrics;
 }

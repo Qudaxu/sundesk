@@ -60,6 +60,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
     private var tapRunning = false
     private var accessibilityTrusted = false
     private var trialSuspended = false
+    private var cursorGuardSuppressedForLocalCursor = false
     private var lastError: String?
 
     private let lifecycleLock = NSLock()
@@ -79,6 +80,10 @@ public final class MacInputInterceptor: @unchecked Sendable {
 
     public var onRemoteHotkey: (@Sendable (MacHotkeyEvent) -> Void)?
     public var onStateChange: (@Sendable (MacInputStateSnapshot) -> Void)?
+    public var onPhysicalInputObserved: (@Sendable () -> Void)?
+    public var onSunshineMouseActivity: (@Sendable (CGPoint) -> Void)?
+    public var onSunshineKeyActivity: (@Sendable () -> Void)?
+    internal var syntheticEventPosterForTesting: (([SyntheticMacKeyEvent], UInt64) -> Void)?
 
     public init(
         logger: StructuredLogger,
@@ -174,8 +179,9 @@ public final class MacInputInterceptor: @unchecked Sendable {
                         self.stateLock.lock()
                         self.tapRunning = true
                         self.lastError = nil
-                        self.cursorGuard.setEnabled(self.engine.config.cursorGuardEnabled)
+                        let effectiveGuard = self.engine.config.cursorGuardEnabled && !self.cursorGuardSuppressedForLocalCursor
                         self.stateLock.unlock()
+                        self.cursorGuard.setEnabled(effectiveGuard)
                         startSem.signal()
                     },
                     {
@@ -365,18 +371,50 @@ public final class MacInputInterceptor: @unchecked Sendable {
     }
 
     public func setCursorGuard(_ enabled: Bool) {
+        var released: [SyntheticMacKeyEvent] = []
+        var cfg: MacKeymapConfig?
+        var effectiveGuard = false
+
         stateLock.lock()
-        var cfg = engine.config
-        cfg.cursorGuardEnabled = enabled
-        _ = engine.updateConfig(cfg)
+        var updated = engine.config
+        updated.cursorGuardEnabled = enabled
+        released = engine.updateConfig(updated)
+        cfg = updated
+        effectiveGuard = updated.cursorGuardEnabled && !cursorGuardSuppressedForLocalCursor
         stateLock.unlock()
 
-        cursorGuard.setEnabled(enabled)
-        persistConfigAsync(cfg)
+        if !released.isEmpty {
+            postSyntheticEvents(released, preservingNonModifierBitsFrom: 0)
+        }
+        cursorGuard.setEnabled(effectiveGuard)
+        if let cfg {
+            persistConfigAsync(cfg)
+        }
         logger.info("input.cursor_guard_changed", "Remote cursor visibility guard updated.", fields: [
             "enabled": .bool(enabled)
         ])
         notifyStateChange()
+    }
+
+    /// Runtime-only suppression used while 0ms local hardware cursor sync owns host hiding.
+    /// Never modifies `engine.config.cursorGuardEnabled` and never persists to disk.
+    public func setCursorGuardSuppressedForLocalCursor(_ suppressed: Bool) {
+        stateLock.lock()
+        cursorGuardSuppressedForLocalCursor = suppressed
+        let effectiveGuard = engine.config.cursorGuardEnabled && !suppressed
+        stateLock.unlock()
+
+        cursorGuard.setEnabled(effectiveGuard)
+        logger.info("input.cursor_guard_runtime_suppression", "Updated runtime cursor guard suppression.", fields: [
+            "suppressed": .bool(suppressed),
+            "effective_enabled": .bool(effectiveGuard)
+        ])
+    }
+
+    public var isCursorGuardEffectivelyEnabled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return engine.config.cursorGuardEnabled && !cursorGuardSuppressedForLocalCursor
     }
 
     public func setInterceptAltTab(_ enabled: Bool) {
@@ -419,7 +457,12 @@ public final class MacInputInterceptor: @unchecked Sendable {
             (1 << CGEventType.leftMouseUp.rawValue) |
             (1 << CGEventType.rightMouseDown.rawValue) |
             (1 << CGEventType.rightMouseUp.rawValue) |
-            (1 << CGEventType.leftMouseDragged.rawValue)
+            (1 << CGEventType.leftMouseDragged.rawValue) |
+            (1 << CGEventType.rightMouseDragged.rawValue) |
+            (1 << CGEventType.otherMouseDown.rawValue) |
+            (1 << CGEventType.otherMouseUp.rawValue) |
+            (1 << CGEventType.otherMouseDragged.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
 
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else {
@@ -459,8 +502,9 @@ public final class MacInputInterceptor: @unchecked Sendable {
         stateLock.lock()
         tapRunning = true
         lastError = nil
-        cursorGuard.setEnabled(engine.config.cursorGuardEnabled)
+        let effectiveGuard = engine.config.cursorGuardEnabled && !cursorGuardSuppressedForLocalCursor
         stateLock.unlock()
+        cursorGuard.setEnabled(effectiveGuard)
 
         logger.info("input.tap_started", "B2 CGEventTap started on session event stream.", fields: [
             "mode": .string(currentSnapshot().activeMode.rawValue),
@@ -500,27 +544,49 @@ public final class MacInputInterceptor: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        // Strict isolation: only intercept events injected by Sunshine
+        // Strict isolation: only intercept events injected by Sunshine.
+        // Observe (read-only, pass-through) local physical input (pid == 0) so
+        // CursorVisibilityGuard and LocalCursorHostController can yield immediately.
         let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
         guard processTracker.isSunshine(pid: pid) else {
+            if pid == 0 {
+                cursorGuard.notifyPhysicalInput()
+                onPhysicalInputObserved?()
+            }
             return Unmanaged.passUnretained(event)
         }
 
         switch type {
         case .leftMouseDown:
             cursorGuard.handleMouseButton(button: 0, down: true)
+            onSunshineMouseActivity?(event.location)
             return Unmanaged.passUnretained(event)
         case .leftMouseUp:
             cursorGuard.handleMouseButton(button: 0, down: false)
+            onSunshineMouseActivity?(event.location)
             return Unmanaged.passUnretained(event)
         case .rightMouseDown:
             cursorGuard.handleMouseButton(button: 1, down: true)
+            onSunshineMouseActivity?(event.location)
             return Unmanaged.passUnretained(event)
         case .rightMouseUp:
             cursorGuard.handleMouseButton(button: 1, down: false)
+            onSunshineMouseActivity?(event.location)
             return Unmanaged.passUnretained(event)
-        case .mouseMoved, .leftMouseDragged:
+        case .otherMouseDown:
+            cursorGuard.handleMouseButton(button: 2, down: true)
+            onSunshineMouseActivity?(event.location)
+            return Unmanaged.passUnretained(event)
+        case .otherMouseUp:
+            cursorGuard.handleMouseButton(button: 2, down: false)
+            onSunshineMouseActivity?(event.location)
+            return Unmanaged.passUnretained(event)
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             cursorGuard.handleMouseMove(location: event.location)
+            onSunshineMouseActivity?(event.location)
+            return Unmanaged.passUnretained(event)
+        case .scrollWheel:
+            onSunshineMouseActivity?(event.location)
             return Unmanaged.passUnretained(event)
         case .keyDown, .keyUp, .flagsChanged:
             break
@@ -530,6 +596,7 @@ public final class MacInputInterceptor: @unchecked Sendable {
 
         if type == .keyDown {
             cursorGuard.handleKeyDown()
+            onSunshineKeyActivity?()
         }
 
         let kind: MacKeyEventKind
@@ -593,6 +660,10 @@ public final class MacInputInterceptor: @unchecked Sendable {
         _ events: [SyntheticMacKeyEvent],
         preservingNonModifierBitsFrom rawFlags: UInt64
     ) {
+        if let poster = syntheticEventPosterForTesting {
+            poster(events, rawFlags)
+            return
+        }
         for ev in events {
             let cgEvent: CGEvent?
             switch ev.kind {

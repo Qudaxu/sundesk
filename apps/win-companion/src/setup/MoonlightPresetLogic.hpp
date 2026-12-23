@@ -29,6 +29,7 @@ struct MonitorMetrics {
     int width = 1920;
     int height = 1080;
     int refresh_hz = 60;
+    int max_refresh_hz = 60;
 };
 
 struct GpuDecodeCapability {

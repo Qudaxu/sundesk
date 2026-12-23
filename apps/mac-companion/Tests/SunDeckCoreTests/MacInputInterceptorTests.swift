@@ -297,4 +297,109 @@ final class MacInputInterceptorTests: XCTestCase {
         })
         XCTAssertFalse(invokedOnNil)
     }
+
+    func testSetCursorGuardEmitsReleasedSyntheticKeys() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-interceptor-release-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let interceptor = MacInputInterceptor(
+            logger: StructuredLogger(logFileURL: tmpDir.appendingPathComponent("input.log")),
+            store: MacInputPreferencesStore(fileURL: tmpDir.appendingPathComponent("input.json")),
+            processTracker: SunshineProcessTracker(processNameResolver: { $0 == 777 ? "sunshine" : nil })
+        )
+        let postedCount = AtomicIntBox()
+        interceptor.syntheticEventPosterForTesting = { events, _ in
+            if !events.isEmpty {
+                postedCount.increment()
+            }
+        }
+
+        // Hold LCtrl + C so the engine has an active rewritten Command chord (NX_DEVICELCTLKEYMASK = 0x0001)
+        let ctrlDown = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: MacVirtualKey.leftControl, keyDown: true))
+        ctrlDown.type = .flagsChanged
+        ctrlDown.flags = [.maskControl, CGEventFlags(rawValue: 0x0001)]
+        ctrlDown.setIntegerValueField(.eventSourceUnixProcessID, value: 777)
+        _ = interceptor.handleCGEvent(type: .flagsChanged, event: ctrlDown)
+
+        let cDown = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: MacVirtualKey.c, keyDown: true))
+        cDown.flags = [.maskControl, CGEventFlags(rawValue: 0x0001)]
+        cDown.setIntegerValueField(.eventSourceUnixProcessID, value: 777)
+        _ = interceptor.handleCGEvent(type: .keyDown, event: cDown)
+        let beforeCount = postedCount.value
+
+        // Calling setCursorGuard(false) must flush held synthetic keys instead of discarding them
+        interceptor.setCursorGuard(false)
+        XCTAssertGreaterThan(postedCount.value, beforeCount)
+    }
+
+    func testRuntimeCursorGuardSuppressionDoesNotPersistOrLosePreference() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-interceptor-suppress-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let prefsURL = tmpDir.appendingPathComponent("input.json")
+        let store = MacInputPreferencesStore(fileURL: prefsURL)
+        let trusted = AtomicBoolBox(true)
+        let interceptor = MacInputInterceptor(
+            logger: StructuredLogger(logFileURL: tmpDir.appendingPathComponent("input.log")),
+            store: store,
+            processTracker: SunshineProcessTracker(processNameResolver: { $0 == 777 ? "sunshine" : nil }),
+            accessibilityTrustedProvider: { trusted.value },
+            permissionPollInterval: 0.05
+        )
+        interceptor.tapLoopRunnerForTesting = { markRunning, waitForStop in
+            markRunning()
+            waitForStop()
+            return true
+        }
+
+        XCTAssertTrue(interceptor.currentSnapshot().cursorGuardEnabled)
+        XCTAssertTrue(interceptor.isCursorGuardEffectivelyEnabled)
+
+        interceptor.setCursorGuardSuppressedForLocalCursor(true)
+        XCTAssertTrue(interceptor.currentSnapshot().cursorGuardEnabled)
+        XCTAssertFalse(interceptor.isCursorGuardEffectivelyEnabled)
+
+        // Starting/restarting the tap must preserve runtime suppression
+        XCTAssertTrue(interceptor.start())
+        XCTAssertFalse(interceptor.isCursorGuardEffectivelyEnabled)
+        XCTAssertTrue(interceptor.currentSnapshot().cursorGuardEnabled)
+        XCTAssertTrue(store.load().cursorGuardEnabled)
+
+        interceptor.setCursorGuardSuppressedForLocalCursor(false)
+        XCTAssertTrue(interceptor.isCursorGuardEffectivelyEnabled)
+        interceptor.stop()
+    }
+
+    func testPhysicalInputCallbackFiresForScrollWheelAndMouse() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sundeck-interceptor-phys-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let interceptor = MacInputInterceptor(
+            logger: StructuredLogger(logFileURL: tmpDir.appendingPathComponent("input.log")),
+            store: MacInputPreferencesStore(fileURL: tmpDir.appendingPathComponent("input.json")),
+            processTracker: SunshineProcessTracker(processNameResolver: { $0 == 777 ? "sunshine" : nil })
+        )
+        let physCount = AtomicIntBox()
+        let sunshineCount = AtomicIntBox()
+        interceptor.onPhysicalInputObserved = { physCount.increment() }
+        interceptor.onSunshineMouseActivity = { _ in sunshineCount.increment() }
+
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 3, wheel2: 0, wheel3: 0))
+        scroll.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        XCTAssertNotNil(interceptor.handleCGEvent(type: .scrollWheel, event: scroll))
+        XCTAssertEqual(physCount.value, 1)
+        XCTAssertEqual(sunshineCount.value, 0)
+
+        let remoteScroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -2, wheel2: 0, wheel3: 0))
+        remoteScroll.setIntegerValueField(.eventSourceUnixProcessID, value: 777)
+        XCTAssertNotNil(interceptor.handleCGEvent(type: .scrollWheel, event: remoteScroll))
+        XCTAssertEqual(physCount.value, 1)
+        XCTAssertEqual(sunshineCount.value, 1)
+    }
 }

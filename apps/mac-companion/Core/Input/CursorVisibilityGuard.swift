@@ -66,16 +66,30 @@ public final class LiveDockBouncePerformer: DockBouncePerforming, @unchecked Sen
 public final class LiveCursorOverlayController: CursorOverlayControlling, @unchecked Sendable {
     private var panel: NSPanel?
     private var isVisible = false
+    private let stateLock = NSLock()
+    private var showToken: UInt64 = 0
 
     public init() {}
 
     public func show(at point: CGPoint) {
+        stateLock.lock()
+        showToken &+= 1
+        let token = showToken
+        stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
-            self?.showOnMain(at: point)
+            guard let self else { return }
+            self.stateLock.lock()
+            let valid = (self.showToken == token)
+            self.stateLock.unlock()
+            guard valid else { return }
+            self.showOnMain(at: point)
         }
     }
 
     public func hide() {
+        stateLock.lock()
+        showToken &+= 1
+        stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.hideOnMain()
         }
@@ -176,6 +190,8 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
     private var isBounceInFlight = false
     private var latestLocation: CGPoint = .zero
     private var overlayActive = false
+    private var generation: UInt64 = 0
+    private var physicalTakeover = false
 
     public init(
         enabled: Bool = true,
@@ -215,8 +231,32 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
     public func setEnabled(_ value: Bool) {
         var shouldHide = false
         lock.lock()
+        let changed = (enabled != value)
         enabled = value
-        if !value && overlayActive {
+        if !value {
+            if changed {
+                generation &+= 1
+            }
+            if overlayActive {
+                overlayActive = false
+                shouldHide = true
+            }
+        }
+        lock.unlock()
+        if shouldHide {
+            overlayController.hide()
+        }
+    }
+
+    /// Signals that local physical input took over the pointer.
+    /// Increments generation to drop stale E3 dispatches and aborts any
+    /// in-flight E2 Dock bounce return so the user's physical pointer is never stolen.
+    public func notifyPhysicalInput() {
+        var shouldHide = false
+        lock.lock()
+        physicalTakeover = true
+        generation &+= 1
+        if overlayActive {
             overlayActive = false
             shouldHide = true
         }
@@ -260,8 +300,10 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         let visible = visibilityChecker.isCursorVisible()
         let now = clock()
         var action: MoveAction = .none
+        var bounceGen: UInt64 = 0
 
         lock.lock()
+        physicalTakeover = false
         latestLocation = location
         if !enabled {
             if overlayActive {
@@ -281,6 +323,7 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
             } else if now - lastWakeTime >= cooldownSeconds {
                 lastWakeTime = now
                 isBounceInFlight = true
+                bounceGen = generation
                 action = .startBounce(dockPointProvider())
             } else if overlayActive {
                 action = .updateOverlay(location)
@@ -296,8 +339,9 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         case .updateOverlay(let point):
             overlayController.show(at: point)
         case .startBounce(let dockPoint):
+            let capturedGen = bounceGen
             scheduler { [weak self] in
-                self?.performBounce(to: dockPoint)
+                self?.performBounce(to: dockPoint, generation: capturedGen)
             }
         }
     }
@@ -306,6 +350,7 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         var shouldHide = false
         lock.lock()
         enabled = false
+        generation &+= 1
         pressedButtons.removeAll()
         if overlayActive {
             overlayActive = false
@@ -317,14 +362,14 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         }
     }
 
-    private func performBounce(to dockPoint: CGPoint) {
+    private func performBounce(to dockPoint: CGPoint, generation bounceGen: UInt64) {
         lock.lock()
-        let stillEnabled = enabled
-        lock.unlock()
-        guard stillEnabled else {
-            lock.lock()
+        let canStart = enabled && !physicalTakeover && generation == bounceGen && pressedButtons.isEmpty
+        if !canStart {
             isBounceInFlight = false
-            lock.unlock()
+        }
+        lock.unlock()
+        guard canStart else {
             return
         }
 
@@ -335,11 +380,30 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
 
         lock.lock()
         let returnPoint = latestLocation
-        let activeAfterSleep = enabled
+        // If merely disabled/suppressed without physical takeover and no mouse button is held,
+        // still return the cursor so it is never stranded on the Dock.
+        // If physical input took over, abort return immediately so we never steal the user's pointer.
+        let shouldReturn = !physicalTakeover && pressedButtons.isEmpty
+        let stillActiveForFallback = enabled && !physicalTakeover && generation == bounceGen
         lock.unlock()
 
-        if activeAfterSleep {
+        if shouldReturn {
             dockBouncePerformer.moveCursor(to: returnPoint)
+        }
+
+        guard stillActiveForFallback else {
+            lock.lock()
+            isBounceInFlight = false
+            var hideOverlayNow = false
+            if overlayActive {
+                overlayActive = false
+                hideOverlayNow = true
+            }
+            lock.unlock()
+            if hideOverlayNow {
+                overlayController.hide()
+            }
+            return
         }
 
         let visibleAfter = visibilityChecker.isCursorVisible()
@@ -348,7 +412,8 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
 
         lock.lock()
         isBounceInFlight = false
-        if enabled && visibleAfter == false {
+        let validAfterCheck = enabled && !physicalTakeover && generation == bounceGen
+        if validAfterCheck && visibleAfter == false {
             overlayActive = true
             showFallback = true
         } else if overlayActive {
@@ -358,7 +423,12 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         lock.unlock()
 
         if showFallback {
-            overlayController.show(at: returnPoint)
+            lock.lock()
+            let stillValid = enabled && !physicalTakeover && generation == bounceGen && overlayActive
+            lock.unlock()
+            if stillValid {
+                overlayController.show(at: returnPoint)
+            }
         } else if hideFallback {
             overlayController.hide()
         }
