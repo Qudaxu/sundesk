@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -160,6 +161,38 @@ PipeReadStatus ReadExactOverlapped(HANDLE pipe, void* data, DWORD size, HANDLE c
     return PipeReadStatus::Ok;
 }
 
+std::filesystem::path SwappedFlagPath() {
+    wchar_t base[MAX_PATH] = {};
+    if (::GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) == 0) {
+        return std::filesystem::path(L"C:\\SunDeck\\cursor_swapped.flag");
+    }
+    return std::filesystem::path(base) / L"SunDeck" / L"cursor_swapped.flag";
+}
+
+bool HasSwappedFlag() {
+    std::error_code ec;
+    return std::filesystem::exists(SwappedFlagPath(), ec) && !ec;
+}
+
+void WriteSwappedFlag() {
+    const auto path = SwappedFlagPath();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        const char marker[] = "1";
+        DWORD written = 0;
+        (void)::WriteFile(h, marker, 1, &written, nullptr);
+        ::FlushFileBuffers(h);
+        ::CloseHandle(h);
+    }
+}
+
+void ClearSwappedFlag() {
+    const auto path = SwappedFlagPath();
+    ::DeleteFileW(path.c_str());
+}
+
 struct CachedCursorEntry {
     HCURSOR master = nullptr;
     std::string fingerprint;
@@ -177,11 +210,17 @@ public:
                   e.master = nullptr;
               }
           }) {
+        // Recover from a prior hard kill before capturing savedOrigArrow_, so a leftover
+        // Mac cursor in OCR_NORMAL can never poison our original Windows arrow backup.
+        if (HasSwappedFlag()) {
+            (void)::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+            ClearSwappedFlag();
+        }
         RefreshOriginalArrow();
     }
 
     ~HelperState() {
-        RestoreLockedIfSwapped();
+        RestoreOrSystemResetLocked();
         cache_.Clear();
         if (savedOrigArrow_) {
             ::DestroyIcon(savedOrigArrow_);
@@ -206,7 +245,7 @@ public:
                 std::lock_guard lock(mutex_);
                 leaseActive_ = false;
                 lastAppliedCacheKey_.clear();
-                RestoreLockedIfSwapped();
+                RestoreOrSystemResetLocked();
             }
             shouldExit_.store(true);
             return {{"ok", true}, {"op", "shutdown"}};
@@ -277,11 +316,19 @@ public:
                 if (CachedCursorEntry* entry = cache_.Find(lastAppliedCacheKey_);
                     entry && entry->master && !entry->fingerprint.empty()) {
                     if (HCURSOR copy = ::CopyIcon(entry->master)) {
+                        const bool wasSwapped = isSwapped_;
+                        if (!wasSwapped) WriteSwappedFlag();
                         if (::SetSystemCursor(copy, OCR_NORMAL)) {
-                            isSwapped_ = true;
-                            lastAppliedFingerprint_ = entry->fingerprint;
+                            const auto applied = sundeck::cursor::DescribeCursorHandle(::LoadCursorW(nullptr, IDC_ARROW));
+                            if (applied.valid && !applied.fingerprint_sha256.empty()) {
+                                isSwapped_ = true;
+                                lastAppliedFingerprint_ = applied.fingerprint_sha256;
+                            } else {
+                                RestoreDirectFallbackLocked();
+                            }
                         } else {
                             ::DestroyIcon(copy);
+                            if (!wasSwapped) ClearSwappedFlag();
                         }
                     }
                 }
@@ -297,7 +344,7 @@ public:
         std::lock_guard lock(mutex_);
         leaseActive_ = false;
         lastAppliedCacheKey_.clear();
-        RestoreLockedIfSwapped();
+        RestoreOrSystemResetLocked();
         shouldExit_.store(true);
     }
 
@@ -366,8 +413,39 @@ private:
 
     enum class RestoreOutcome { NotSwapped, Restored, UserChangedTheme, RetryableFailure };
 
+    void RestoreDirectFallbackLocked() {
+        bool restored = false;
+        if (savedOrigArrow_) {
+            if (HCURSOR copy = ::CopyIcon(savedOrigArrow_)) {
+                if (::SetSystemCursor(copy, OCR_NORMAL)) {
+                    restored = true;
+                } else {
+                    ::DestroyIcon(copy);
+                }
+            }
+        }
+        if (!restored) {
+            (void)::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+        }
+        isSwapped_ = false;
+        lastAppliedFingerprint_.clear();
+        ClearSwappedFlag();
+    }
+
+    void RestoreOrSystemResetLocked() {
+        if (RestoreLockedIfSwapped() == RestoreOutcome::RetryableFailure) {
+            (void)::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+            isSwapped_ = false;
+            lastAppliedFingerprint_.clear();
+            ClearSwappedFlag();
+        }
+    }
+
     RestoreOutcome RestoreLockedIfSwapped() {
-        if (!isSwapped_) return RestoreOutcome::NotSwapped;
+        if (!isSwapped_) {
+            ClearSwappedFlag();
+            return RestoreOutcome::NotSwapped;
+        }
         if (!savedOrigArrow_) {
             return RestoreOutcome::RetryableFailure;
         }
@@ -380,6 +458,7 @@ private:
             isSwapped_ = false;
             lastAppliedFingerprint_.clear();
             lastAppliedCacheKey_.clear();
+            ClearSwappedFlag();
             RefreshOriginalArrow();
             cache_.Clear();
             return RestoreOutcome::UserChangedTheme;
@@ -394,6 +473,7 @@ private:
         }
         isSwapped_ = false;
         lastAppliedFingerprint_.clear();
+        ClearSwappedFlag();
         return RestoreOutcome::Restored;
     }
 
@@ -487,12 +567,23 @@ private:
         }
         HCURSOR copy = ::CopyIcon(entry->master);
         if (!copy) return {{"ok", false}, {"error", "copy_icon_failed"}};
+        const bool wasSwapped = isSwapped_;
+        if (!wasSwapped) WriteSwappedFlag();
         if (!::SetSystemCursor(copy, OCR_NORMAL)) {
             ::DestroyIcon(copy);
+            if (!wasSwapped) ClearSwappedFlag();
             return {{"ok", false}, {"error", "set_system_cursor_failed"}};
         }
+        // Record the post-SetSystemCursor fingerprint because Windows may normalize non-standard
+        // cursor dimensions/bitmaps inside OCR_NORMAL; using master's pre-apply fingerprint caused
+        // RestoreLockedIfSwapped() to misclassify our own cursor as a user theme change.
+        const auto applied = sundeck::cursor::DescribeCursorHandle(::LoadCursorW(nullptr, IDC_ARROW));
+        if (!applied.valid || applied.fingerprint_sha256.empty()) {
+            RestoreDirectFallbackLocked();
+            return {{"ok", false}, {"error", "applied_fingerprint_failed"}};
+        }
         isSwapped_ = true;
-        lastAppliedFingerprint_ = entry->fingerprint;
+        lastAppliedFingerprint_ = applied.fingerprint_sha256;
         lastAppliedCacheKey_ = cacheKey;
         return {{"ok", true}, {"swapped", true}, {"hash_sha256", hash}};
     }
