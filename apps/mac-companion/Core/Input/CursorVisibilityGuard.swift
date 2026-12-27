@@ -184,6 +184,11 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
     private let scheduler: (@escaping @Sendable () -> Void) -> Void
 
     private let lock = NSLock()
+    /// Serializes all `overlayController.show`/`hide` dispatches so a late `show`
+    /// decided before `setEnabled(false)` / `notifyPhysicalInput()` / `handleKeyDown()`
+    /// can never outrace `hide()` and resurrect a stale E3 cursor panel.
+    /// Lock ordering invariant: always acquire `overlayDispatchLock` before `lock`.
+    private let overlayDispatchLock = NSLock()
     private var enabled: Bool
     private var pressedButtons: Set<Int> = []
     private var lastWakeTime: TimeInterval = -Double.greatestFiniteMagnitude
@@ -244,7 +249,7 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         }
         lock.unlock()
         if shouldHide {
-            overlayController.hide()
+            dispatchOverlayHide()
         }
     }
 
@@ -262,7 +267,7 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         }
         lock.unlock()
         if shouldHide {
-            overlayController.hide()
+            dispatchOverlayHide()
         }
     }
 
@@ -271,11 +276,12 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         lock.lock()
         if overlayActive {
             overlayActive = false
+            generation &+= 1
             shouldHide = true
         }
         lock.unlock()
         if shouldHide {
-            overlayController.hide()
+            dispatchOverlayHide()
         }
     }
 
@@ -300,7 +306,7 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         let visible = visibilityChecker.isCursorVisible()
         let now = clock()
         var action: MoveAction = .none
-        var bounceGen: UInt64 = 0
+        var capturedGen: UInt64 = 0
 
         lock.lock()
         physicalTakeover = false
@@ -308,24 +314,28 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         if !enabled {
             if overlayActive {
                 overlayActive = false
+                generation &+= 1
                 action = .hideOverlay
             }
         } else if visible == true {
             if overlayActive {
                 overlayActive = false
+                generation &+= 1
                 action = .hideOverlay
             }
         } else if visible == false && pressedButtons.isEmpty {
             if isBounceInFlight {
                 if overlayActive {
+                    capturedGen = generation
                     action = .updateOverlay(location)
                 }
             } else if now - lastWakeTime >= cooldownSeconds {
                 lastWakeTime = now
                 isBounceInFlight = true
-                bounceGen = generation
+                capturedGen = generation
                 action = .startBounce(dockPointProvider())
             } else if overlayActive {
+                capturedGen = generation
                 action = .updateOverlay(location)
             }
         }
@@ -335,13 +345,13 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         case .none:
             break
         case .hideOverlay:
-            overlayController.hide()
+            dispatchOverlayHide()
         case .updateOverlay(let point):
-            overlayController.show(at: point)
+            dispatchOverlayShow(at: point, expectedGeneration: capturedGen)
         case .startBounce(let dockPoint):
-            let capturedGen = bounceGen
+            let bounceGen = capturedGen
             scheduler { [weak self] in
-                self?.performBounce(to: dockPoint, generation: capturedGen)
+                self?.performBounce(to: dockPoint, generation: bounceGen)
             }
         }
     }
@@ -358,8 +368,24 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         }
         lock.unlock()
         if shouldHide {
-            overlayController.hide()
+            dispatchOverlayHide()
         }
+    }
+
+    private func dispatchOverlayShow(at point: CGPoint, expectedGeneration: UInt64) {
+        overlayDispatchLock.lock()
+        defer { overlayDispatchLock.unlock() }
+        lock.lock()
+        let stillValid = enabled && !physicalTakeover && overlayActive && generation == expectedGeneration
+        lock.unlock()
+        guard stillValid else { return }
+        overlayController.show(at: point)
+    }
+
+    private func dispatchOverlayHide() {
+        overlayDispatchLock.lock()
+        defer { overlayDispatchLock.unlock() }
+        overlayController.hide()
     }
 
     private func performBounce(to dockPoint: CGPoint, generation bounceGen: UInt64) {
@@ -401,7 +427,7 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
             }
             lock.unlock()
             if hideOverlayNow {
-                overlayController.hide()
+                dispatchOverlayHide()
             }
             return
         }
@@ -423,14 +449,9 @@ public final class CursorVisibilityGuard: @unchecked Sendable {
         lock.unlock()
 
         if showFallback {
-            lock.lock()
-            let stillValid = enabled && !physicalTakeover && generation == bounceGen && overlayActive
-            lock.unlock()
-            if stillValid {
-                overlayController.show(at: returnPoint)
-            }
+            dispatchOverlayShow(at: returnPoint, expectedGeneration: bounceGen)
         } else if hideFallback {
-            overlayController.hide()
+            dispatchOverlayHide()
         }
     }
 }

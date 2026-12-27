@@ -249,6 +249,10 @@ public final class LiveMacCursorSystemController: MacCursorSystemControlling, @u
     private let dataSizeFn: CGSGetGlobalCursorDataSizeFn?
     private let dataFn: CGSGetGlobalCursorDataFn?
     private let eventMagic: Int64
+    private let dockCacheLock = NSLock()
+    private var cachedDockDisplayID: CGDirectDisplayID?
+    private var cachedDockRect: CGRect?
+    private var cachedDockExpiresAt: TimeInterval = 0
 
     public init(eventMagic: Int64 = MacInputInterceptor.sunDeckEventMagic) {
         self.eventMagic = eventMagic
@@ -366,33 +370,135 @@ public final class LiveMacCursorSystemController: MacCursorSystemControlling, @u
         CGEvent(source: nil)?.location ?? .zero
     }
 
+    /// Pure geometry helper for filtering macOS `Dock` windows (`layer == 20`) and
+    /// falling back to an orientation-aware edge band.
+    ///
+    /// On modern macOS, the `Dock` process owns a full-screen `layer == 20` window
+    /// matching the entire display bounds (e.g. `(0, 0, 1560, 1040)`). Accepting that
+    /// window without size/edge validation causes `inDock` to evaluate `true` across
+    /// the entire screen and permanently disables post-Dock cursor re-obscure.
+    public static func resolveDockRect(
+        candidates: [CGRect],
+        screenBounds: CGRect,
+        orientation: String,
+        autohide: Bool,
+        tileSize: CGFloat? = nil
+    ) -> CGRect {
+        let normalizedOrientation = orientation.lowercased()
+        let edgeTolerance: CGFloat = 48
+        let maxThicknessRatio: CGFloat = 0.35
+        let maxAbsoluteThickness: CGFloat = 260
+
+        let validCandidates = candidates.filter { rect in
+            guard rect.width > 40, rect.height > 40 else { return false }
+            let clipped = rect.intersection(screenBounds)
+            guard !clipped.isNull, clipped.width > 40, clipped.height > 40 else { return false }
+            // Reject full-screen or near-full-screen transparent Dock backdrop windows.
+            if clipped.width >= screenBounds.width * 0.9 && clipped.height >= screenBounds.height * 0.9 {
+                return false
+            }
+            switch normalizedOrientation {
+            case "left":
+                let maxW = min(maxAbsoluteThickness, screenBounds.width * maxThicknessRatio)
+                return clipped.width <= maxW && abs(clipped.minX - screenBounds.minX) <= edgeTolerance
+            case "right":
+                let maxW = min(maxAbsoluteThickness, screenBounds.width * maxThicknessRatio)
+                return clipped.width <= maxW && abs(clipped.maxX - screenBounds.maxX) <= edgeTolerance
+            default:
+                let maxH = min(maxAbsoluteThickness, screenBounds.height * maxThicknessRatio)
+                return clipped.height <= maxH && abs(clipped.maxY - screenBounds.maxY) <= edgeTolerance
+            }
+        }
+
+        if let best = validCandidates.min(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            let expanded = best.insetBy(dx: -8, dy: -8).intersection(screenBounds)
+            if !expanded.isNull, expanded.width > 0, expanded.height > 0 {
+                return expanded
+            }
+        }
+
+        // Fallback: orientation-aware edge band. When autohide is enabled, use a narrow
+        // edge strip so normal app UI near the bottom/side is not misclassified as Dock.
+        let band: CGFloat
+        if autohide {
+            band = 24
+        } else if let tileSize, tileSize > 0 {
+            band = min(160, max(64, tileSize + 24))
+        } else {
+            band = 88
+        }
+        switch normalizedOrientation {
+        case "left":
+            return CGRect(x: screenBounds.minX, y: screenBounds.minY, width: min(band, screenBounds.width), height: screenBounds.height)
+        case "right":
+            let w = min(band, screenBounds.width)
+            return CGRect(x: screenBounds.maxX - w, y: screenBounds.minY, width: w, height: screenBounds.height)
+        default:
+            let h = min(band, screenBounds.height)
+            return CGRect(x: screenBounds.minX, y: screenBounds.maxY - h, width: screenBounds.width, height: h)
+        }
+    }
+
+    private func displayID(containing point: CGPoint) -> CGDirectDisplayID {
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(point, 1, &displayID, &count) == .success, count > 0, displayID != 0 {
+            return displayID
+        }
+        return CGMainDisplayID()
+    }
+
     public func dockRectCG() -> CGRect? {
-        // Prefer actual Dock window bounds in CoreGraphics coordinates.
+        let ptr = currentPointerLocation()
+        let targetDisplay = displayID(containing: ptr)
+        let now = ProcessInfo.processInfo.systemUptime
+
+        dockCacheLock.lock()
+        if cachedDockDisplayID == targetDisplay, now < cachedDockExpiresAt, let cached = cachedDockRect {
+            dockCacheLock.unlock()
+            return cached
+        }
+        dockCacheLock.unlock()
+
+        let screenBounds = CGDisplayBounds(targetDisplay)
+        guard screenBounds.width > 0, screenBounds.height > 0 else {
+            return nil
+        }
+
+        var candidates: [CGRect] = []
         if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for info in list {
                 let owner = info[kCGWindowOwnerName as String] as? String
                 let layer = info[kCGWindowLayer as String] as? Int ?? 0
                 guard owner == "Dock", layer == 20,
                       let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                      let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                      rect.width > 40, rect.height > 40 else {
+                      let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
                     continue
                 }
-                return rect.insetBy(dx: -8, dy: -8)
+                candidates.append(rect)
             }
         }
-        // Fallback: orientational edge band in CG display coordinates.
-        let orientation = (UserDefaults(suiteName: "com.apple.dock")?.string(forKey: "orientation") ?? "bottom").lowercased()
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        let band: CGFloat = 88
-        switch orientation {
-        case "left":
-            return CGRect(x: bounds.minX, y: bounds.minY, width: band, height: bounds.height)
-        case "right":
-            return CGRect(x: bounds.maxX - band, y: bounds.minY, width: band, height: bounds.height)
-        default:
-            return CGRect(x: bounds.minX, y: bounds.maxY - band, width: bounds.width, height: band)
-        }
+
+        let dockDefaults = UserDefaults(suiteName: "com.apple.dock")
+        let orientation = dockDefaults?.string(forKey: "orientation") ?? "bottom"
+        let autohide = dockDefaults?.bool(forKey: "autohide") ?? false
+        let rawTileSize = dockDefaults?.object(forKey: "tilesize") as? NSNumber
+        let tileSize = rawTileSize.map { CGFloat($0.doubleValue) }
+
+        let resolved = Self.resolveDockRect(
+            candidates: candidates,
+            screenBounds: screenBounds,
+            orientation: orientation,
+            autohide: autohide,
+            tileSize: tileSize
+        )
+
+        dockCacheLock.lock()
+        cachedDockDisplayID = targetDisplay
+        cachedDockRect = resolved
+        cachedDockExpiresAt = now + 0.25
+        dockCacheLock.unlock()
+        return resolved
     }
 
     public func performDockBounceRecovery() -> Bool {
@@ -623,6 +729,8 @@ public final class LocalCursorHostController: @unchecked Sendable {
         var bitmapOrder: [String] = []
         var pendingShape: CapturedMacCursor?
         var lastShapeSentAt: TimeInterval = 0
+        var consecutiveReobscureFailures: Int = 0
+        var wasVisibleInDock: Bool = false
     }
 
     private let system: MacCursorSystemControlling
@@ -1057,6 +1165,10 @@ public final class LocalCursorHostController: @unchecked Sendable {
                 leaseEpoch: leaseEpoch,
                 ttlMs: Int(self.leaseTTLSeconds * 1000.0)
             )), cursorConnectionId)
+            self.logger.info("cursor.lease_activated", "Local cursor lease activated.", fields: [
+                "lease_epoch": .int(leaseEpoch),
+                "session_epoch": .int(sessionEpoch)
+            ])
             self.emitState()
         }
     }
@@ -1218,14 +1330,46 @@ public final class LocalCursorHostController: @unchecked Sendable {
         if let vis = system.isCursorVisible(), vis {
             let ptr = system.currentPointerLocation()
             let inDock = system.dockRectCG()?.contains(ptr) ?? false
-            if !inDock {
+            if inDock {
+                lock.lock()
+                if lease?.leaseId == current.leaseId && lease?.leaseEpoch == current.leaseEpoch {
+                    lease?.wasVisibleInDock = true
+                }
+                lock.unlock()
+            } else {
                 lock.lock()
                 let stillActive = (phase == .active &&
                                    lease?.leaseId == current.leaseId &&
                                    lease?.leaseEpoch == current.leaseEpoch)
+                let returningFromDock = lease?.wasVisibleInDock ?? false
                 lock.unlock()
                 if stillActive {
-                    _ = system.obscureCursor()
+                    let ok = system.obscureCursor()
+                    var logFailureCount: Int?
+                    lock.lock()
+                    if lease?.leaseId == current.leaseId && lease?.leaseEpoch == current.leaseEpoch {
+                        if ok {
+                            lease?.consecutiveReobscureFailures = 0
+                            lease?.wasVisibleInDock = false
+                        } else {
+                            let nextCount = (lease?.consecutiveReobscureFailures ?? 0) + 1
+                            lease?.consecutiveReobscureFailures = nextCount
+                            if nextCount == 1 || nextCount == 10 {
+                                logFailureCount = nextCount
+                            }
+                        }
+                    }
+                    lock.unlock()
+                    if ok && returningFromDock {
+                        logger.info("cursor.reobscured_after_dock", "Re-obscured host cursor after leaving Dock region.", fields: [
+                            "lease_epoch": .int(current.leaseEpoch)
+                        ])
+                    } else if let failureCount = logFailureCount {
+                        logger.warn("cursor.reobscure_failed", "Failed to re-obscure host cursor outside Dock region.", fields: [
+                            "consecutive_failures": .int(failureCount),
+                            "lease_epoch": .int(current.leaseEpoch)
+                        ])
+                    }
                 }
             }
         }
@@ -1407,6 +1551,11 @@ public final class LocalCursorHostController: @unchecked Sendable {
             reason: reason,
             to: hadLease.cursorConnectionId
         )
+        logger.info("cursor.lease_revoked", "Local cursor lease revoked.", fields: [
+            "lease_epoch": .int(hadLease.leaseEpoch),
+            "reason": .string(reason.rawValue),
+            "was_active": .bool(wasActive)
+        ])
         emitState()
     }
 

@@ -299,4 +299,48 @@ final class CursorVisibilityGuardTests: XCTestCase {
         XCTAssertEqual(bouncer.moves, [dockPt])
         XCTAssertTrue(overlay.events.isEmpty)
     }
+
+    func testDisableWhileOverlayActiveNeverResurrectsOverlayOnConcurrentMove() {
+        let visibility = MockVisibilityChecker(responses: [false, false])
+        let bouncer = MockDockBouncePerformer()
+        let overlay = MockOverlayController()
+        let clock = MockClock(100.0)
+        let dockPt = CGPoint(x: 960, y: 1068)
+
+        let guardObj = CursorVisibilityGuard(
+            enabled: true,
+            visibilityChecker: visibility,
+            dockBouncePerformer: bouncer,
+            overlayController: overlay,
+            dockPointProvider: { dockPt },
+            clock: { clock.current() },
+            cooldownSeconds: 10.0,
+            bounceDelaySeconds: 0,
+            scheduler: { work in work() }
+        )
+
+        // Activate E3 overlay via failed E2 bounce.
+        guardObj.handleMouseMove(location: CGPoint(x: 500, y: 400))
+        XCTAssertEqual(overlay.events, [.show(CGPoint(x: 500, y: 400))])
+
+        // Concurrent disable + moves must end with overlay hidden and no post-disable show.
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            for i in 0..<50 {
+                guardObj.handleMouseMove(location: CGPoint(x: 500 + i, y: 400))
+            }
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            guardObj.setEnabled(false)
+            group.leave()
+        }
+        group.wait()
+
+        // Any subsequent move while disabled must never show overlay.
+        guardObj.handleMouseMove(location: CGPoint(x: 600, y: 450))
+        XCTAssertEqual(overlay.events.last, .hide)
+    }
 }

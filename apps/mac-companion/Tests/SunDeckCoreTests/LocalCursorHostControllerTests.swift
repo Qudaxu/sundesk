@@ -437,4 +437,101 @@ final class LocalCursorHostControllerTests: XCTestCase {
         XCTAssertEqual(sys.revealCalls, 1)
         XCTAssertNil(flags.read())
     }
+
+    func testResolveDockRectRejectsFullScreenDockLayerAndRespectsOrientationAndAutohide() {
+        let mainBounds = CGRect(x: 0, y: 0, width: 1560, height: 1040)
+
+        // Exact real-world macOS sample: Dock owns a full-screen layer=20 window.
+        let fallbackBottom = LiveMacCursorSystemController.resolveDockRect(
+            candidates: [mainBounds],
+            screenBounds: mainBounds,
+            orientation: "bottom",
+            autohide: false,
+            tileSize: nil
+        )
+        XCTAssertEqual(fallbackBottom, CGRect(x: 0, y: 952, width: 1560, height: 88))
+        XCTAssertFalse(fallbackBottom.contains(CGPoint(x: 500, y: 400)))
+        XCTAssertTrue(fallbackBottom.contains(CGPoint(x: 500, y: 1010)))
+
+        // Full-screen Dock backdrop + actual Dock panel: must pick the real Dock panel.
+        let realPanel = CGRect(x: 300, y: 968, width: 960, height: 72)
+        let resolvedPanel = LiveMacCursorSystemController.resolveDockRect(
+            candidates: [mainBounds, realPanel],
+            screenBounds: mainBounds,
+            orientation: "bottom",
+            autohide: false
+        )
+        XCTAssertEqual(resolvedPanel, CGRect(x: 292, y: 960, width: 976, height: 80))
+        XCTAssertFalse(resolvedPanel.contains(CGPoint(x: 500, y: 400)))
+        XCTAssertTrue(resolvedPanel.contains(CGPoint(x: 500, y: 1000)))
+
+        // Autohide enabled + only full-screen backdrop -> narrow 24pt trigger strip.
+        let autohideBottom = LiveMacCursorSystemController.resolveDockRect(
+            candidates: [mainBounds],
+            screenBounds: mainBounds,
+            orientation: "bottom",
+            autohide: true
+        )
+        XCTAssertEqual(autohideBottom, CGRect(x: 0, y: 1016, width: 1560, height: 24))
+        XCTAssertFalse(autohideBottom.contains(CGPoint(x: 500, y: 980)))
+        XCTAssertTrue(autohideBottom.contains(CGPoint(x: 500, y: 1030)))
+
+        // Left / right orientations and secondary display coordinates.
+        let secondaryBounds = CGRect(x: 1560, y: 0, width: 1920, height: 1080)
+        let leftDock = LiveMacCursorSystemController.resolveDockRect(
+            candidates: [secondaryBounds],
+            screenBounds: secondaryBounds,
+            orientation: "left",
+            autohide: false,
+            tileSize: 48
+        )
+        XCTAssertEqual(leftDock, CGRect(x: 1560, y: 0, width: 72, height: 1080))
+        XCTAssertFalse(leftDock.contains(CGPoint(x: 2000, y: 500)))
+        XCTAssertTrue(leftDock.contains(CGPoint(x: 1590, y: 500)))
+
+        let rightDock = LiveMacCursorSystemController.resolveDockRect(
+            candidates: [secondaryBounds],
+            screenBounds: secondaryBounds,
+            orientation: "right",
+            autohide: false,
+            tileSize: 64
+        )
+        XCTAssertEqual(rightDock, CGRect(x: 3392, y: 0, width: 88, height: 1080))
+        XCTAssertFalse(rightDock.contains(CGPoint(x: 2000, y: 500)))
+        XCTAssertTrue(rightDock.contains(CGPoint(x: 3450, y: 500)))
+    }
+
+    func testPostDockReobscureRecoversAfterMovingUpFromDockWithFilteredFullScreenCandidate() throws {
+        let sys = MockCursorSystem()
+        let mainBounds = CGRect(x: 0, y: 0, width: 1560, height: 1040)
+        sys.dockRect = LiveMacCursorSystemController.resolveDockRect(
+            candidates: [mainBounds],
+            screenBounds: mainBounds,
+            orientation: "bottom",
+            autohide: false
+        )
+        let flags = MockFlagStore()
+        let wd = MockWatchdog()
+        let (controller, sent) = makeController(system: sys, flags: flags, watchdog: wd)
+
+        let p = CursorPrepare(type: "cursor_prepare", reqSeq: 1, sessionId: sessionId, winDPI: 192, cursorBaseSize: 32, maxBitmapDim: 128)
+        controller.handleInbound(.prepare(p), cursorConnectionId: cursorConnId, clientId: clientId)
+        guard case .prepareAck(let ack) = try XCTUnwrap(sent().last) else { return XCTFail() }
+        let r = CursorReady(type: "cursor_ready", reqSeq: 2, leaseId: ack.leaseId, leaseEpoch: ack.leaseEpoch, initialHashSHA256: try XCTUnwrap(ack.initialShape.hashSHA256))
+        controller.handleInbound(.ready(r), cursorConnectionId: cursorConnId, clientId: clientId)
+        waitUntil { controller.currentSnapshot().phase == .active }
+        XCTAssertEqual(sys.obscureCalls, 1)
+
+        // User moves into Dock to click an app -> macOS reveals native cursor.
+        sys.pointer = CGPoint(x: 780, y: 1015)
+        sys.visible = true
+        controller.tickActiveLoop()
+        XCTAssertEqual(sys.obscureCalls, 1)
+
+        // User moves pointer up from Dock into the app -> host must immediately re-obscure.
+        sys.pointer = CGPoint(x: 780, y: 520)
+        controller.tickActiveLoop()
+        XCTAssertEqual(sys.obscureCalls, 2)
+        XCTAssertEqual(sys.visible, false)
+    }
 }
